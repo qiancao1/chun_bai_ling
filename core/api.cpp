@@ -40,6 +40,7 @@
 #include <QVarLengthArray>
 #include <QUrl>
 #include <QMutex>
+#include <QSet>
 #include <QElapsedTimer>
 #include <QCoreApplication>
 #include <QThread>
@@ -52,6 +53,8 @@
 #include <thread>
 #include <memory>
 #include <functional>
+#include <initializer_list>
+#include "plugininstaller.h"   // 插件自更新 API：下载 / 解压 / 覆盖 / 重载（与插件市场同一套实现）
 
 const int OUTLOG = 1; //输出日志
 const int API_ID_SEND_MESSAGES    = 2; //发送消息
@@ -82,6 +85,13 @@ const int API_ID_GET_MUTE_LIST_G=23; //获取禁言列表
 const int API_ID_REMOV_MEMBER =24;//批量移除成员
 const int API_ID_GET_GROUP_BLCKLIST=25; //获取群黑名单列表
 const int API_ID_GROUP_BLCKLIST=26; //修改黑名单列表
+
+// 插件自更新 / 自重载（参数1 文本型）：
+//   · 空串            → 5 秒后重载**调用者自己**
+//   · 插件市场的 JSON → 5 秒后下载 JSON 里的包，覆盖更新**调用者自己**，再重载
+// 为什么要延迟 5 秒：调用栈此刻还在插件自己里面（DLL 导出函数 / Python handler），
+// 当场卸载会把脚下的地板拆了 —— 必须等这个调用返回、控制权交回框架之后再做。
+const int API_ID_RELOAD_PLUGIN=27;
 
 
 
@@ -889,6 +899,29 @@ static Callback pluginAsyncCb(const char *_7)
     };
 }
 
+// ---------------------------------------------------------------------------
+// 「插件自更新 / 自重载」的防重入表（API_ID_RELOAD_PLUGIN 专用）
+// ---------------------------------------------------------------------------
+// 延迟 5 秒 + 下载解压可能几十秒，这期间同一插件完全可能被再触发一次
+// （群里连着两条指令、插件自己在循环里调）。两次更新会同时删 / 改**同一个**
+// plugins/<目录>，结果是谁也别想装对 —— 所以按 uuid 只放行一个。
+static QMutex g_pluginReloadMutex;
+static QSet<QString> g_pluginReloadPending;
+
+// true = 占位成功（本次已受理）；false = 该插件已有一个在排队
+static bool pluginReloadAcquire(const QString &uuid)
+{
+    QMutexLocker locker(&g_pluginReloadMutex);
+    if (g_pluginReloadPending.contains(uuid)) return false;
+    g_pluginReloadPending.insert(uuid);
+    return true;
+}
+static void pluginReloadRelease(const QString &uuid)
+{
+    QMutexLocker locker(&g_pluginReloadMutex);
+    g_pluginReloadPending.remove(uuid);
+}
+
 
 // Python 入口（pybind11 绑的就是它）。
 //   `release` 是局部 RAII：myCallback 先跑完 → release 析构、**重新拿回 GIL** → 然后 pybind11
@@ -987,7 +1020,7 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
     }
 
     QQBotClient *client=nullptr;
-    if(apiId!=OUTLOG && apiId!=API_ID_BOT_LIST && apiId!=API_ID_PYTHON_HTTP && apiId!=API_ID_HTMLIMG1 && apiId!=API_ID_HTMLIMG2 && apiId!=API_ID_AI)
+    if(apiId!=OUTLOG && apiId!=API_ID_BOT_LIST && apiId!=API_ID_PYTHON_HTTP && apiId!=API_ID_HTMLIMG1 && apiId!=API_ID_HTMLIMG2 && apiId!=API_ID_AI && apiId!=API_ID_RELOAD_PLUGIN)
     {
         bool ok=false;
         for(int i=0;i<m_accounts.size();i++)
@@ -1403,6 +1436,187 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
         }
         bool add_blacklist = toBool(_3);
         result = client->del_members(text,user_list,add_blacklist, pluginAsyncCb(_7)).toStdString();
+        break;
+    }
+    // ==================== 插件自更新 / 自重载 ====================
+    // 参数1（文本型）：
+    //   ""          → 5 秒后重载**调用者自己**
+    //   插件市场 JSON → 5 秒后下载 JSON 指定的包，覆盖更新自己，再重载
+    //
+    // JSON 字段与 plugin/plugininstaller.h、插件市场一致：
+    //   downloadUrl        Windows 包 / Python、JS 的通用包
+    //   downloadUrl_linux  原生库（DLL / DLL32）的 Linux 包
+    //   index              原生库入口文件基名（可选，缺省按目录内容识别）
+    //   type / id / name   可选；type 缺省按**已装插件自己的类型**推断
+    //   也接受 url / link 这类别名，方便插件直接拼一段短 JSON。
+    //   还可以把市场接口的原始返回（对象数组，或 {"plugins":[...]}）整段丢进来 ——
+    //   会按 id / name 挑出"自己那一条"。
+    //
+    // ⚠ 为什么要等 5 秒：这次调用**就在插件自己的栈上**（原生库导出函数 / Python handler /
+    //   JS 回调）。当场 uninstall 等于把脚下的地板拆了 —— 必须等本函数返回、控制权交回
+    //   框架之后再动手。这也是为什么下载放在 5 秒之后而不是现在。
+    // ⚠ 只更新**调用者自己**：JSON 里的 id / name 只用于在市场列表里认出自己那条，
+    //   不会去动别的插件。
+    case API_ID_RELOAD_PLUGIN: {
+        const QString selfUuid = toQString(uuid);
+        const QString argText  = toQString(_1).trimmed();
+
+        // 私有指令通道（g_keyuuid2）不对应任何插件，直接拒绝
+        if (pluginindex < 0 || pluginindex >= m_pluginList.size()
+            || m_pluginList[pluginindex].uuid != selfUuid) {
+            result = R"({"ok":false,"msg":"只有插件自己可以调用重载接口"})";
+            break;
+        }
+
+        const QString selfName = m_pluginList[pluginindex].name;
+        const QString selfId   = m_pluginList[pluginindex].id;
+        const int     selfType = m_pluginList[pluginindex].type;
+
+        // ---- 解析 JSON（空串 = 只重载）----
+        PluginInfo2 upd;
+        if (!argText.isEmpty()) {
+            QJsonParseError perr;
+            const QJsonDocument doc = QJsonDocument::fromJson(argText.toUtf8(), &perr);
+            if (perr.error != QJsonParseError::NoError) {
+                result = QString(R"({"ok":false,"msg":"参数 JSON 解析失败：%1"})")
+                             .arg(perr.errorString()).toStdString();
+                break;
+            }
+
+            // 在市场列表里按 id / name 认自己那一条
+            auto pickSelf = [&](const QJsonArray &arr) {
+                for (const QJsonValue &v : arr) {
+                    const QJsonObject c = v.toObject();
+                    if ((!selfId.isEmpty() && c.value("id").toString() == selfId)
+                        || (!selfName.isEmpty() && c.value("name").toString() == selfName))
+                        return c;
+                }
+                return QJsonObject();
+            };
+
+            QJsonObject obj;
+            if (doc.isArray()) {
+                obj = pickSelf(doc.array());
+                if (obj.isEmpty()) {
+                    result = R"({"ok":false,"msg":"JSON 数组里没有这个插件（按 id / name 匹配不上）"})";
+                    break;
+                }
+            } else if (doc.isObject()) {
+                const QJsonObject o = doc.object();
+                const QJsonArray arr = o.value("plugins").toArray().isEmpty()
+                                     ? o.value("data").toArray()
+                                     : o.value("plugins").toArray();
+                if (!arr.isEmpty()) {
+                    obj = pickSelf(arr);
+                    if (obj.isEmpty()) {
+                        result = R"({"ok":false,"msg":"JSON 列表里没有这个插件（按 id / name 匹配不上）"})";
+                        break;
+                    }
+                } else {
+                    obj = o;   // 就是一个插件对象
+                }
+            } else {
+                result = R"({"ok":false,"msg":"参数 JSON 必须是对象或数组"})";
+                break;
+            }
+
+            auto pickStr = [&](std::initializer_list<const char *> keys) {
+                for (const char *k : keys) {
+                    const QString v = obj.value(QLatin1String(k)).toString().trimmed();
+                    if (!v.isEmpty()) return v;
+                }
+                return QString();
+            };
+
+            upd.downloadUrl      = pickStr({"downloadUrl", "download_url", "url", "link"});
+            upd.downloadUrlLinux = pickStr({"downloadUrl_linux", "download_url_linux",
+                                            "url_linux", "link_linux"});
+            upd.index            = pickStr({"index", "entry"});
+            upd.type             = pickStr({"type"});
+            upd.id               = pickStr({"id"});
+            upd.name             = pickStr({"name"});
+
+            if (upd.downloadUrl.isEmpty() && upd.downloadUrlLinux.isEmpty()) {
+                result = R"({"ok":false,"msg":"JSON 里没有下载地址（downloadUrl / downloadUrl_linux）"})";
+                break;
+            }
+            if (upd.type.isEmpty()) {
+                // 只影响 Linux 上取哪个包地址（原生库用 downloadUrl_linux，Python/JS 用通用包）
+                switch (selfType) {
+                case 0: upd.type = QStringLiteral("Python"); break;
+                case 1: upd.type = QStringLiteral("DLL");    break;
+                case 2: upd.type = QStringLiteral("DLL32");  break;
+                case 3: upd.type = QStringLiteral("JS");     break;
+                default: break;
+                }
+            }
+            // 缺省用调用者自己的身份去定位旧实例
+            if (upd.id.isEmpty())   upd.id   = selfId;
+            if (upd.name.isEmpty()) upd.name = selfName;
+        }
+
+        const bool doUpdate = !argText.isEmpty();
+
+        // 同一插件只放行一个（上一次还在 5 秒延迟 / 下载解压里就别插队）
+        if (!pluginReloadAcquire(selfUuid)) {
+            result = R"({"ok":true,"msg":"该插件已有一个重载/更新在排队，本次忽略","delay":5})";
+            break;
+        }
+
+        // ---- 5 秒后（排到主线程事件循环）再动手 ----
+        QMetaObject::invokeMethod(qApp, [doUpdate, selfUuid, selfName, upd]() {
+            QTimer::singleShot(5000, qApp, [doUpdate, selfUuid, selfName, upd]() {
+                // 重新按 uuid 定位：这 5 秒里插件可能被手动卸掉 / 换了目录
+                int idx = -1;
+                for (int i = 0; i < m_pluginList.size(); ++i) {
+                    if (m_pluginList[i].uuid == selfUuid) { idx = i; break; }
+                }
+                if (idx < 0) {
+                    AppendEventLog(QString("[插件重载] %1 已不在插件列表里（可能已被卸载），放弃")
+                                       .arg(selfName), 0xff);
+                    pluginReloadRelease(selfUuid);
+                    return;
+                }
+                if (!pluginPage) {
+                    pluginReloadRelease(selfUuid);
+                    return;
+                }
+
+                // 只重载
+                if (!doUpdate) {
+                    AppendEventLog(QString("[插件重载] %1 按插件请求重载").arg(selfName));
+                    pluginPage->Reload_Plugin(idx);
+                    pluginReloadRelease(selfUuid);
+                    return;
+                }
+
+                // 更新：目录取**当前**记录里的实际落地目录（不是 5 秒前的快照）
+                const QString targetDir =
+                    PluginInstaller::installDirOf(m_pluginList[idx].path);
+                if (targetDir.isEmpty()) {
+                    AppendEventLog(QString("[插件更新] %1 失败：拿不到插件目录").arg(selfName), 0xff);
+                    pluginReloadRelease(selfUuid);
+                    return;
+                }
+
+                // 下载 + 解压是阻塞的（可能几十秒），扔后台线程；卸载 / 加载由它自己投回主线程
+                std::thread([selfUuid, selfName, upd, targetDir]() {
+                    QString note;
+                    const QString err = PluginInstaller::updateInstalledPlugin(upd, targetDir, note);
+                    if (err.isEmpty())
+                        AppendEventLog(QString("[插件更新] %1 %2").arg(selfName, note));
+                    else
+                        AppendEventLog(QString("[插件更新] %1 失败：%2").arg(selfName, err), 0xff);
+                    // 整个流程结束才放开这个插件（放太早会被下一次更新插队）
+                    QMetaObject::invokeMethod(qApp, [selfUuid]() { pluginReloadRelease(selfUuid); },
+                                              Qt::QueuedConnection);
+                }).detach();
+            });
+        }, Qt::QueuedConnection);
+
+        result = doUpdate
+                     ? R"({"ok":true,"msg":"已受理：5 秒后下载并更新，然后重载","delay":5})"
+                     : R"({"ok":true,"msg":"已受理：5 秒后重载","delay":5})";
         break;
     }
 

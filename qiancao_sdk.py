@@ -88,6 +88,7 @@ class QQApi:
     API_ID_REMOV_MEMBER =24;             #//批量移除成员
     API_ID_GET_GROUP_BLCKLIST=25;        #//获取群黑名单列表
     API_ID_GROUP_BLCKLIST=26;            #//修改黑名单列表 
+    API_ID_RELOAD_PLUGIN=27;             #//重载 / 更新自己（参数1：空 或 插件市场 JSON）
     def __init__(self, uuid: str):
         self.uuid = uuid
 
@@ -494,6 +495,18 @@ class QQApi:
         :param op ,True 为添加
         """
         return self._callback(self.API_ID_GROUP_BLCKLIST, appid, group_openid,user_list,"true" if op else "false",) 
+
+    def reload_plugin(self, package_json: str = "") -> Dict:
+        """5 秒后重载 / 更新**自己**（框架等这次调用返回之后才动手，所以是安全的）。
+
+        :param package_json: 空串 = 只重载自己；
+            插件市场那条 JSON（含 ``downloadUrl`` / ``downloadUrl_linux`` / ``index`` /
+            ``type`` / ``id`` / ``name``）= 先下载覆盖更新，再重载。
+            也可以把市场接口的原始返回（``[{...}]`` 或 ``{"plugins": [{...}]}``）整段传进来，
+            框架按 id / name 挑出自己那一条。
+        :return: ``{"ok": true, "msg": ..., "delay": 5}``；参数不合法时 ``{"ok": false, "msg": ...}``
+        """
+        return self._callback(self.API_ID_RELOAD_PLUGIN, 0, package_json)
 
     # ---------------------------------------------------------------
     # *_async 版：await 到框架的回调回来，再继续执行后面的 py 代码

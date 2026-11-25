@@ -404,6 +404,166 @@ inline QString installMarketPlugin(const PluginInfo2 &info, QString &note,
     return QString();
 }
 
+// ---------------------------------------------------------------------------
+// 从 info.path 求「插件落地目录」的绝对路径
+// ---------------------------------------------------------------------------
+// 与 ui/pluginpage.cpp 的 reinstallKey() 同口径（覆盖安装必须按同一个 key 找旧实例）：
+//   · Python：path 是**目录**，且带尾分隔符；
+//   · JS：path 也是目录（可能不带尾斜杠）；
+//   · 原生库（DLL / DLL32）：path 是**库文件**，要取它所在的目录。
+// path 一律**相对程序目录**。
+inline QString installDirOf(const QString &path)
+{
+    QString p = QDir::fromNativeSeparators(path.trimmed());
+    if (p.isEmpty()) return QString();
+    const QDir appDir(QCoreApplication::applicationDirPath());
+    const QString abs = appDir.absoluteFilePath(p);
+    if (p.endsWith('/')) return QDir::cleanPath(abs);
+    const QFileInfo fi(abs);
+    return QDir::cleanPath(fi.isDir() ? abs : fi.absolutePath());
+}
+
+// ---------------------------------------------------------------------------
+// 更新一个**已安装**的插件：下载 → 暂存解压 → 卸载旧实例 → 换入 → 重新加载
+// ---------------------------------------------------------------------------
+// 与 installMarketPlugin 的差别只有两点，但两点都致命：
+//   1. 落地目录由调用方给（已装插件的**实际**目录），不按 JSON 里的 name 重算 ——
+//      市场的 name / id 未必等于当初装下来的目录名，按它算会装出**第二个副本**，
+//      旧的那个还留在 plugins/ 里继续被加载。
+//   2. 换入前先把旧实例卸掉 —— 原生库同目录的依赖 DLL、Python 的 .pyd 都被占着，
+//      不卸就换不动（7z 覆盖 / 目录改名都会失败）。
+//
+// 顺序是特意排的：**下载和解压都在卸载之前**。包下载失败 / 包内容不对时，
+// 旧版本一直好好活着（只多一个 .updating 暂存目录，会被清掉）。
+//
+// 返回空串 = 已更新并重新加载；否则返回可直接展示的错误信息。
+//   ⚠ Python / JS 的"加载"是**异步**的（pip / npm 要装依赖），空串只代表
+//     "已交给会补环境的入口"，最终结果在它们自己的日志窗口里。
+// note（非空时）写入成功后的说明。
+// ⚠ 可在任意线程调用：卸载 / 加载这些碰 UI 与 Python GIL 的动作内部投递回主线程。
+inline QString updateInstalledPlugin(const PluginInfo2 &info, const QString &targetDir,
+                                     QString &note)
+{
+    if (!pluginPage)
+        return QStringLiteral("插件页面尚未就绪");
+
+    const QString dir = QDir::cleanPath(QDir::fromNativeSeparators(targetDir.trimmed()));
+    if (dir.isEmpty() || dir == QStringLiteral("."))
+        return QStringLiteral("插件目录为空，无法更新");
+
+    const QString dlUrl = PluginMarketMeta::activeDownloadUrl(info);
+    if (dlUrl.isEmpty())
+        return QStringLiteral("没有 %1 版本的包（JSON 里 %2 为空）")
+            .arg(PluginMarketMeta::platformName(),
+                 PluginMarketMeta::downloadUrlFieldName(info.type));
+
+    const QFileInfo targetInfo(dir);
+    const QString absTarget = targetInfo.absoluteFilePath();
+    const QString rootDir   = targetInfo.absolutePath();       // 上一级 = plugins/
+    const QString dirName   = targetInfo.fileName();
+    if (dirName.isEmpty())
+        return QStringLiteral("插件目录不合法：%1").arg(targetDir);
+
+    const QString stagingName = dirName + QStringLiteral(".updating");
+    const QString stagingDir  = rootDir + "/" + stagingName;
+
+    // 1. 下载到 <程序目录>/tmp/plugin_update/<目录名>.zip
+    const QString tmpDir = QCoreApplication::applicationDirPath() + "/tmp/plugin_update";
+    QDir().mkpath(tmpDir);
+    QString zipName = dirName;
+    zipName.replace(QRegularExpression(QStringLiteral(R"([\\/:*?"<>|\r\n\t])")), QStringLiteral("_"));
+    const QString zipPath = tmpDir + "/" + zipName + ".zip";
+    QFile::remove(zipPath);
+
+    QString err;
+    if (!downloadFile(dlUrl, zipPath, err, 300000)) {
+        QFile::remove(zipPath);
+        return err;
+    }
+
+    // 2. 解压到暂存目录（刻意不直接写正式目录：包坏了旧版本还在）
+    QDir(stagingDir).removeRecursively();          // 清理上次残留
+    if (!extractZip(zipPath, stagingDir + "/", err)) {
+        QFile::remove(zipPath);
+        QDir(stagingDir).removeRecursively();
+        return err;
+    }
+    QFile::remove(zipPath);
+
+    // 3. 先在暂存目录里确认能认出入口，再动旧目录
+    {
+        int probeType = -1;
+        QString probePath;
+        if (!detectLoadTarget(stagingDir, probeType, probePath)
+            && resolveNativeEntry(stagingDir, info.index).isEmpty()) {
+            QDir(stagingDir).removeRecursively();
+            return QStringLiteral("更新包里既没有 main.py / main.js，也没有 index 指定的原生库，"
+                                  "已放弃更新（旧版本未改动）");
+        }
+    }
+
+    // 4. 卸载旧实例 —— 必须主线程（要碰 UI、Python GIL、32 位共享内存桥）
+    //    找不到旧实例也继续：可能插件已被移除，只差把文件换掉。
+    auto doUninstall = [&]() {
+        int oldIndex = pluginPage->findPluginIndexByInstallDir(absTarget);
+        if (oldIndex < 0) oldIndex = pluginPage->findPluginIndexByIdentity(info.id, info.name);
+        if (oldIndex >= 0) pluginPage->uninstall_PluginForReinstall(oldIndex);
+    };
+    if (QThread::currentThread() == qApp->thread())
+        doUninstall();
+    else
+        QMetaObject::invokeMethod(qApp, doUninstall, Qt::BlockingQueuedConnection);
+
+    // 5. 换入：删旧目录 → 暂存目录改名（此时旧实例已卸载，文件不再被占用）
+    QDir(absTarget).removeRecursively();
+    if (!QDir(rootDir).rename(stagingName, dirName)) {
+        QDir(stagingDir).removeRecursively();
+        return QStringLiteral("无法把更新包换入 %1（目录里可能还有文件被占用，"
+                              "请重启程序后再试；插件已卸载）").arg(absTarget);
+    }
+
+    // 6. 识别入口（此时路径已经是正式目录）
+    int type = -1;
+    QString loadPath;
+    if (!detectLoadTarget(absTarget, type, loadPath))
+        return QStringLiteral("已更新到 %1，但无法识别入口文件").arg(absTarget);
+    if (type == 1 && !info.index.trimmed().isEmpty()) {
+        const QString byIndex = resolveNativeEntry(absTarget, info.index);
+        if (!byIndex.isEmpty()) loadPath = byIndex;
+    }
+
+    // 7. 加载：Python / JS 必须走会补依赖的入口（同 installMarketPlugin 的理由）
+    QString loadErr;
+    auto doLoad = [&]() {
+        if (type == 0) {
+            pluginPage->LoadPlugin_Python_pip(absTarget);
+        } else if (type == 3) {
+            pluginPage->npmJSpk(absTarget);
+        } else {
+            QList<int> noDisabledAccounts;    // 更新后对全部账号启用（旧启用态由 m_reinstallEnabled 还原）
+            loadErr = pluginPage->LoadPlugin(loadPath, type, true, noDisabledAccounts);
+            if (loadErr.isEmpty()) pluginPage->savePlugins();
+        }
+    };
+    if (QThread::currentThread() == qApp->thread())
+        doLoad();
+    else
+        QMetaObject::invokeMethod(qApp, doLoad, Qt::BlockingQueuedConnection);
+
+    if (!loadErr.isEmpty())
+        return QStringLiteral("已更新到 %1，但加载失败：%2").arg(absTarget, loadErr);
+
+    if (type == 0 || type == 3) {
+        note = QStringLiteral("已更新到 %1；依赖安装已在后台启动（%2），"
+                              "进度与最终加载结果请看日志窗口")
+                   .arg(absTarget, type == 0 ? QStringLiteral("pip install")
+                                             : QStringLiteral("npm install"));
+    } else {
+        note = QStringLiteral("已更新并重新加载：%1").arg(absTarget);
+    }
+    return QString();
+}
+
 } // namespace PluginInstaller
 
 #endif // PLUGININSTALLER_H

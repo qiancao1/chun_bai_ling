@@ -308,13 +308,26 @@ if(MSVC)
     )
 elseif(UNIX)
 
-    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -g")
+    # 注意：Release 默认是 -O3 -DNDEBUG，再叠全量 -g 会让 cc1plus 峰值内存翻倍。
+    # Linux 大 TU（pluginpage.cpp ~7k 行 / api.cpp ~6.7k 行）单个就要 2~4GB，
+    # 之前 make -j8 被 OOM killer 杀掉就是这里放大的。产物最后还要 strip，
+    # 所以只保留行号级调试信息，够看崩溃栈，内存省一大截。
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -g1 -fno-var-tracking")
+        # 掐住 GCC 的 GC 阈值：默认值按物理内存自动放大（8G 机器上堆能涨到 1GB+ 才回收），
+        # 这里压到「涨 10% 或 128MB 就回收」——单 TU 峰值内存明显下降，编译稍慢
+        set(QC_LOWMEM_PARAMS --param=ggc-min-expand=10 --param=ggc-min-heapsize=131072)
+    else()
+        set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -g")
+        set(QC_LOWMEM_PARAMS)
+    endif()
     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} -g")
 
     target_compile_definitions(qiancao PRIVATE
         QT_NO_ACCESSIBILITY
         ENCRYPTION_KEY="${KEY_CONTENT}"
     )
+    target_compile_options(qiancao PRIVATE ${QC_LOWMEM_PARAMS})
 endif()
 
 # ==================== macOS / iOS 应用设置 ====================

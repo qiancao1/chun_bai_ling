@@ -390,6 +390,9 @@ QString NodePluginManager::processApiRequest(const QString& uuid, const QString&
     else if (method == "batchRemoveMembers") api_id = 24;
     else if (method == "getGroupBlacklist") api_id = 25;
     else if (method == "modifyGroupBlacklist") api_id = 26;
+    // 重载 / 更新自己（参数1 = 空 或 插件市场 JSON）。驼峰和下划线两种写法都认，
+    // 方便 JS 侧既写 api.reloadPlugin(...) 也写 api.reload_plugin(...)。
+    else if (method == "reloadPlugin" || method == "reload_plugin") api_id = 27;
 
 
     else if (method == "ok") api_id = 10002;
@@ -402,7 +405,8 @@ QString NodePluginManager::processApiRequest(const QString& uuid, const QString&
     bool hasAppid = true;
     if (api_id == 1  // outlog
         || api_id == 7  // botlist
-        || api_id == 10) // http_request
+        || api_id == 10 // http_request
+        || api_id == 27) // reloadPlugin：参数1 就是 JSON / 空串，没有 appid 这一位
     {
         hasAppid = false;
     }
