@@ -210,7 +210,9 @@ AccountPage::AccountPage(QWidget *parent)
     m_scrollArea->setWidgetResizable(true);
     m_scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_scrollArea->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    m_scrollArea->setFixedWidth(340);
+    // 宽度要覆盖「卡片 + 垂直滚动条(10px)」：340 时滚动条一出现，卡片可用的内容区
+    // 只剩 330，卡片的最小宽度一超标就会横向溢出（右侧按钮被裁、下面那行「+ 添加账号」跟着出框）。
+    m_scrollArea->setFixedWidth(348);
 
     m_containerWidget = new QWidget;
     m_containerWidget->setObjectName("accountCardContainer");

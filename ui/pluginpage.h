@@ -392,6 +392,21 @@ private:
     QLabel *typeLabel;      // 插件类型徽章（Python / DLL / DLL32 / JS）
 };
 
+// 图标（宫格）模式的列表项：同一份数据压成「图标 + 名字」的方块。
+// 只是**外观**不同，item 本身还是挂在 pluginListWidget 的同一个 model 上
+// （行号 / 拖动排序 / 双击启用全走原逻辑，不需要第二份列表）。
+class PluginIconItemWidget : public QWidget {
+    Q_OBJECT
+public:
+    explicit PluginIconItemWidget(const PluginInfo &info, QWidget *parent = nullptr);
+    void updateInfo(const PluginInfo &info);
+
+private:
+    QLabel *iconLabel;
+    QLabel *statusIndicator;
+    QLabel *nameLabel;
+};
+
 class PluginPage : public QWidget {
     Q_OBJECT
 public:
@@ -593,6 +608,11 @@ public:
     void addPluginItemToUI(int index, const PluginInfo &info);
     void insertPluginItemToUI(int index, const PluginInfo &info);
     void updatePluginItemInUI(int index);
+    // 插件列表「图标 / 列表」显示方式切换。
+    // 只换 viewMode + 每个 item 的 widget，**不动 model**：行号、拖动排序、双击启用都是原逻辑，
+    // 所以不需要维护第二份列表（第二份必然要和 m_pluginList 双向同步，迟早对不上）。
+    void setPluginViewIconMode(bool iconMode);
+    QWidget *createPluginItemWidget(const PluginInfo &info);
     // pip / npm 安装的**实时**输出回调（可空）。每读到一块输出就回调一次：
     //   text    = 该块文本（已按行清洗，可能多行）
     //   isError = 来自 stderr（桌面弹窗标红）
@@ -702,6 +722,8 @@ private:
     QString callSetConfigValue(int index, const QString &id, const QString &value);
     void applyPluginConfig(int index, const QString &id, const QString &value);
     QListWidget *pluginListWidget;
+    bool m_pluginViewIcon = false;      // true = 图标（宫格）模式；false = 列表模式
+    QPushButton *pluginViewModeBtn = nullptr;   // 「图标 / 列表」切换按钮（标题右侧）
     QPushButton *reloadBtn;
     QPushButton *openDirBtn;
     QLabel *detailpathLabel;

@@ -40,11 +40,14 @@
 #include "scrolltextdialog.h"   // 可滚动的只读文本弹窗（内容多的提示用它替代 QMessageBox）
 
 #include <QListWidget>
+#include <QAbstractItemView>   // 强制 ScrollPerPixel：ListMode 默认按「项」滚，滚轮会整屏跳
+#include <QScrollBar>        // 图标模式下调滚动条单步（逐像素滚动的手感修复）
 #include <QScrollArea>
 #include <QCheckBox>
 #include <QLineEdit>
 #include <QLayout>
 #include <QEvent>
+#include <QWheelEvent>       // 插件列表滚轮步长接管（eventFilter）
 #include <QPlainTextEdit>    // pip/npm 安装日志区（纯文本；QTextEdit 在本工程被 #define 成 PlaceholderTextEdit）
 #include <QTextCharFormat>   // 日志按行上色（普通 / stderr / 结果）
 #include <QColor>
@@ -203,6 +206,83 @@ void PluginItemWidget::updateInfo(const PluginInfo &info) {
         statusIndicator->setStyleSheet("background: #a6e3a1; border-radius: 6px;");
     else
         statusIndicator->setStyleSheet("background: #f38ba8; border-radius: 6px;");
+}
+
+// ============ 图标（宫格）模式的列表项 ============
+// 格子尺寸：同时用于 item->setSizeHint、setGridSize 和滚动条单步，三处必须一致。
+// 58px 宽时 260px 的列表一行放 4 个（4×58=232，留出滚动条的余量）；
+// 再窄就会掉回 3 列，再宽又挤不满。
+static const int kPluginIconCellW = 58;
+static const int kPluginIconCellH = 70;
+
+// 和 PluginItemWidget 用同一份 PluginInfo，只是把「一行横排」压成「图标 + 名字」的方块。
+// 它挂在 pluginListWidget 的同一个 model 上（setItemWidget），所以行号 / 拖动排序 /
+// 双击启用全走原逻辑 —— 不需要第二份列表去和 m_pluginList 双向同步。
+PluginIconItemWidget::PluginIconItemWidget(const PluginInfo &info, QWidget *parent)
+    : QWidget(parent)
+{
+    // 同 PluginItemWidget：不带 #objectName 的声明块会传给所有后代，把全局样式覆盖掉
+    setObjectName("qcPluginIconItem");
+    setStyleSheet("#qcPluginIconItem { background: transparent; }");
+
+    QVBoxLayout *vLayout = new QVBoxLayout(this);
+    vLayout->setContentsMargins(1, 3, 1, 2);
+    vLayout->setSpacing(1);
+
+    // 图标固定 42×42，状态灯直接挂在图标右上角（子控件绝对定位，不额外占高度）
+    iconLabel = new QLabel;
+    iconLabel->setFixedSize(42, 42);
+    iconLabel->setAlignment(Qt::AlignCenter);
+    iconLabel->setStyleSheet("border: 1px solid #89b4fa; border-radius: 4px; background: transparent;");
+
+    statusIndicator = new QLabel(iconLabel);
+    statusIndicator->setFixedSize(8, 8);
+    statusIndicator->move(34, 0);
+    statusIndicator->raise();
+
+    nameLabel = new QLabel;
+    nameLabel->setAlignment(Qt::AlignHCenter);
+    nameLabel->setStyleSheet("font-size: 10px; font-weight: bold; color: #111111; background: transparent;");
+    nameLabel->setMinimumWidth(1);   // 允许被压窄，绝不把格子撑宽
+
+    vLayout->addStretch(1);
+    vLayout->addWidget(iconLabel, 0, Qt::AlignHCenter);
+    vLayout->addWidget(nameLabel, 0);
+    vLayout->addStretch(1);
+
+    updateInfo(info);
+}
+
+void PluginIconItemWidget::updateInfo(const PluginInfo &info)
+{
+    QPixmap pix(info.icon);
+    if (!pix.isNull())
+        iconLabel->setPixmap(pix.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    else
+        iconLabel->clear();
+
+    // 格子只有 58px 宽：10px 加粗汉字大约装 5 个，超出的截断（完整信息在 tooltip 里）
+    const QString fullName = info.name.isEmpty() ? QStringLiteral("未命名") : info.name;
+    QString showName = fullName;
+    if (showName.length() > 5)
+        showName = showName.left(4) + QStringLiteral("…");
+    nameLabel->setText(showName);
+
+    const QString tip = QString("%1\n类型：%2    版本：v%3\n作者：%4\n状态：%5")
+                            .arg(fullName,
+                                 pluginTypeName(info.type),
+                                 info.version,
+                                 info.author.isEmpty() ? QStringLiteral("未知作者") : info.author,
+                                 info.enabled ? QStringLiteral("已启用") : QStringLiteral("已禁用"));
+    setToolTip(tip);
+    iconLabel->setToolTip(tip);
+    nameLabel->setToolTip(tip);
+
+    statusIndicator->setStyleSheet(
+        info.enabled
+            ? "background: #a6e3a1; border-radius: 5px; border: 1px solid #FFFFFF;"
+            : "background: #f38ba8; border-radius: 5px; border: 1px solid #FFFFFF;");
+    statusIndicator->raise();
 }
 
 // 指令配置的结构迁移（2026-10-20 起「按机器人区分」）：
@@ -364,6 +444,31 @@ void PluginPage::setupUi()
     QLabel *listTitle = new QLabel("插件列表(双击启用)");
     listTitle->setStyleSheet("font-size: 16px; font-weight: bold; color: #222222; margin: 4px;");
 
+    // 标题右侧：「图标 / 列表」显示方式切换（只换外观，不动数据）
+    pluginViewModeBtn = new QPushButton("图标");
+    pluginViewModeBtn->setFixedSize(54, 24);
+    pluginViewModeBtn->setCheckable(true);   // 勾选态 = 当前正处在图标模式
+    pluginViewModeBtn->setCursor(Qt::PointingHandCursor);
+    pluginViewModeBtn->setToolTip("在「图标」和「列表」两种显示方式之间切换");
+    pluginViewModeBtn->setStyleSheet(
+        "QPushButton { padding: 0px; font-size: 12px; font-weight: 700;"
+        "  color: #FF7F32; background: #FFF9F2;"
+        "  border: 1px solid #F0B680; border-radius: 6px; }"
+        "QPushButton:hover { background: #FFF0DE; border-color: #FF914D; }"
+        "QPushButton:checked { background: #FF914D; color: #FFFFFF; border-color: #FF914D; }");
+    connect(pluginViewModeBtn, &QPushButton::clicked, this, [this]() {
+        setPluginViewIconMode(!m_pluginViewIcon);
+        g_config["plugin_view_icon"] = m_pluginViewIcon;   // 记住上次选择
+        saveConfig();
+    });
+
+    QHBoxLayout *titleRow = new QHBoxLayout;
+    titleRow->setContentsMargins(0, 0, 2, 0);
+    titleRow->setSpacing(4);
+    titleRow->addWidget(listTitle);
+    titleRow->addStretch();
+    titleRow->addWidget(pluginViewModeBtn);
+
     pluginListWidget = new QListWidget;
     pluginListWidget->setFixedWidth(260);
     pluginListWidget->setSpacing(2);
@@ -375,6 +480,8 @@ void PluginPage::setupUi()
     pluginListWidget->setDefaultDropAction(Qt::MoveAction); // 确保移动动作
     // 假设在类的构造函数或初始化函数中
     connect(pluginListWidget, &QListWidget::itemDoubleClicked, this, &PluginPage::onItemDoubleClicked);
+    // 滚轮步长接管（见 PluginPage::eventFilter）：图标模式的逐像素滚动太磨人
+    pluginListWidget->viewport()->installEventFilter(this);
     addPluginBtn  = new QPushButton("添加-DLL");
     addScriptBtn  = new QPushButton("添加-脚本");     // Python / JS 合并：选目录后按 main.py / main.js 自动分流
     addScriptBtn->setToolTip("选择插件文件夹（内含 main.py 或 main.js）");
@@ -385,10 +492,15 @@ void PluginPage::setupUi()
     btnRow->addWidget(addPluginBtn);
     btnRow->addWidget(addScriptBtn);
     btnRow->addWidget(importBtn);
-    leftLayout->addWidget(listTitle);
+    leftLayout->addLayout(titleRow);
     leftLayout->addWidget(pluginListWidget);
     leftLayout->addLayout(btnRow);
     leftLayout->setContentsMargins(5,5,5,5);
+
+    // 恢复上次的显示方式（此刻 m_pluginList 还是空的，这里只设 view 属性 + 按钮文字）。
+    // ⚠ 必须两种模式都过一遍：列表模式也要靠它把滚动模式改成 ScrollPerPixel，
+    //   否则 Qt 默认的 ScrollPerItem 会让滚轮按「行号」跳（一格滚 48 个插件）。
+    setPluginViewIconMode(g_config.value("plugin_view_icon").toBool(false));
 
     // ========== 中间：账号列表（原 rightCheckList） ==========
     QWidget *middleWidget = new QWidget;
@@ -1037,6 +1149,74 @@ void PluginPage::updatePlugin(int index, const PluginInfo &newInfo) {
     m_pluginList[index] = newInfo;
     updatePluginItemInUI(index);
 }
+// 按当前显示方式建一个列表项控件（列表 = 横排一行 / 图标 = 宫格方块）
+QWidget *PluginPage::createPluginItemWidget(const PluginInfo &info) {
+    if (m_pluginViewIcon)
+        return new PluginIconItemWidget(info);
+    return new PluginItemWidget(info);
+}
+
+// 切换「图标 / 列表」显示方式。
+// ⚠ 改完 viewMode / sizeHint 之后 view 的 item 几何不会立刻重算（doItemsLayout 是私有的），
+//   所以这里直接清空、按 m_pluginList 重建一遍：顺序天然与数据一致，也不留中间态。
+void PluginPage::setPluginViewIconMode(bool iconMode) {
+    m_pluginViewIcon = iconMode;
+
+    if (pluginViewModeBtn) {
+        // 按钮上写的是「点一下会切到什么」；勾选态表示当前正处在图标模式
+        pluginViewModeBtn->setText(iconMode ? QStringLiteral("列表") : QStringLiteral("图标"));
+        pluginViewModeBtn->setChecked(iconMode);
+    }
+    if (!pluginListWidget) return;
+
+    // 滚轮接管（eventFilter）重新挂一次：installEventFilter 不去重，先 remove 才不会叠加。
+    // 顺带兜住「viewport 被重建」的情况（那时旧的 filter 就失效了）。
+    pluginListWidget->viewport()->removeEventFilter(this);
+    pluginListWidget->viewport()->installEventFilter(this);
+
+    const int prevRow = pluginListWidget->currentRow();
+
+    pluginListWidget->blockSignals(true);
+
+    if (iconMode) {
+        pluginListWidget->setViewMode(QListView::IconMode);
+        pluginListWidget->setResizeMode(QListView::Adjust);
+        pluginListWidget->setMovement(QListView::Static);
+        pluginListWidget->setGridSize(QSize(kPluginIconCellW, kPluginIconCellH));
+        pluginListWidget->setSpacing(0);
+        pluginListWidget->setWordWrap(true);
+        pluginListWidget->setUniformItemSizes(true);
+    } else {
+        pluginListWidget->setViewMode(QListView::ListMode);
+        pluginListWidget->setMovement(QListView::Static);
+        pluginListWidget->setGridSize(QSize());
+        pluginListWidget->setSpacing(2);
+        pluginListWidget->setUniformItemSizes(false);
+    }
+
+    // ⚠ 必须放在 setViewMode **之后**：切 IconMode 时 Qt 会把滚动模式/步长重置。
+    //   两种模式都强制「逐像素」滚动：ListMode 默认是 ScrollPerItem —— 那时
+    //   verticalScrollBar 的 value / 范围是**行号**不是像素，滚轮里写 +96
+    //   就等于往下跳 96 个插件（表现就是「瞬间跳三十个、直接到底」）。
+    //   singleStep 只影响滚动条两侧的箭头按钮，与滚轮保持一致即可（图标一格 / 列表两行）。
+    pluginListWidget->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    pluginListWidget->verticalScrollBar()->setSingleStep(iconMode ? kPluginIconCellH : 244);
+
+    pluginListWidget->clear();
+    for (int i = 0; i < m_pluginList.size(); ++i)
+        addPluginItemToUI(i, m_pluginList[i]);
+
+    if (prevRow >= 0 && prevRow < pluginListWidget->count())
+        pluginListWidget->setCurrentRow(prevRow);
+    pluginListWidget->blockSignals(false);
+
+    // 重建期间 currentRowChanged 被屏蔽了，选中态 / 右侧详情手动对齐一次
+    if (prevRow >= 0 && prevRow < m_pluginList.size()) {
+        currentSelected_index = prevRow;
+        updatePluginItemInUI(prevRow);   // 内部会顺带刷详情面板
+    }
+}
+
 // 在末尾添加一个 UI 条目
 void PluginPage::addPluginItemToUI(int index, const PluginInfo &info) {
     QListWidgetItem *item = new QListWidgetItem;
@@ -1044,10 +1224,9 @@ void PluginPage::addPluginItemToUI(int index, const PluginInfo &info) {
         item->setData(Qt::UserRole, info.path);  // 唯一标识
     else
         item->setData(Qt::UserRole, info.uuid);  // 唯一标识
-    item->setSizeHint(QSize(0, 48));
-    PluginItemWidget *widget = new PluginItemWidget(info);
+    item->setSizeHint(m_pluginViewIcon ? QSize(kPluginIconCellW, kPluginIconCellH) : QSize(0, 48));
     pluginListWidget->addItem(item);
-    pluginListWidget->setItemWidget(item, widget);
+    pluginListWidget->setItemWidget(item, createPluginItemWidget(info));
 }
 
 // 在指定位置插入 UI 条目
@@ -1057,21 +1236,21 @@ void PluginPage::insertPluginItemToUI(int index, const PluginInfo &info) {
         item->setData(Qt::UserRole, info.path);  // 唯一标识
     else
         item->setData(Qt::UserRole, info.uuid);  // 唯一标识
-    item->setSizeHint(QSize(0, 66));
-    PluginItemWidget *widget = new PluginItemWidget(info);
+    item->setSizeHint(m_pluginViewIcon ? QSize(kPluginIconCellW, kPluginIconCellH) : QSize(0, 66));
     pluginListWidget->insertItem(index, item);
-    pluginListWidget->setItemWidget(item, widget);
+    pluginListWidget->setItemWidget(item, createPluginItemWidget(info));
 }
 
 // 更新指定位置的 Widget 内容（复用 Widget，避免重建）
 void PluginPage::updatePluginItemInUI(int index) {
     QListWidgetItem *item = pluginListWidget->item(index);
     if (!item) return;
-    PluginItemWidget *widget = qobject_cast<PluginItemWidget*>(
-        pluginListWidget->itemWidget(item));
-    if (widget) {
-        widget->updateInfo(m_pluginList[index]);  // 需要在 PluginItemWidget 中实现此方法
-    }
+    QWidget *itemW = pluginListWidget->itemWidget(item);
+    // 两种显示方式各有一份 updateInfo，按实际挂的 widget 类型分发
+    if (PluginItemWidget *w = qobject_cast<PluginItemWidget*>(itemW))
+        w->updateInfo(m_pluginList[index]);
+    else if (PluginIconItemWidget *w2 = qobject_cast<PluginIconItemWidget*>(itemW))
+        w2->updateInfo(m_pluginList[index]);
     if(currentSelected_index==index)
         updateDetailPanel(index);
 }
@@ -1254,7 +1433,7 @@ QString redirectPluginCmdsMarkdown(const QString &input, const QString &uuid, in
     while (it.hasNext()) {
         const QRegularExpressionMatch m = it.next();
         const int start = m.capturedStart();
-        output += input.mid(lastIndex, start - lastIndex);
+        output += input.midRef(lastIndex, start - lastIndex);
 
         const QString showText = m.captured(1);
         const QString target   = m.captured(2);
@@ -4241,6 +4420,39 @@ void PluginPage::updateConfigScrollHeight()
 // 视口宽度一变（首次布局 / 拉窗口 / 拖 splitter）折行数就变，高度得跟着重算
 bool PluginPage::eventFilter(QObject *obj, QEvent *event)
 {
+    // 插件列表滚轮：接管后**一格轮子固定走一个量**（图标 = 一格高 70px，列表 = 2 行 96px）。
+    // 前提是 setPluginViewIconMode 里把两种模式都设成 ScrollPerPixel（刻度 = 像素）；
+    // 若退回 ScrollPerItem，滚动条刻度变成「行号」，这里的 +96 就会一下跳 96 个插件。
+    if (pluginListWidget && obj == pluginListWidget->viewport()
+        && event->type() == QEvent::Wheel) {
+        QWheelEvent *we = static_cast<QWheelEvent *>(event);
+        QScrollBar *sb = pluginListWidget->verticalScrollBar();
+
+        // 触摸板 / 高精度滚轮：逐像素跟手，不放大
+        const int pixelDy = we->pixelDelta().y();
+        if (pixelDy != 0) {
+            sb->setValue(sb->value() - pixelDy);
+            return true;
+        }
+
+        const int dy = we->angleDelta().y();
+        if (dy == 0)
+            return true;   // 纯横向滚动：吞掉，别让列表横向乱跑
+
+        // 一次滚轮事件**只走一格**（图标 = 一个格子高，列表 = 一行）。
+        // ① 不要用 dy/120 算格数再乘：有的鼠标/驱动一格会发 240、360，
+        //    有的干脆把一格拆成好几个事件，按格数放大就会「一下滚到底」。
+        // ② 40ms 内的连续事件直接吞掉：同一格轮子被拆成多个事件时只算一格。
+        static QElapsedTimer s_wheelGuard;
+        if (s_wheelGuard.isValid() && s_wheelGuard.elapsed() < 40)
+            return true;
+        s_wheelGuard.restart();
+
+        const int unit = m_pluginViewIcon ? kPluginIconCellH : 244;   // 图标 = 一格高；列表 = 2 行
+        sb->setValue(sb->value() - (dy > 0 ? unit : -unit));
+        return true;
+    }
+
     if (configScroll && obj == configScroll->viewport()
         && event->type() == QEvent::Resize && configScroll->isVisible()) {
         updateConfigScrollHeight();

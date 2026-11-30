@@ -30,8 +30,8 @@ void CardWidget::setupUI() {
     setCursor(Qt::PointingHandCursor);
 
     QHBoxLayout *mainLayout = new QHBoxLayout(this);
-    mainLayout->setContentsMargins(8, 6, 8, 6);
-    mainLayout->setSpacing(8);
+    mainLayout->setContentsMargins(6, 6, 6, 6);
+    mainLayout->setSpacing(6);
 
     // 头像
     m_avatarLabel = new QLabel;
@@ -53,6 +53,12 @@ void CardWidget::setupUI() {
     nameLayout->setSpacing(5);
     m_nicknameLabel = new QLabel;
     m_nicknameLabel->setStyleSheet("background: transparent; color: #17202A; font-weight: 800; font-size: 13px;");
+    // ⚠ 必须给一个显式最小宽度：QLabel 没有 wordWrap 时 minimumSizeHint 就是整段文本宽度，
+    // 昵称一长就把卡片的最小宽度顶到超过滚动区可视宽 → 右侧「登录/删除」被裁到框外、
+    // 下面那行「+ 添加账号」跟着一起溢出。
+    // 设成 1 之后布局可以把标签压窄（文字被裁一点点），而不是把整张卡片撑宽。
+    // 注意别改成 QSizePolicy::Ignored —— 那会让标签去抢横向空间，把类型徽章挤到屏幕中间。
+    m_nicknameLabel->setMinimumWidth(1);
 
     m_typeLabel = new QLabel;
     m_typeLabel->setStyleSheet("color: #000; font-size: 10px; background-color: #FF9E90; padding: 1px 7px; border-radius: 8px;");
@@ -70,6 +76,7 @@ void CardWidget::setupUI() {
     // 第二行：在线时长
     m_durationLabel = new QLabel;
     m_durationLabel->setStyleSheet("background: transparent; color: #596579; font-size: 11px;");
+    m_durationLabel->setMinimumWidth(1);   // 同上：允许被压窄，别撑宽卡片
     infoLayout->addWidget(m_durationLabel);
 
     // 第三行：收/发统计
@@ -79,6 +86,9 @@ void CardWidget::setupUI() {
     m_sentLabel = new QLabel;
     m_receivedLabel->setStyleSheet("background: transparent; color: #596579; font-size: 11px;");
     m_sentLabel->setStyleSheet("background: transparent; color: #596579; font-size: 11px;");
+    // 统计数字会一直长（累计/收发），同样不许它撑宽卡片
+    m_receivedLabel->setMinimumWidth(1);
+    m_sentLabel->setMinimumWidth(1);
     statsLayout->addWidget(m_receivedLabel);
     statsLayout->addWidget(m_sentLabel);
     statsLayout->addStretch();

@@ -2719,4 +2719,20 @@ void MainWindow::applyStyleSheet()
         QTableWidget { border: 1px solid #AE8AB1; gridline-color: #d0d0d0; }
         QHeaderView::section { background-color: #f5f5f5; border: 1px solid #d0d0d0; }
     )")));
+
+    // ---- QToolTip 必须单独用「应用级」样式表 ----
+    // tooltip 是独立的**顶层窗口**，setStyleSheet 到 MainWindow 上根本管不到它；
+    // Windows 深色模式下系统按 COLOR_INFOBK 给它深底浅字（黑框白字），
+    // 跟整套浅色界面割裂得很明显（插件图标的 tooltip 一眼就能看到）。
+    // ⚠ 这里只写 QToolTip 一条规则：控件自己的样式表优先级更高，不会被这条影响。
+    qApp->setStyleSheet(QStringLiteral(
+        "QToolTip {"
+        "  background-color: #FFFDF9;"
+        "  color: #263241;"
+        "  border: 1px solid #F0B680;"
+        "  border-radius: 4px;"
+        "  padding: 4px 6px;"
+        "  font-family: \"Segoe UI\", \"Microsoft YaHei\", sans-serif;"
+        "  font-size: 12px;"
+        "}"));
 }
