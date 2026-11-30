@@ -734,10 +734,22 @@ QString uploadImageByPath(const QString &serverUrl, const QString &localPath, in
 
     QString url = serverUrl +"/upload_by_path";
     QByteArray data = QString(R"({"path":"%1"})").arg(localPath).toUtf8();
-    std::future<QByteArray> future = NetManager::instance()->post(url, data, QHash<QString,QString>(), timeoutMs);
-    QString responseBody = future.get();
+    // ⚠ 必须 try/catch：NetManager::post 在失败 / 超时 / 被 abort 时是
+    //   promise->set_exception(...)，get() 抛 std::runtime_error。
+    //   设置页「测试接口」在 GUI 线程直接调本函数，不接住 = std::terminate（进程直接没）。
+    QByteArray responseBody;
+    try {
+        std::future<QByteArray> future = NetManager::instance()->post(url, data, QHash<QString,QString>(), timeoutMs);
+        responseBody = future.get();
+    } catch (const std::exception &e) {
+        if (errorMsg) *errorMsg = QString("Request failed: %1").arg(e.what());
+        return QString();
+    } catch (...) {
+        if (errorMsg) *errorMsg = QStringLiteral("Request failed");
+        return QString();
+    }
     QJsonParseError parseErr;
-    QJsonDocument doc = QJsonDocument::fromJson(responseBody.toUtf8(), &parseErr);
+    QJsonDocument doc = QJsonDocument::fromJson(responseBody, &parseErr);
     if (parseErr.error != QJsonParseError::NoError) {
         if (errorMsg) *errorMsg = QString("JSON parse error: %1").arg(parseErr.errorString());
         return QString();

@@ -83,11 +83,18 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.2.214"
-#define APP_BUILD_NUMBER 214
+#define APP_VERSION_STR "v1.6.3.219"
+#define APP_BUILD_NUMBER 219
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.6.3.219  (2026-11-30)
+- 优化 签到延迟耗时
+- 优化 图片缓存占用
+- 移除 cnb图床
+- 修复 post 堵塞函数 抛出异常无try捕获 被全局捕获重启问题
+- 修复 上传文件的一个错误？实际上好像是正常上传的 但是他没按照我要求跑
+
 ## v1.6.2.214  (2026-11-25)
 - 修复 webhook签名
 - 增加 json导入插件 可以使用其他 插件作者提供的 json代码 快速导入
@@ -500,7 +507,6 @@ MainWindow::MainWindow(QWidget *parent): QMainWindow(parent), resizing(false), e
         QQBindLogin &mgr = QQBindLogin::instance();
         mgr.poll();
 
-        g_cnb.qcjs++;
         if(logPage->m_active){
             logPage->leiji++;
             if(logPage->leiji>200)
@@ -995,7 +1001,7 @@ void MainWindow::setupUi()
     // 原「高级配置」这一层（configGroupBox + 6 个 tab）已经取消：
     // 基础设置 / 按钮生成 / 内置功能 / 黑名单管理 / 违禁词过滤 直接变成顶部导航项，
     // HTML制图页按需求下线。原来挂在 configTabWidget::currentChanged 上的
-    // 「cnb / cos 临时停用」提示逻辑，已挪到 btnGroup 的 idClicked（id==5）。
+    // 「cos 临时停用」提示逻辑，已挪到 btnGroup 的 idClicked（id==5）。
 
 
 
@@ -1078,11 +1084,6 @@ void MainWindow::setupUi()
 
                 // 原来挂在「高级配置 → 基础设置」tab 上的图床停用提示，跟到这里
                 if (id == 5 && !框架退出) {
-                    if(setA->m_cnb->isChecked()!=g_cnb.e){
-                        setA->m_cnb->setChecked(g_cnb.e);
-                        QMessageBox::warning(nullptr,"临时关闭","cnb 图床因连续16次上传失败 已临时停用，如果需要开启请打勾开个点击保存按钮,"
-                                                                  "\n\n注意 重启后仍然自动启用，你需要点击一次保存 才会关闭");
-                    }
                     if(setA->m_cos->isChecked()!=g_cos.e){
                         setA->m_cos->setChecked(g_cos.e);
                         QMessageBox::warning(nullptr,"临时关闭","cos 图床因连续16次上传失败 已临时停用，如果需要开启请打勾开个点击保存按钮,"

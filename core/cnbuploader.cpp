@@ -1,4 +1,5 @@
 #include <QObject>
+#include <QDebug>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QFile>
@@ -10,354 +11,20 @@
 #include <qmessageauthenticationcode.h>
 #include "netmanager.h"   // 请替换为实际路径
 #include "global.h"
+#include "cnbuploader.h"  // ImgUploadCtx / ImgUploadResult / 渠道链入参出参
+#include "qqbotclient.h"  // 渠道 3 要调 uploadRichMediaPoolAsync（友元）
 
-QJsonObject getUploadUrlSync(const QString &fileName, qint64 size)
-{
-    QString url = QString("https://api.cnb.cool/%1/-/upload/imgs").arg(g_cnb.repo);
-
-    QHash<QString, QString> headers;
-    headers["Content-Type"] = "application/json";
-    headers["Accept"] = "application/json";
-    headers["Authorization"] = "Bearer " + g_cnb.key;
-
-    QJsonObject body;
-    body["name"] = fileName;
-    body["size"] = size;
-    QByteArray jsonData = QJsonDocument(body).toJson();
-
-    auto future = NetManager::instance()->post(url, jsonData, headers, 30000);
-    try {
-        QString response = future.get();   // 阻塞等待
-
-        QJsonDocument doc = QJsonDocument::fromJson(response.toUtf8());
-        QJsonObject obj = doc.object();
-        if (obj.contains("upload_url")) {
-            return obj;
-        } else {
-            //qWarning() << "响应缺少 upload_url 字段:" << response;
-            return QJsonObject();
-        }
-    } catch (const std::exception &e) {
-        //qWarning() << "POST 请求异常:" << e.what();
-
-        return QJsonObject();
-    }
-}
-void DelFileSync_Cnb()
-{
-
-    if(!g_cnb.e || g_cnb.key.isEmpty() || g_cnb.repo.isEmpty()) return;
-    if(g_cnb.qcjs<60) return;
-    g_cnb.qcjs=0;
-    QString url = QString("https://api.cnb.cool/%1/-/list-assets?page=1&page_size=5000").arg(g_cnb.repo);
-    QHash<QString, QString> headers;
-    headers["Accept"] = "application/vnd.cnb.api+json";
-    headers["Authorization"] = "Bearer " + g_cnb.key;
-    auto future = NetManager::instance()->get(url, headers, 30000);
-
-
-    try {
-        QString response = future.get();   // 阻塞等待
-
-        QJsonDocument doc = QJsonDocument::fromJson(response.toUtf8());
-        QJsonArray arr = doc.array();
-        QDateTime currentUTC = QDateTime::currentDateTimeUtc();
-        int i=0;
-        for (const auto &a : std::as_const(arr))
-        {
-            QJsonObject obj = a.toObject();
-            const QString created_at = obj["created_at"].toString();
-            QDateTime createdUTC = QDateTime::fromString(created_at, Qt::ISODate);
-
-            if (createdUTC.isValid()) {
-                qint64 secondsDiff = createdUTC.secsTo(currentUTC);
-                if (secondsDiff >= 0 && secondsDiff < 300) {
-                    continue;
-                }
-            }
-            i++;
-            const QString url2 = QString("https://api.cnb.cool/%1/-/assets/%2").arg(g_cnb.repo,obj["id"].toString());
-            NetManager::instance()->Delete2(url2,QByteArray(), headers);
-        }
-        AppendEventLog(QString("本次删除Cnb图片：%1张").arg(i));
-        return ;
-    } catch (const std::exception &e) {
-        //qWarning() << "api.cnb.cool 请求异常:" << e.what();
-    }
-    return ;
-}
-
-// 同步执行 PUT 上传（使用 NetManager::put），返回最终访问链接
-QString putFile(const QByteArray &fileData, const QJsonObject &uploadInfo)
-{
-    QString uploadUrl = uploadInfo["upload_url"].toString();
-    QString token = uploadInfo["token"].toString();
-    QJsonObject form = uploadInfo["form"].toObject();
-
-    // 如果 form 非空，将参数拼接到 URL
-    QUrl url(uploadUrl);
-    if (!form.isEmpty()) {
-        QUrlQuery query;
-        for (auto it = form.begin(); it != form.end(); ++it) {
-            query.addQueryItem(it.key(), it.value().toString());
-        }
-        url.setQuery(query);
-    }
-
-    QHash<QString, QString> headers;
-    headers["Content-Type"] = "application/octet-stream";
-    headers["Content-Length"] = QString::number(fileData.size());
-    if (!token.isEmpty()) {
-        headers["Authorization"] = "Bearer " + token;
-    }
-
-    if(!g_neiw.isEmpty()){
-        auto future = NetManager::instance()->put(uploadUrl, fileData, headers, 30000);
-        try {
-            future.get();   // 等待上传完成（成功无异常，失败抛异常）
-        } catch (const std::exception &e) {
-            //qWarning() << "PUT 请求异常:" << e.what();
-            return QString();
-        }
-    }else{
-        NetManager::instance()->putAsync(uploadUrl, fileData, headers, 30000,
-                                         [&](const QString &response, QNetworkReply::NetworkError error) {
-                                             return ;
-                                         });
-    }
-
-    QJsonObject assets = uploadInfo["assets"].toObject();
-    QString path = assets["path"].toString();
-    QString finalUrl = path.startsWith("http") ? path : "https://cnb.cool" + path;
-    return finalUrl;
-}
-
-QAtomicInt m_index;
-QString uploadFileSync(const QString &filePath)
-{
-    if(g_cnb.repo.isEmpty() || g_cnb.key.isEmpty()) return QString();
-    // 1. 读取文件
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        //qWarning() << "无法打开文件:" << filePath;
-        return QString();
-    }
-    QByteArray fileData = file.readAll();
-    int idx = m_index.fetchAndAddOrdered(1) % 10000;  // 原子递增并返回旧值
-    QString fileName = QString("%1.png").arg(idx);
-    QJsonObject uploadInfo = getUploadUrlSync(fileName, fileData.size());
-    if (uploadInfo.isEmpty()) {
-        g_cnb.errcs++;
-        if(g_cnb.errcs>=16) g_cnb.e = false;
-
-        return QString();
-    }
-    g_cnb.errcs=0;
-
-    return putFile(fileData, uploadInfo);
-}
-
-
-
-QString uploadFileSync_test(const QString &filePath)
-{
-    if(g_cnb.repo.isEmpty() || g_cnb.key.isEmpty()) return QString();
-    // 1. 读取文件
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        QMessageBox::warning(nullptr, "无法打开文件:" , "无法打开文件:" +filePath)  ;
-        return QString();
-    }
-    QByteArray fileData = file.readAll();
-    int idx = m_index.fetchAndAddOrdered(1) % 10000;  // 原子递增并返回旧值
-    QString fileName = QString("%1.png").arg(idx);
-    QJsonObject uploadInfo = getUploadUrlSync(fileName, fileData.size());
-    if (uploadInfo.isEmpty()) {
-        QMessageBox::warning(nullptr, "获取上传URL失败:" ,"获取上传URL失败")  ;
-
-        return QString();
-    }
-
-    QString finalUrl = putFile(fileData, uploadInfo);
-
-    if (finalUrl.isEmpty()) {
-        QMessageBox::warning(nullptr, "put失败:" ,"put失败")  ;
-        return QString();
-    }
-
-    return finalUrl;
-}
-
-
-
-// 上传函数：回调方式，支持自动删除
-void uploadFileAsync(const QString& filePath,
-                     std::function<void(const QString& url, const QString& error)> callback)
-{
-
-    QHash<QString, QString> headers;
-    headers["Content-Type"] = "application/json";
-    headers["Authorization"] = "Bearer " + g_cnb.key;   // 全局 token
-
-    QString url = QString("https://api.cnb.cool/%1/-/upload/files").arg(g_cnb.repo);
-    QFileInfo info(filePath);
-
-    int idx = m_index.fetchAndAddOrdered(1) % 10000;  // 原子递增并返回旧值
-    QString fileName = QString("%1.png").arg(idx);
-
-
-    QJsonObject body;
-    body["name"] = fileName;
-    body["size"] = info.size();
-    QByteArray jsonData = QJsonDocument(body).toJson();
-
-    NetManager::instance()->postAsync(url, jsonData, headers, 30000,
-                                      [=](const QString& response, QNetworkReply::NetworkError err) {
-                                          if (err != QNetworkReply::NoError) {
-                                              if (callback) callback(QString(), "获取上传URL失败: " + response);
-                                              return;
-                                          }
-
-                                          QJsonDocument doc = QJsonDocument::fromJson(response.toUtf8());
-                                          if (doc.isNull()) {
-                                              if (callback) callback(QString(), "无效的 JSON 响应");
-                                              return;
-                                          }
-                                          QJsonObject obj = doc.object();
-                                          if (obj.isEmpty()) {
-                                              if (callback) callback(QString(), "响应为空");
-                                              return;
-                                          }
-
-                                          QString uploadUrl = obj["upload_url"].toString();
-                                          QString token = obj["token"].toString();
-                                          QJsonObject assets = obj["assets"].toObject();
-                                          QJsonObject form = obj["form"].toObject();
-
-                                          // 2. 读取本地文件
-                                          QFile file(filePath);
-                                          if (!file.open(QIODevice::ReadOnly)) {
-                                              if (callback) callback(QString(), "无法打开文件: " + filePath);
-                                              return;
-                                          }
-                                          QByteArray fileData = file.readAll();
-                                          file.close();
-
-                                          QHash<QString, QString> putHeaders;
-                                          putHeaders["Content-Type"] = "application/octet-stream";
-                                          putHeaders["Content-Length"] = QString::number(fileData.size());
-                                          if (!token.isEmpty())
-                                              putHeaders["Authorization"] = "Bearer " + token;
-
-                                          // 处理 form 参数（拼接到 URL query）
-                                          if (!form.isEmpty()) {
-                                              QUrl urlObj(uploadUrl);
-                                              QUrlQuery query(urlObj);
-                                              for (auto it = form.begin(); it != form.end(); ++it) {
-                                                  query.addQueryItem(it.key(), it.value().toString());
-                                              }
-                                              urlObj.setQuery(query);
-                                              uploadUrl = urlObj.toString();
-                                          }
-
-                                          // 4. 发起 PUT 异步上传
-                                          NetManager::instance()->putAsync(uploadUrl, fileData, putHeaders, 30000,
-                                                                           [=](const QString& putResp, QNetworkReply::NetworkError putErr) {
-                                                                               if (putErr != QNetworkReply::NoError) {
-                                                                                   if (callback) callback(QString(), "文件上传失败: " + putResp);
-                                                                                   return;
-                                                                               }
-
-                                                                               // 5. 构造最终访问 URL
-                                                                               QString path = assets["path"].toString();
-                                                                               QString finalUrl = path;
-                                                                               if (!finalUrl.startsWith("http"))
-                                                                                   finalUrl = "https://cnb.cool" + finalUrl;
-                                                                               // 7. 回调成功
-                                                                               if (callback) callback(finalUrl, QString());
-                                                                           });
-                                      });
-}
-
-
-void doCnbUpload(const QByteArray &fileData, std::function<void(QString)> callback)
-{
-    if (!g_cnb.e) {
-        callback(QString());
-        return;
-    }
-    int idx = m_index.fetchAndAddOrdered(1) % 10000;
-    QString fileName = QString("%1.png").arg(idx);
-
-    QString url = QString("https://api.cnb.cool/%1/-/upload/imgs").arg(g_cnb.repo);
-
-    QHash<QString, QString> headers;
-    headers["Content-Type"] = "application/json";
-    headers["Accept"] = "application/json";
-    headers["Authorization"] = "Bearer " + g_cnb.key;
-
-    QJsonObject body;
-    body["name"] = fileName;
-    body["size"] = fileData.size();
-    QByteArray jsonData = QJsonDocument(body).toJson();
-
-    // 原实现 getUploadUrlSync 阻塞等上传地址；改纯异步，保证回调链全程不占线程等待
-    NetManager::instance()->postAsync(
-        url,
-        jsonData,
-        headers,
-        30000,
-        [fileData, callback](const QString &response, QNetworkReply::NetworkError) {
-            QJsonDocument doc = QJsonDocument::fromJson(response.toUtf8());
-            QJsonObject uploadInfo = doc.object();
-            if (!uploadInfo.contains("upload_url"))
-                uploadInfo = QJsonObject();
-            if (uploadInfo.isEmpty()) {
-                callback(QString());
-                return;
-            }
-
-            QString uploadUrl = uploadInfo["upload_url"].toString();
-            QString token = uploadInfo["token"].toString();
-            QJsonObject form = uploadInfo["form"].toObject();
-
-            QUrl u(uploadUrl);
-            if (!form.isEmpty()) {
-                QUrlQuery query;
-                for (auto it = form.begin(); it != form.end(); ++it)
-                    query.addQueryItem(it.key(), it.value().toString());
-                u.setQuery(query);
-            }
-
-            QHash<QString, QString> headers2;
-            headers2["Content-Type"] = "application/octet-stream";
-            headers2["Content-Length"] = QString::number(fileData.size());
-            if (!token.isEmpty())
-                headers2["Authorization"] = "Bearer " + token;
-
-            struct Ctx { QJsonObject uploadInfo; };
-            auto ctx = std::make_shared<Ctx>();
-            ctx->uploadInfo = uploadInfo;
-
-            NetManager::instance()->putAsync(
-                uploadUrl,
-                fileData,
-                headers2,
-                30000,
-                [ctx, callback](const QString &response, QNetworkReply::NetworkError error) {
-                    if (error == QNetworkReply::NoError) {
-                        QJsonObject assets = ctx->uploadInfo["assets"].toObject();
-                        QString path = assets["path"].toString();
-                        QString finalUrl = path.startsWith("http") ? path : "https://cnb.cool" + path;
-                        callback(finalUrl);
-                    } else {
-                        callback(QString());
-                    }
-                }
-                );
-        });
-}
-
+// ============================================================================
+// 图床渠道表（uploadimgCb 的 index 顺序，2026-11-29 调整）
+//   0 COS     腾讯云对象存储
+//   1 本地    upload()               —— 本机 HTTP 图床
+//   2 远程    uploadImageByPathAsync —— 本机另一个图床服务（写死 127.0.0.1）
+//   3 富媒体  doRichMediaUpload      —— 真正的 QQ 富媒体上传（uploadRichMediaPoolAsync）：
+//                                       走 cos put 链接池复用，链接发完消息后回池；
+//                                       需要调用方传 ImgUploadCtx（cli/targetType/openid）
+//   4 CDN     uploadToMhimgAsync     —— 第三方图床（upload.api.cli.im，草料），最后兜底
+// CNB 渠道已整体移除（含设置页 UI、g_cnb、定时清理、测试按钮）。
+// ============================================================================
 
 void uploadToMhimgAsync(const QByteArray &imageData,
                         const QString &originalFileName,
@@ -495,7 +162,6 @@ void uploadImageByPathAsync(const QString &serverUrl,
 
 
 
-
 static QString hmacSha1Hex(const QString &key, const QString &data)
 {
     QMessageAuthenticationCode code(QCryptographicHash::Sha1, key.toUtf8());
@@ -613,13 +279,14 @@ QString uploadFileSync_cos(const QString &localPath)
     // 1. 读取文件数据
     QFile file(localPath);
     if (!file.open(QIODevice::ReadOnly)) {
-        //qWarning() << "Failed to open file:" << localPath;
         return QString();
     }
     QByteArray data = file.readAll();
     file.close();
-    QString objectKey = generateObjectKey();
+    if (data.isEmpty())
+        return QString();
 
+    QString objectKey = generateObjectKey();
     QString encodedKey = QUrl::toPercentEncoding(objectKey);
     QString url = g_cos.baseUrl + "/" + encodedKey;
 
@@ -630,23 +297,35 @@ QString uploadFileSync_cos(const QString &localPath)
     QString path = "/" + objectKey;  // 注意：使用原始 objectKey，未编码，但签名规范要求原始字符串
     QString auth = generateAuthorization(g_cos.secretId, g_cos.secretKey, "PUT", path, g_cos.host);
     headers.insert("Authorization", auth);
-    if(!g_neiw.isEmpty()){
-        NetManager::instance()->putAsync(url, data, headers, 30000,
-                                         [&](const QString &response, QNetworkReply::NetworkError error) {
-                                             if (error == QNetworkReply::NoError) {
-                                                 g_cos.errcs=0;
-                                             } else {
-                                                 g_cos.errcs++;
-                                                 if(g_cos.errcs>=16)
-                                                 {
-                                                     g_cos.e = false;
-                                                 }
-                                             }
-                                         });
-    }else{
-        auto f =  NetManager::instance()->put(url, data, headers, 30000);
+
+    // 4. 公网 / 内网都走同一个 put —— 内网改写由 buildCosPutRequest 统一处理（put 和 putAsync 都调它），
+    //    所以不用再按 g_neiw 分叉。旧的内网分支是 putAsync + [&] 引用捕获：函数早就返回了，
+    //    回调还在别的线程跑，抓的是已销毁的栈变量；而且它不等结果就把 URL 返回，测试拿到的是空对象链接。
+    //
+    //    ⚠ 必须 try/catch：NetManager::put 在 HTTP 失败 / 超时 / 被 abort 时是
+    //      promise->set_exception(...)，get() 会抛 std::runtime_error。
+    //      设置页「测试接口」是在 GUI 线程直接调本函数的，异常不接住 = std::terminate，
+    //      表现就是点一下整个进程直接没了（这就是「COS 测试上传会崩」的原因）。
+    bool ok = false;
+    try {
+        std::future<QByteArray> f = NetManager::instance()->put(url, data, headers, 30000);
         f.get();
+        ok = true;
+    } catch (const std::exception &e) {
+        qWarning() << "COS 上传失败:" << localPath << e.what();
+        // 只有设置页「测试接口」调本函数（GUI 线程），写事件日志是安全的
+        AppendEventLog(QString("COS 上传失败: %1 | %2").arg(localPath, QString::fromUtf8(e.what())));
+    } catch (...) {
+        qWarning() << "COS 上传失败(未知异常):" << localPath;
+        AppendEventLog(QString("COS 上传失败(未知异常): %1").arg(localPath));
     }
+
+    if (!ok) {
+        if (++g_cos.errcs >= 16)
+            g_cos.e = false;
+        return QString();
+    }
+    g_cos.errcs = 0;
     return generatePresignedUrl(objectKey);
 }
 void doCosUploadAsync(const QByteArray &data, std::function<void(QString)> callback)
@@ -691,93 +370,186 @@ void doCosUploadAsync(const QByteArray &data, std::function<void(QString)> callb
 
 
 
-// 富媒体（占位，您后续修改）
-void doRichMediaUpload(const QString &filePath, std::function<void(QString)> callback)
+// 富媒体（渠道 3）—— 真正的 uploadRichMediaPool(Async)，走 cos put 链接池复用
+// ----------------------------------------------------------------------------
+// 以前这里是空的，注释写的是「签名拿不到 targetType / openid，做不了真正的上传」。
+// 现在上下文（ImgUploadCtx：cli + targetType + openid）由调用方一路传下来，
+// 这一段就是 processImageTags / processImageTagsAsync 里原来那句「先试富媒体」，
+// 搬进渠道链里统一做 —— 池子、复用捷径（put 覆盖即完成）、占位注册全都不变。
+//
+// ⚠ 出参 parked：uploadRichMediaPool(Async) park 的 put 链接。
+//   必须交给调用方转存到**发送线程**，消息真发出去之后再回池（见 cospool.h 的时序）；
+//   留在这里就永远粘在 NetManager 线程的 thread_local 上，既回不了池、也没法复用。
+// ⚠ 阻塞还是异步由 ImgUploadCtx::blocking 决定：同步发送链用阻塞版（调用方本来就在等），
+//   异步发送链用异步版（不能占死 NetManager 线程池的 worker）。
+// ⚠ 本函数是 QQBotClient 的友元（uploadRichMediaPool(Async) 是私有成员），故不能加 static。
+void doRichMediaUpload(const QByteArray &fileData, const ImgUploadCtx &up,
+                       ImgUploadDone onDone)
 {
-    // 例如：uploadRichMedia(...); 成功后回调 URL，否则空
-    callback(QString());
-}
-
-// uploadimg 的纯回调版：同一回调链（CNB→COS→本地→远程→富媒体→CDN），不占任何线程等待，
-// 完成时调用 onDone(结果 URL 或空串)。onDone 可能在 NetManager 线程池线程触发，
-// 个别同步失败路径（如渠道被禁用直接 callback）在发起线程触发。
-void uploadimgCb(const QString &filePath, std::function<void(QString)> onDone)
-{
-    // 预读文件数据
-    QFile file(filePath);
-    if (!file.open(QIODevice::ReadOnly)) {
-        onDone(QString());
+    ImgUploadResult r;
+    // ⚠ targetType = **消息来源类型**（判定见 core/api.cpp 的 get_url）：
+    //     0 群聊 / 1 频道 / 2 私聊 / 3 频道私聊。
+    //   0 是完全合法的常态值，**不能**拿它当「没有上下文」—— 旧代码写的 `up.targetType == 0`
+    //   等于把群聊的图整条富媒体渠道剔掉（群聊发图会静默降级）。只有越界才算非法。
+    if (!up.cli || up.openid.isEmpty() || fileData.isEmpty()
+        || up.targetType < 0 || up.targetType > 3) {
+        onDone(r);          // 没有上下文（外部直接调 uploadimg）/ 没数据 → 这一档直接跳过
         return;
     }
-    QByteArray fileData = file.readAll();
-    file.close();
 
-    // 使用上下文对象管理所有数据，生命周期与回调链一致
-    struct Context {
-        QByteArray fileData;
-        QString filePath;
-        std::function<void(QString)> onDone;
-    };
-    auto ctx = std::make_shared<Context>();
-    ctx->fileData = std::move(fileData);
-    ctx->filePath = filePath;
-    ctx->onDone = onDone;
+    // ① 阻塞链（processImageTags 同步版 / uploadimg 的 future）：调用方本来就在等，
+    //    用阻塞版更稳 —— 它每条路径都会 return；异步版在「客户端中途销毁」时
+    //    会直接 return 而不回调，把等 future 的调用方**永久卡住**。
+    if (up.blocking) {
+        qint64 expire = 0;
+        QString md5, outurl;
+        bool ok = false;
+        up.cli->uploadRichMediaPool(up.targetType, up.openid, 1, fileData, QString(),   // filename 空 → 走图片池子复用
+                                    expire, md5, ok, outurl, /*usePool=*/true);
+        // 阻塞版 park 在**当前线程**（就是调用方线程），收出来随结果交回去 ——
+        // 调用方再 parkCosPutEntry 落回自己的 thread_local，等消息发完统一回池
+        r.parked = takeCosPutPending();
+        if (ok && !outurl.isEmpty())
+            r.url = outurl + "&response-content-type=image%2Fpng";
+        onDone(r);
+        return;
+    }
 
-    // 回调链调度器
-    auto tryNext = std::make_shared<std::function<void(int)>>();
-    *tryNext = [ctx, tryNext](int index) {
-        if (index >= 6) {
-            ctx->onDone(QString());
-            return;
-        }
-
-        auto onDone = [ctx, tryNext, index](const QString &result) {
-            if (!result.isEmpty()) {
-                ctx->onDone(result);
-            } else {
-                (*tryNext)(index + 1);
-            }
-        };
-
-        switch (index) {
-        case 0: // CNB
-            doCnbUpload(ctx->fileData, onDone);
-            break;
-        case 1: // COS
-            doCosUploadAsync(ctx->fileData, onDone);
-            break;
-        case 2: // 本地上传（阻塞调用，在触发本回调的线程上执行）
-            onDone(upload(ctx->filePath));
-            break;
-        case 3: // 远程服务器
-            if (!setA || !setA->远程服务器) {
-                onDone(QString());
-                break;
-            }
-            uploadImageByPathAsync("http://127.0.0.1:" + setA->远程端口 + "/", ctx->filePath , 30000, onDone);
-            break;
-
-        case 4: // 富媒体
-            doRichMediaUpload(ctx->filePath , onDone);
-            break;
-        case 5: // CDN
-            //uploadToMhimgAsync(ctx->fileData, ctx->filePath, onDone);
-            //break;
-        default:
-            onDone(QString());
-        }
-    };
-
-    (*tryNext)(0);
+    // ② 异步链（processImageTagsAsync）：全程零阻塞
+    up.cli->uploadRichMediaPoolAsync(up.targetType, up.openid, 1, fileData, QString(),   // filename 空 → 走图片池子复用
+                                     /*usePool=*/true,
+        [onDone](const QString &, qint64, const QString &, bool ok, const QString &outurl) {
+            ImgUploadResult r;
+            r.parked = takeCosPutPending();     // 成败都收：条目留在本线程就等于丢了
+            if (ok && !outurl.isEmpty())
+                r.url = outurl + "&response-content-type=image%2Fpng";
+            onDone(r);
+        });
 }
 
-std::future<QString> uploadimg(const QString &filePath)
-{
-    auto promise = std::make_shared<std::promise<QString>>();
-    std::future<QString> future = promise->get_future();
+// uploadimg 的纯回调版：渠道链 COS→本地→远程(127.0.0.1)→富媒体→CDN，不占任何线程等待，
+// 完成时调用 onDone（结果 URL 或空串）。onDone 可能在 NetManager 线程池线程触发，
+// 个别同步失败路径（如渠道被禁用直接 callback）在发起线程触发。
+//
+// ⚠ 递归写成「自由函数 + shared_ptr 状态」，**不用自引用的 std::function**
+//   （`*f = [.., f](){}` 会形成引用环，每张图泄漏一份 fileData，几百 KB 起）。
+namespace {
 
-    uploadimgCb(filePath, [promise](const QString &result) {
-        promise->set_value(result);
+struct ImgChain {
+    QByteArray fileData;
+    QString    filePath;
+    ImgUploadCtx up;
+    ImgUploadDone onDone;
+    QList<CosPutPoolEntry> parked;    // 渠道 3 在别的线程 park 的链接，随结果一起交出去
+    int  index = 0;
+    bool delivered = false;           // 防重复收尾（渠道回调理论上只回一次，多一层保险）
+};
+using ImgChainPtr = std::shared_ptr<ImgChain>;
+
+void imgChainStep(const ImgChainPtr &c);   // 前向：下面几个互相调用
+
+// 唯一出口：url + 已收拢的池条目交给调用方（池条目只交一次）
+void imgChainFinish(const ImgChainPtr &c, const QString &url)
+{
+    if (c->delivered) return;
+    c->delivered = true;
+
+    ImgUploadResult r;
+    r.url = url;
+    r.parked = c->parked;
+    c->parked.clear();
+    if (c->onDone) c->onDone(r);
+}
+
+// 客户端已经摘表销毁（账号被删 / 重启）→ 整条链作废：上传出去也没人发，纯浪费配额，
+// 也避免继续拿一个可能已经析构的 cli 指针。只比指针，不解引用。
+bool imgChainAlive(const ImgChainPtr &c)
+{
+    if (!c->up.cli) return true;                                  // 无上下文 = 不涉及客户端
+    return m_botClients.value(c->up.appid) == c->up.cli;
+}
+
+// 交给下一档渠道
+void imgChainNext(const ImgChainPtr &c)
+{
+    ++c->index;
+    imgChainStep(c);
+}
+
+void imgChainStep(const ImgChainPtr &c)
+{
+    if (c->index >= 5 || !imgChainAlive(c)) {
+        imgChainFinish(c, QString());
+        return;
+    }
+
+    auto stepDone = [c](const QString &result) {
+        if (!result.isEmpty()) imgChainFinish(c, result);
+        else                   imgChainNext(c);
+    };
+
+    switch (c->index) {
+    case 0: // COS（腾讯云对象存储）—— 未启用（!g_cos.e）或连续失败 16 次后立刻回调空串跳过
+        doCosUploadAsync(c->fileData, stepDone);
+        break;
+    case 1: // 本地图床 —— 只是拼一个指向本机 HTTP 图床的 URL（由平台来拉），不做网络 IO。
+        // 未启用（!e_img / g_server 未起 / g_ip 空）时 upload() 直接返回空串，零耗时跳过。
+        stepDone(upload(c->filePath));
+        break;
+    case 2: // 远程服务器（本机另一个图床服务，127.0.0.1）
+        if (!setA || !setA->远程服务器) {
+            stepDone(QString());
+            break;
+        }
+        uploadImageByPathAsync("http://127.0.0.1:" + setA->远程端口 + "/", c->filePath, 30000, stepDone);
+        break;
+    case 3: // 富媒体（QQ 富媒体，走 put 链接池）—— 前三条外部图床都失败才轮到它
+        doRichMediaUpload(c->fileData, c->up, [c](const ImgUploadResult &r) {
+            c->parked.append(r.parked);            // 先收池条目，成功失败都收
+            if (!r.url.isEmpty()) imgChainFinish(c, r.url);
+            else                  imgChainNext(c);
+        });
+        break;
+    case 4: // CDN（第三方图床）
+        uploadToMhimgAsync(c->fileData, c->filePath, stepDone);
+        break;
+    default:
+        stepDone(QString());
+    }
+}
+
+} // namespace
+
+void uploadimgCb(const QString &filePath, const ImgUploadCtx &up, ImgUploadDone onDone)
+{
+    // 文件内容：调用方读过了就直接用（热路径每张图只读一次盘），没读过才自己读
+    QByteArray fileData = up.data;
+    if (fileData.isEmpty()) {
+        QFile file(filePath);
+        if (!file.open(QIODevice::ReadOnly)) {
+            onDone(ImgUploadResult());
+            return;
+        }
+        fileData = file.readAll();
+        file.close();
+    }
+
+    auto c = std::make_shared<ImgChain>();
+    c->fileData = std::move(fileData);
+    c->filePath = filePath;
+    c->up = up;
+    c->onDone = onDone;
+
+    imgChainStep(c);
+}
+
+std::future<ImgUploadResult> uploadimg(const QString &filePath, const ImgUploadCtx &up)
+{
+    auto promise = std::make_shared<std::promise<ImgUploadResult>>();
+    std::future<ImgUploadResult> future = promise->get_future();
+
+    uploadimgCb(filePath, up, [promise](const ImgUploadResult &r) {
+        promise->set_value(r);
     });
     return future;
 }

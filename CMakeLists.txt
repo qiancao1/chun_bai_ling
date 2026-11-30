@@ -188,6 +188,7 @@ set(PROJECT_SOURCES_ALL
     network/netmanager.h network/netmanager.cpp
     plugin/pluginmarket.h
     core/cnbuploader.h
+    core/cospool.h
     ui/menupanelwidget.h ui/menupanelwidget.cpp
     ui/ui_menupanelwidget.ui
     core/apiprocessor.h core/apiprocessor.cpp

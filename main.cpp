@@ -57,7 +57,6 @@
 
 namespace py = pybind11;
 cos_data g_cos = cos_data{};
-cnb_data g_cnb = cnb_data{};
 QJsonObject g_config;
 QList<PluginInfo> m_pluginList;
 MemKV *cache_db=nullptr;

@@ -34,9 +34,6 @@
 void stopImageServer();
 bool startImageServer(quint16 port,const QString &certPath = "",const QString &keyPath = "",const QString &ssl_pem ="");
 QString uploadFileSync_cos(const QString &localPath);
-QString uploadFileSync(const QString &filePath);
-QString uploadFileSync_test(const QString &filePath);
-void DelFileSync_Cnb();
 QString ffmpegdiv;
 extern QString g_ip;
 extern bool e_img;
@@ -454,44 +451,6 @@ void set::setupUI()
 
     });
 
-    m_cnb = new QCheckBox("启用 CNB 图床");
-    m_cnb_repo = new QLineEdit;
-    m_cnb_repo->setPlaceholderText("nya/image");
-    m_cnb_token= new QLineEdit;
-    m_cnb_qr = new QPushButton("保存");
-    m_cnb_cs = new QPushButton("测试接口");
-    g_cnb.repo=g_config["cnb_repo"].toString();
-    QByteArray key1 = MachineKey::generateKey(g_cnb.repo);
-    g_cnb.key=g_config["cnb_key"].toString();
-    g_cnb.key=MachineKey::decrypt(g_cnb.key, key1);
-    g_cnb.e=g_config["cnb_e"].toBool();
-    m_cnb_repo->setText(g_cnb.repo);
-    m_cnb_token->setText(g_cnb.key);
-    m_cnb->setChecked(g_cnb.e);
-
-    connect(m_cnb_qr, &QPushButton::clicked, [this](){
-        g_cnb.repo = m_cnb_repo->text();
-        g_cnb.key = m_cnb_token->text();
-        g_cnb.e = m_cnb->isChecked();
-
-        QByteArray key = MachineKey::generateKey(g_cnb.repo);
-        g_config["cnb_repo"]= g_cnb.repo;
-        g_config["cnb_key"]= MachineKey::encrypt(g_cnb.key, key);
-        g_config["cnb_e"]= g_cnb.e;
-        saveConfig();
-    });
-    connect(m_cnb_cs, &QPushButton::clicked, [this](){
-        if (!generateUniqueTestImage()) {
-            QMessageBox::warning(this, "错误", "生成测试图片失败");
-            return;
-        }
-        QElapsedTimer t;
-        t.start();
-        QString url = uploadFileSync_test("test_64_64.png");
-        QMessageBox::warning(this,"测试结果CNB","测试返回url(如果是空代表失败):"+url+"\n\n耗时："+QString::number(t.elapsed())+"ms");
-
-    });
-
     m_cos = new QCheckBox("启用 COS 图床");
     m_cos_secretId = new QLineEdit;
     m_cos_secretKey= new QLineEdit;
@@ -548,7 +507,7 @@ void set::setupUI()
         msgBox.setText("框架里面没有自动删除 上传的文件\n\n"
                        "请在 <a href=\"https://console.cloud.tencent.com/cos/bucket\">腾讯云COS控制台</a> 设置自动删除规则\n\n"
                        "否则 容量超限制 可能会造成额外费用\n"
-                       "框架使用优先级 1.cnb 2.cos 3.内部其他");
+                       "框架使用优先级 1.QQ富媒体 2.第三方图床 3.COS 4.内部图床");
         msgBox.setStandardButtons(QMessageBox::Ok);
         msgBox.exec();
     });
@@ -678,7 +637,7 @@ void set::setupUI()
     // ---- 图床 ----
     {
         QVBoxLayout *card = addCard(QStringLiteral("图床"),
-                                    QStringLiteral("上传优先级：CNB → COS → 本地图床"));
+                                    QStringLiteral("上传优先级：QQ富媒体 → 第三方图床 → COS → 本地图床 → 远程图床"));
 
         auto *localTop = new QHBoxLayout;
         localTop->setSpacing(10);
@@ -691,23 +650,6 @@ void set::setupUI()
         localTop->addWidget(m_test_api);
         localTop->addStretch();
         card->addLayout(localTop);
-
-        addDivider(card);
-
-        auto *cnbHead = new QHBoxLayout;
-        cnbHead->setSpacing(8);
-        cnbHead->addWidget(m_cnb);
-        cnbHead->addStretch();
-        cnbHead->addWidget(m_cnb_qr);
-        cnbHead->addWidget(m_cnb_cs);
-        card->addLayout(cnbHead);
-
-        auto *cnbGrid = makeGrid();
-        cnbGrid->addWidget(makeLabel(tr("组织 / 仓库"), "setFieldLabel"), 0, 0);
-        cnbGrid->addWidget(m_cnb_repo, 0, 1);
-        cnbGrid->addWidget(makeLabel(tr("访问令牌"), "setFieldLabel"), 0, 2);
-        cnbGrid->addWidget(m_cnb_token, 0, 3);
-        card->addLayout(cnbGrid);
 
         addDivider(card);
 

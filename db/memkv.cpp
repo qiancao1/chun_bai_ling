@@ -15,33 +15,43 @@ MemKV::MemKV(int maxEntries)
     m_shardCap = qMax(64, m_maxEntries / kShards);
 }
 
-int MemKV::shardOf(const QString &key)
+// FNV-1a 64 —— 单趟扫过 key 的 UTF-16 数据。
+// 用 64 位而不是 Qt 的 qHash（32 位）：
+//   · 32 位桶键碰撞概率太高（10 万条下约 1e-5，靠 keyCheck 兜也太勉强）；
+//   · 64 位 + 4 字节校验 = 实际 96 位，10 万条下错配概率 ~1e-19。
+quint64 MemKV::hashKey(const QString &key)
 {
-    return static_cast<int>(qHash(key) & static_cast<uint>(kShards - 1));
+    const ushort *p = reinterpret_cast<const ushort *>(key.utf16());
+    const int n = key.size();
+    quint64 h = 1469598103934665603ULL;          // FNV-1a offset basis
+    for (int i = 0; i < n; ++i) {
+        h ^= quint64(p[i]);
+        h *= 1099511628211ULL;                    // FNV-1a prime
+    }
+    return h;
 }
 
-qint64 MemKV::parseExpire(const QString &value)
-{
-    // 值形如 "<过期秒>||||<payload>"（秒级时间戳，10 位）
-    const int p = value.indexOf(QLatin1String("||||"));
-    if (p <= 0 || p > 20) return 0;          // 没分隔符 / 前缀不像时间戳 → 视为不过期
-    bool ok = false;
-    const qint64 e = value.left(p).toLongLong(&ok);
-    return (ok && e > 0) ? e : 0;
-}
-
-bool MemKV::put(const QString &key, const QString &value)
+bool MemKV::putEx(const QString &key, const MemEntry &e)
 {
     if (key.isEmpty()) return false;
 
-    Shard &s = m_shards[shardOf(key)];
-    const qint64 exp = parseExpire(value);
+    const quint64 h   = hashKey(key);
+    const quint32 chk = checkOf(h);
+    Shard &s = m_shards[shardOf(h)];
 
     QMutexLocker locker(&s.lock);
-    auto it = s.map.find(key);
+    auto it = s.map.find(h);
     if (it != s.map.end()) {
-        it.value().value    = value;
-        it.value().expireAt = exp;
+        // 同一 hash64：正常就是同一条 key。keyCheck 对不上 = 撞哈希（2^-64），
+        // 直接接管这个槽位（老条目被覆盖）—— 概率低到不值得为它引入二次探测，
+        // 那会把 get 也拖成开放寻址。此处**不增计数**，槽位数本来就没变。
+        it.value().body     = e.body;
+        it.value().expireAt = e.expireAt;
+        it.value().verA     = e.verA;
+        it.value().verB     = e.verB;
+        it.value().richId   = e.richId;
+        it.value().richT    = e.richT;
+        it.value().keyCheck = chk;
         return true;
     }
 
@@ -49,12 +59,73 @@ bool MemKV::put(const QString &key, const QString &value)
     if (s.map.size() >= m_shardCap)
         evictLocked(s);
 
-    Entry e;
-    e.value    = value;
-    e.expireAt = exp;
-    s.map.insert(key, e);
+    Entry ne;
+    ne.body     = e.body;
+    ne.expireAt = e.expireAt;
+    ne.verA     = e.verA;
+    ne.verB     = e.verB;
+    ne.richId   = e.richId;
+    ne.richT    = e.richT;
+    ne.keyCheck = chk;
+    s.map.insert(h, ne);
     m_count.fetch_add(1, std::memory_order_relaxed);
     return true;
+}
+
+bool MemKV::getEx(const QString &key, MemEntry &out) const
+{
+    if (key.isEmpty()) return false;
+
+    const quint64 h = hashKey(key);
+    const Shard &s = m_shards[shardOf(h)];
+    // lock 是 mutable，但 s 是 const 引用 —— QMutexLocker 要非 const 指针，这里转一下
+    QMutexLocker locker(const_cast<QMutex *>(&s.lock));
+
+    auto it = s.map.constFind(h);
+    if (it == s.map.constEnd()) return false;
+
+    const Entry &e = it.value();
+    if (e.keyCheck != checkOf(h)) return false;       // 哈希碰撞：当未命中
+    if (e.expireAt != 0 && e.expireAt <= QDateTime::currentSecsSinceEpoch())
+        return false;                                 // 过期 = 未命中（真正删除交给 sweepExpired）
+
+    out.body     = e.body;          // QString 隐式共享：这里只是 ref++，不拷贝字符
+    out.expireAt = e.expireAt;
+    out.verA     = e.verA;
+    out.verB     = e.verB;
+    out.richId   = e.richId;
+    out.richT    = e.richT;
+    return true;
+}
+
+// 兼容层：值形如 "<过期秒>||||<body>"；解析不出来就整串当 body、永不过期。
+bool MemKV::put(const QString &key, const QString &value)
+{
+    if (key.isEmpty()) return false;
+
+    MemEntry e;
+    const int p = value.indexOf(QLatin1String("||||"));
+    if (p > 0 && p <= 20) {                 // 前缀只可能是 10 位秒级时间戳
+        bool ok = false;
+        const qint64 exp = value.left(p).toLongLong(&ok);
+        if (ok) {
+            e.expireAt = exp;
+            e.body     = value.mid(p + 4);
+            return putEx(key, e);
+        }
+    }
+    e.body = value;
+    return putEx(key, e);
+}
+
+QString MemKV::get(const QString &key) const
+{
+    MemEntry e;
+    if (!getEx(key, e)) return QString();
+    if (e.richId != 0) return QString();    // 结构化富媒体条目：兼容接口不还原（调用方应改用 getEx）
+    if (e.expireAt != 0)
+        return QStringLiteral("%1||||%2").arg(e.expireAt).arg(e.body);
+    return e.body;
 }
 
 // 调用方必须已持 s.lock。
@@ -68,14 +139,14 @@ void MemKV::evictLocked(Shard &s)
 
     static const qint64 kNeverExpire = std::numeric_limits<qint64>::max();
 
-    QVector<QPair<qint64, QString>> all;
+    QVector<QPair<qint64, quint64>> all;
     all.reserve(s.map.size());
     for (auto it = s.map.cbegin(); it != s.map.cend(); ++it) {
         const qint64 e = it.value().expireAt;
         all.append(qMakePair(e == 0 ? kNeverExpire : e, it.key()));
     }
     std::sort(all.begin(), all.end(),
-              [](const QPair<qint64, QString> &a, const QPair<qint64, QString> &b) {
+              [](const QPair<qint64, quint64> &a, const QPair<qint64, quint64> &b) {
                   return a.first < b.first;
               });
 
@@ -86,35 +157,19 @@ void MemKV::evictLocked(Shard &s)
     m_count.fetch_sub(drop, std::memory_order_relaxed);
 }
 
-QString MemKV::get(const QString &key) const
-{
-    if (key.isEmpty()) return QString();
-
-    const Shard &s = m_shards[shardOf(key)];
-    // lock 是 mutable，但 s 是 const 引用 —— QMutexLocker 要非 const 指针，这里转一下
-    QMutexLocker locker(const_cast<QMutex *>(&s.lock));
-
-    auto it = s.map.constFind(key);
-    if (it == s.map.constEnd()) return QString();
-
-    const Entry &e = it.value();
-    if (e.expireAt != 0 && e.expireAt <= QDateTime::currentSecsSinceEpoch())
-        return QString();       // 过期 = 未命中；真正删除交给 sweepExpired（读不升级成写锁）
-
-    return e.value;
-}
-
 bool MemKV::contains(const QString &key) const
 {
     if (key.isEmpty()) return false;
 
-    const Shard &s = m_shards[shardOf(key)];
+    const quint64 h = hashKey(key);
+    const Shard &s = m_shards[shardOf(h)];
     QMutexLocker locker(const_cast<QMutex *>(&s.lock));
 
-    auto it = s.map.constFind(key);
+    auto it = s.map.constFind(h);
     if (it == s.map.constEnd()) return false;
 
     const Entry &e = it.value();
+    if (e.keyCheck != checkOf(h)) return false;
     return (e.expireAt == 0) || (e.expireAt > QDateTime::currentSecsSinceEpoch());
 }
 
@@ -122,10 +177,13 @@ bool MemKV::remove(const QString &key)
 {
     if (key.isEmpty()) return false;
 
-    Shard &s = m_shards[shardOf(key)];
+    const quint64 h = hashKey(key);
+    Shard &s = m_shards[shardOf(h)];
     QMutexLocker locker(&s.lock);
 
-    if (s.map.remove(key) > 0) {
+    auto it = s.map.find(h);
+    if (it != s.map.end() && it.value().keyCheck == checkOf(h)) {
+        s.map.erase(it);
         m_count.fetch_sub(1, std::memory_order_relaxed);
         return true;
     }

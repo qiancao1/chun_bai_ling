@@ -38,6 +38,8 @@
 #include <QThread>
 #include <QElapsedTimer>
 #include <thread>
+#include <future>
+#include <exception>
 #include <openssl/evp.h>
 #include <openssl/err.h>
 
@@ -51,6 +53,31 @@
 #include <QThreadPool>
 
 static const int kFailRetryMinSec = 30;
+
+// ---------------------------------------------------------------------------
+// NetManager 的阻塞接口（post / get / Patch / put / Delete）在 HTTP 失败、超时、
+// 被 abort 时走的是 promise->set_exception(...)，所以裸 future.get() 会抛
+// std::runtime_error —— 不是返回空串。
+//
+// ⚠ 下面这些 *Sync 接口有可能在 **GUI 线程**被直接调用（设置页「测试」、插件同步调用），
+//   异常一路穿过槽函数抛到事件循环之外就是 std::terminate：进程直接消失，连崩溃日志都没有
+//   （跟之前「COS 测试上传会崩」是同一个根因，core/cnbuploader.cpp:305 有同样的注释）。
+//
+// 所有同步请求统一从这里出，异常在这里收口 → 返回空串。
+// 调用方本来就把「空响应」当请求失败处理（不看返回、或 parse 失败），语义完全不变。
+// ---------------------------------------------------------------------------
+static QString netWaitSync(std::future<QByteArray> &f, const char *what)
+{
+    try {
+        return QString::fromUtf8(f.get());
+    } catch (const std::exception &e) {
+        qWarning() << "网络请求失败:" << what << e.what();
+    } catch (...) {
+        qWarning() << "网络请求失败(未知异常):" << what;
+    }
+    return QString();
+}
+
 
 
 // 在文件头部包含 WinHttpClient 封装
@@ -1295,6 +1322,8 @@ int QQBotClient::signAggBegin(int type, const QString &openid, const QString &ms
         a.msgId   = msgId;
         a.startMs = QDateTime::currentMSecsSinceEpoch();
         a.dueMs   = a.startMs + kSignAggWaitMs;
+        // 上一轮学过几个插件会回话 → 本轮就按这个数当预期（收齐立刻发，不用干等超时）。
+        a.expect  = m_signAggLearned ? m_signAggExpect : 0;
         m_signAggs.insert(token, a);
     }
     signAggArmTimer();          // 一个插件都没回也要到点清表
@@ -1315,7 +1344,7 @@ bool QQBotClient::signAggIntercept(int token, const QString &fromUuid, const QSt
         if (name.startsWith(QLatin1Char('['))) name.remove(0, 1);
         if (name.endsWith(QLatin1Char(']')))    name.chop(1);   // 没有 '|' 的兜底
     }
-    return signAggPush(token, name, text);
+    return signAggPush(token, name, text, fromUuid);
 }
 
 // 内置签到那句（"签到成功：+1000 …"）：显示名固定「签到」，其余跟插件回执一模一样排队。
@@ -1325,13 +1354,16 @@ bool QQBotClient::signAggAppendBuiltin(int token, const QString &text)
 }
 
 // 唯一落点：把一块「名字 + 正文」排进聚合表，并把结算时间往后推。
-bool QQBotClient::signAggPush(int token, const QString &name, const QString &text)
+// uuid 非空 = 插件回执：按 uuid 去重计数，凑够本轮预期数就**立刻结算**（不等超时）。
+bool QQBotClient::signAggPush(int token, const QString &name, const QString &text,
+                              const QString &uuid)
 {
     if (token <= 0) return false;
     const QString body = text.trimmed();
     if (body.isEmpty()) return false;          // 空/纯空白 → 调用方照常自己发（日志里至少留痕）
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    bool ready = false;
     {
         QMutexLocker lk(&m_signAggMutex);
         auto it = m_signAggs.find(token);
@@ -1343,13 +1375,57 @@ bool QQBotClient::signAggPush(int token, const QString &name, const QString &tex
         item.text = body;
         a.items.append(item);
 
+        // 插件去重计数：同一插件分两段发（"签到中" + 结果）算一个，不能把下一块的内容提前赶出去
+        if (!uuid.isEmpty() && !a.pluginUuids.contains(uuid))
+            a.pluginUuids.append(uuid);
+
         // 有新内容 → 结算时间往后推，但整轮最长 kSignAggMaxMs（插件卡死也不能无限等）
         qint64 due = now + kSignAggWaitMs;
         if (due > a.startMs + kSignAggMaxMs) due = a.startMs + kSignAggMaxMs;
         if (due > a.dueMs) a.dueMs = due;
+
+        // 上一轮学过「会有 expect 个插件」，本轮已经都到齐 → 立刻发（expect=0 时永远等超时）
+        ready = (a.expect > 0 && a.pluginUuids.size() >= a.expect);
+    }
+
+    if (ready) {
+        // 收齐了：马上结算。反正在插件线程里调（JS/Python/桥）→ 发送投递回主线程，
+        // 跟定时器那条路走同一套发送逻辑（主线程里直接调）。
+        if (QThread::currentThread() == thread()) {
+            signAggSettle(token);
+        } else {
+            QMetaObject::invokeMethod(this, [this, token] { signAggSettle(token); },
+                                      Qt::QueuedConnection);
+        }
+        return true;
     }
     signAggArmTimer();
     return true;
+}
+
+// 锁内取出并删除一轮聚合，顺手把「本轮实际回话的插件数」记成下一轮的预期值（运行时学习）。
+// 两个调用方：定时器到点（onSignAggTimeout）、收齐了立刻发（signAggSettle）。
+bool QQBotClient::signAggTake(int token, SignAgg &out)
+{
+    QMutexLocker lk(&m_signAggMutex);
+    auto it = m_signAggs.find(token);
+    if (it == m_signAggs.end()) return false;
+    out = it.value();
+    m_signAggs.erase(it);
+
+    // ⚠ 预期数按「本轮实测」覆盖，不取最大值：
+    //   插件被卸载/停用后预期要跟着降下来，否则每轮都要等到点才发；偶尔慢一次下一轮会自愈。
+    m_signAggExpect  = out.pluginUuids.size();
+    m_signAggLearned = true;
+    return true;
+}
+
+// 收齐了 → 立刻结算（不用等 kSignAggWaitMs）。
+void QQBotClient::signAggSettle(int token)
+{
+    SignAgg a;
+    if (!signAggTake(token, a)) return;     // 别的线程已经结算过了
+    sendSignAggOne(a);
 }
 
 // QTimer 只能在它所属线程 start；回执可能来自插件的工作线程（JS/Python/32 位桥）→ 投递到主线程。
@@ -1365,23 +1441,21 @@ void QQBotClient::signAggArmTimer()
 
 void QQBotClient::onSignAggTimeout()
 {
-    QList<SignAgg> due;
+    QList<int> due;                 // 只记 token，取值/删表统一走 signAggTake（那里顺手更新预期数）
     bool left = false;
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     {
         QMutexLocker lk(&m_signAggMutex);
-        for (auto it = m_signAggs.begin(); it != m_signAggs.end(); ) {
-            if (now >= it.value().dueMs) {
-                due.append(it.value());
-                it = m_signAggs.erase(it);
-            } else {
-                left = true;
-                ++it;
-            }
+        for (auto it = m_signAggs.constBegin(); it != m_signAggs.constEnd(); ++it) {
+            if (now >= it.value().dueMs) due.append(it.key());
+            else left = true;
         }
     }
     // 发送放到锁外面（send_msgAsync 里会再进来 signAggTokenFromMsgId，锁可重入但没必要套着）
-    for (const SignAgg &a : std::as_const(due)) sendSignAggOne(a);
+    for (int token : std::as_const(due)) {
+        SignAgg a;
+        if (signAggTake(token, a)) sendSignAggOne(a);
+    }
     if (left) m_signAggTimer.start(kSignAggTickMs);
 }
 
@@ -2629,7 +2703,7 @@ QString QQBotClient::PostSync(const QString &url, const QByteArray &jsonData, co
         headers.insert("Content-Type", contentType);
     }
     std::future<QByteArray> future = NetManager::instance()->post(url, jsonData, headers, timeoutMs);
-    QString resp = future.get();
+    QString resp = netWaitSync(future, "PostSync");
     // token 刷新改由主线程定时任务（onRefreshReplyFinished）统一处理，这里不再救火重发
     return resp;
 
@@ -2651,7 +2725,7 @@ QString QQBotClient::PostSync(const QString &url, const QJsonObject &jsonData,
 
     QByteArray jsonbyte = QJsonDocument(currentJson).toJson(QJsonDocument::Compact);
     std::future<QByteArray> future = NetManager::instance()->post(url, jsonbyte, headers, timeoutMs);
-    QString resp = future.get();
+    QString resp = netWaitSync(future, "PostSync(json)");
 
     // token 刷新改由主线程定时任务（onRefreshReplyFinished）统一处理，这里不再救火重发
 
@@ -2660,7 +2734,7 @@ QString QQBotClient::PostSync(const QString &url, const QJsonObject &jsonData,
         currentJson["msg_seq"] = m_info->message_sent + m_info->message_received;
         jsonbyte = QJsonDocument(currentJson).toJson(QJsonDocument::Compact);
         future = NetManager::instance()->post(url, jsonbyte, headers, timeoutMs);
-        resp = future.get();
+        resp = netWaitSync(future, "PostSync(msg_seq 重发)");
         return resp;
     }
     return resp;
@@ -2755,7 +2829,7 @@ QString QQBotClient::GetSync(const QString &url, const QString &contentType, int
     }
 
     std::future<QByteArray> future = NetManager::instance()->get(url, headers, timeoutMs);
-    return future.get();
+    return netWaitSync(future, "GetSync");
 }
 void QQBotClient::GetAsync(const QString &url, const QString &contentType, int timeoutMs, Callback callbacks) {
 
@@ -2783,7 +2857,7 @@ QString QQBotClient::PatchSync(const QString &url, const QJsonObject &jsonData, 
 
     QByteArray jsonbyte = QJsonDocument(jsonData).toJson(QJsonDocument::Compact);
     std::future<QByteArray> future = NetManager::instance()->Patch(url,jsonbyte ,headers, timeoutMs);
-    return future.get();
+    return netWaitSync(future, "PatchSync");
 }
 QString QQBotClient::put2(const QString &url, const QByteArray &data, const QString &contentType, int timeoutMs, Callback callbacks) {
     if(!callbacks) return put(url,data,contentType,timeoutMs);
@@ -2813,7 +2887,7 @@ QString QQBotClient::put(const QString &url, const QByteArray &data, const QStri
     }
 
     std::future<QByteArray> future = NetManager::instance()->put(url,data ,headers, timeoutMs);
-    return future.get();
+    return netWaitSync(future, "put");
 }
 std::future<QByteArray> QQBotClient::put2(const QString &url, const QByteArray &data, const QString &contentType, int timeoutMs) {
 
@@ -2905,7 +2979,7 @@ QString QQBotClient::DeleteSync(const QString &url, const QJsonObject &jsonData,
     }
     QByteArray jsonbyte = QJsonDocument(jsonData).toJson(QJsonDocument::Compact);
     std::future<QByteArray> future = NetManager::instance()->Delete(url, jsonbyte, headers, timeoutMs);
-    return future.get();
+    return netWaitSync(future, "DeleteSync");
 }
 void QQBotClient::DeleteAsync(const QString &url, const QJsonObject &jsonData, const QString &contentType ,int timeoutMs, Callback callbacks) {
 

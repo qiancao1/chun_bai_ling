@@ -190,7 +190,6 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     logPage->onNewLogAdded(tabIndex,0,m_info->appid_int,openid,msg);
     if(ws_server) ws_server->broadcastMessage(msg,m_info->appid_int,type,openid);
 
-    DelFileSync_Cnb();
     return ;
 }
 QString QQBotClient::uploadRichMediaA(int targetType, const QString& openid,int fileType, const QString& filePath, bool &ok)
@@ -867,6 +866,7 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
     }
     initjgt(json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
     QString url = get_url(type,openid, "messages");
+
 
     if(ctx.openid.isEmpty()) {
         return  PostSync(url, json,QString(), 30000);

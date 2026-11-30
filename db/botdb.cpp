@@ -755,6 +755,18 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
         QByteArray groupKeyBytes = QByteArray::fromHex(ev.groupId.toUtf8());
         memcpy(groupKey.data, groupKeyBytes.constData(),
                std::min<size_t>(groupKeyBytes.size(), sizeof(groupKey.data)));
+
+        // ⚠ 兜底：本函数下面有一批「提前 return」的路径（拿不到租约 / 开事务失败 / 读记录出错 /
+        //   userKey 为空 / getNextSeqId 返回 0 / 写事务失败），它们都**不回填 ev.bitmap**，
+        //   事件会带着默认值 0 继续往下走 —— 而入群/退群分支正是拿这个 0 当「开关是开的」。
+        //   这里先按群缓存做一次 best-effort 填充，把「缓存里有正确 bitmap」的那部分提前修好；
+        //   缓存也没命中（仍是 0）时，入群/退群分支会以库里的群记录为准再判一次，不会误发。
+        {
+            QMutexLocker locker(&m_cacheMutex);
+            auto itBm = m_groupCache.find(groupKey);
+            if (itBm != m_groupCache.end())
+                ev.bitmap = itBm->bitmap;
+        }
     }
 
     // 每日消息计数（不变）
@@ -1234,6 +1246,15 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
 
         return resultSeq;
     }
+
+    // ⚠ 走到这里 = 写事务失败 / seq_id 分配失败（LMDB MAP_FULL、MDB_BAD_TXN、磁盘满等）。
+    //   此时 ev.bitmap **不会**被回填，入群/退群分支就会把这个「没带开关位」的值当成「开关是开的」，
+    //   于是「库里明明关了入群提示，却偶尔还是发了一次」——这是那种偶发一次的典型来源。
+    //   入群/退群分支现在会以库里群记录为准再判一次，这里记一条日志便于定位。
+    if (isGroup)
+        qWarning() << "BotDB: getOrUpdateUser 未成功，ev.bitmap 未回填 success=" << success
+                   << "resultSeq=" << resultSeq << "groupId=" << ev.groupId
+                   << "openid=" << ev.user;
 
     return 0;
 }
@@ -1910,7 +1931,8 @@ bool BotDB::getGroupInfo(const QString &groupIdHex, GroupRecord2 &outRecord)
     BotDBEnvLease lease(this);
     if (!lease) return false;
     QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
-    if (keyData.isEmpty()) return false;
+    if (keyData.size() != 16) return false;   // 群 openid 是 32 位十六进制 = 16 字节；
+                                              // 不足 16 字节时下面 memcpy(...,16) 会读越界
     BinKey groupKey;
     memcpy(groupKey.data, keyData.constData(), 16);
     {
@@ -1924,7 +1946,9 @@ bool BotDB::getGroupInfo(const QString &groupIdHex, GroupRecord2 &outRecord)
     MDB_txn *txn = nullptr;
     int rc = mdb_txn_begin(m_env, nullptr, MDB_RDONLY, &txn);
     if (rc != MDB_SUCCESS) return false;
-    GroupRecord Record;
+    GroupRecord Record{};   // ⚠ 必须清零：查不到时 toGroupRecord2 会把这个「空记录」当结果返回，
+                            //   以前是未初始化栈内存 → 拿到随机 bitmap，调用方又不判返回值，
+                            //   直接 addGroup 写回去就会把群开关（入群提示等）随机改掉。
     bool ok = getRecord(txn, m_dbi_groups, keyData, &Record, sizeof(Record));
     mdb_txn_abort(txn);
     outRecord = toGroupRecord2(Record);

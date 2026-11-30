@@ -22,6 +22,7 @@
 #include "apiprocessor.h"
 #include "netmanager.h"
 #include "qqbotclient.h"
+#include "cnbuploader.h"  // 图片上传渠道链（0 COS → 1 本地 → 2 远程 → 3 富媒体 → 4 CDN）
 #include "qcffmpeg.h"     // 自建 ffmpeg.dll 的动态加载封装（用到才加载，缺了就补包）
 #include <QRandomGenerator>
 #include <qwaitcondition.h>
@@ -40,6 +41,7 @@
 #include <QVarLengthArray>
 #include <QUrl>
 #include <QMutex>
+#include <QAtomicInteger>
 #include <QSet>
 #include <QElapsedTimer>
 #include <QCoreApplication>
@@ -95,7 +97,6 @@ const int API_ID_RELOAD_PLUGIN=27;
 
 
 
-void DelFileSync_Cnb();
 QString renderInThread(const QString &htmlContent,int width = 400) ;
 inline QString toQString(const char* s) {
     return s ? QString::fromUtf8(s) : QString();
@@ -692,101 +693,281 @@ static bool isEphemeralMediaPath(const QString &absPath)
     return !qcIsHashLikeStem(stem);
 }
 
+// ===========================================================================
+// 富媒体长链接驻留（2026-11-29）
 // ---------------------------------------------------------------------------
-// 读上传缓存（**统一入口**）
-//   本库缓存值统一是 "<过期秒>||||<内容>"，图片是 <url>、媒体是裸 file_info 列表；
-//   早期媒体缓存还可能是 "[<类型>,path=…,md5=…,Time=<过期秒>]"。
+// 富媒体的链接不是「一条链接」，而是**同一个池条目的 rawUrl + 一个时间戳**：
+//
+//   https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=AbC…&rkey=CAES…  ← rawUrl（几百字节）
+//   &t=1733000000000                                                            ← bustRawUrlCache 加的
+//
+// rawUrl 来自 put 链接池（upload_prepare 的 presignedUrl → put → files 的 raw_url），
+// 同一个池条目永远是同一条 rawUrl，一条缓存各存一份 → 上万条就是几十 MB 纯浪费。
+//
+// ★ 为什么 t 必须原样存回来、绝不能读时重算（本模块最容易改错的一处）：
+//   池条目的 cos 对象是**被反复覆盖复写**的 —— 同一个 upload_id 一直 put 不同的图片内容。
+//   所以在 QQ 侧只有「当初那条带 t 的链接」在 CDN 上缓存着那张原图。读缓存时若重算一个新 t，
+//   就是一条新链接 → QQ 回源 cos → 读到最近一次 put 的内容 → **串图**（显示成别人的图）。
+//   即：t 不是「用来刷新的随机数」，而是「指向 QQ CDN 里那张图的索引」，必须逐条存。
+//
+// 完整链路（一次「复用 put」的生命周期，改这里之前务必读完）：
+//   ① 首次：upload_prepare → presignedUrl（**签名 cos 链接，有效期只有 1 小时**）→ put → files → raw_url
+//   ② 复用：直接对同一个 presignedUrl 再 put 新图（cos 内容被覆盖）→ bustRawUrlCache 分配一个
+//      **全新** t 拼上去 → 「rawUrl&t=新t」就是这张新图；消息发完把条目还回池
+//   ③ 腾讯侧：每条「rawUrl&t=xxx」都会被 QQ 图片 CDN 缓存（**缓存 7 天**），之后同一链接不再回源 cos
+//      —— 所以 cos 签名 1 小时过期不影响已缓存的图，「rawUrl + 老 t」7 天内始终显示当初那张图
+//   ⇒ 新图用新 t、老图用老 t，互不干扰。这就是缓存里必须逐条存 t 的全部原因。
+//
+// 做法（2026-11-29 结构化后，一个字符都不进缓存条目）：
+//   写缓存：base 换成池里分配的**整数编号**，t 存成**整数时间戳**
+//           → MemEntry{ richId = 编号, richT = t, body = 空 }
+//           （&response-content-type=image%2Fpng 是调用方拼的常量，不存，读时统一补）
+//   读缓存：base + "&t=" + <richT> + "&response-content-type=image%2Fpng"
+//   普通链接（COS / 本地 / 草料）不是这个形态 → 原样进 MemEntry::body。
+//
+// 池容量 1024 条（同时活跃的 put 条目只有几十个，正常远到不了）；超了按注册顺序淘汰最早的。
+// 被淘汰的编号还原不了 → 下游当「未命中」→ 该图重新上传一次，仅此而已，不会出错。
+//
+// ⚠ 富媒体的 put 用的是 QQ 的 cos 签名（upload_prepare 返回的 presignedUrl），和我们自己的
+//   腾讯云 COS（g_cos / g_neiw 内网改写）是两套完全不同的东西。这里只处理 download 链接末尾
+//   的 &t=；带 ?q-sign-… 的 cos 签名串压根不匹配，原样不动。
+// ===========================================================================
+static const int kRichUrlPoolCap = 1024;
+
+// 渠道链 doRichMediaUpload 拿到 outurl 后统一追加的常量（见 core/cnbuploader.cpp 富媒体分支）。
+// 存缓存时剥掉、读缓存时补上 —— 每条省 33 字节，且保证「存进去什么、读出来还是什么」。
+static const char kRichTailFixed[] = "&response-content-type=image%2Fpng";
+
+// id 从 1 开始自增（**编号 0 保留给"不是富媒体"**，见 MemKV::MemEntry::richId）。
+// 用 quint32 而不是 base36 字符串：缓存条目里直接存 4 字节整数，一个字符都不用存。
+struct RichUrlPool {
+    QMutex                  lock;
+    QHash<QString, quint32> idByBase;    // rawUrl → 编号
+    QHash<quint32, QString> baseById;    // 编号 → rawUrl
+    QStringList             order;       // 注册顺序（FIFO 淘汰）
+    quint32                 seq = 0;     // 编号自增
+};
+static RichUrlPool &richUrlPool()
+{
+    static RichUrlPool p;
+    return p;
+}
+
+// 把「…&t=<毫秒时间戳>[&其它]」拆成 base（&t= 之前）和 tail（&t= 起）。
+// 不是这个形状 → false，调用方原样存（COS 的 ?q-sign-…、本地 ?path=、草料的普通 URL 都不带 &t=，不会被碰）。
+static bool splitRichMediaUrl(const QString &url, QString *base, QString *tail)
+{
+    const int ti = url.indexOf(QLatin1String("&t="));
+    if (ti <= 0) return false;
+
+    int p = ti + 3;                       // &t= 后面必须是纯数字（时间戳）
+    const int n = url.size();
+    const int digitsStart = p;
+    while (p < n && url.at(p).isDigit()) ++p;
+    if (p == digitsStart) return false;                    // &t= 后面没数字 → 不是时间戳
+    if (p < n && url.at(p) != QLatin1Char('&')) return false;  // 数字后面不是参数分隔符 → 不是
+
+    *base = url.left(ti);
+    *tail = url.mid(ti);
+    return !base->isEmpty();
+}
+
+// rawUrl → 编号（同一个 rawUrl 永远拿到同一个编号；0 表示失败）
+static quint32 internRichUrlBase(const QString &base)
+{
+    RichUrlPool &pool = richUrlPool();
+    QMutexLocker locker(&pool.lock);
+
+    auto it = pool.idByBase.constFind(base);
+    if (it != pool.idByBase.constEnd()) return it.value();
+
+    while (pool.order.size() >= kRichUrlPoolCap) {
+        const QString oldBase = pool.order.takeFirst();
+        pool.baseById.remove(pool.idByBase.take(oldBase));
+    }
+
+    const quint32 id = ++pool.seq;               // 从 1 起，0 专门表示"非富媒体"
+    pool.idByBase.insert(base, id);
+    pool.baseById.insert(id, base);
+    pool.order.append(base);
+    return id;
+}
+
+// 写缓存前：把富媒体链接拆成「池编号 + 时间戳」两个整数，一个字符都不留进条目。
+//   只认两种尾巴（都是 bustRawUrlCache 出来后的形态）：
+//     "&t=<纯数字>"                                    ← 还没拼 response-content-type
+//     "&t=<纯数字>&response-content-type=image%2Fpng"  ← 调用方拼完的常态
+//   尾巴是别的形状 → false，调用方原样进 body（宁可多占内存，也不能还原成一条错的链接）。
+static bool splitRichMediaValue(const QString &url, quint32 *id, qint64 *t)
+{
+    if (!url.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) return false;
+    QString base, tail;
+    if (!splitRichMediaUrl(url, &base, &tail)) return false;         // tail 形如 "&t=1733…"
+
+    const int amp = tail.indexOf(QLatin1Char('&'), 3);               // 时间戳结束处
+    const QString ts = (amp < 0) ? tail.mid(3) : tail.mid(3, amp - 3);
+    if (ts.isEmpty()) return false;
+    if (amp >= 0 && tail.mid(amp) != QLatin1String(kRichTailFixed)) return false;
+
+    bool ok = false;
+    const qint64 v = ts.toLongLong(&ok);
+    if (!ok || v <= 0) return false;
+
+    const quint32 rid = internRichUrlBase(base);
+    if (rid == 0) return false;
+    *id = rid;
+    *t  = v;
+    return true;
+}
+
+// 读缓存后：用「池编号 + 时间戳」还原成完整链接；编号已被淘汰 → 空（下游当未命中）
+static QString expandRichMediaById(quint32 id, qint64 t)
+{
+    if (id == 0 || t <= 0) return {};
+
+    RichUrlPool &pool = richUrlPool();
+    QMutexLocker locker(&pool.lock);
+    const QString base = pool.baseById.value(id);
+    if (base.isEmpty()) return {};              // 已被淘汰：当未命中 → 重传一次
+
+    // ⚠ t 原样用回，**不能**在这里重新 bust（见文件头「为什么 t 必须原样存回来」）：
+    //   重算 t = 新链接 = QQ 回源 cos = 拿到最近一次 put 的内容 = 串图。
+    const QChar sep = base.contains(QLatin1Char('?')) ? QLatin1Char('&') : QLatin1Char('?');
+    return base + sep + QLatin1String("t=") + QString::number(t) + QLatin1String(kRichTailFixed);
+}
+
+// ---------------------------------------------------------------------------
+// 读上传缓存（**唯一入口**）
+//   条目在 MemKV 里是**结构化的**（body / expireAt / verA / verB / richId / richT），
+//   这里把它还原成下游一直在用的 "<过期秒>||||<payload>" 字符串形态 ——
+//   下游（cachedUrlIfFresh / mediaCachedInfos / 各调用点）因此一行都不用改。
+//   图片 payload 是 <url>、媒体是裸 file_info 列表。
 //
 //   ★ 只读不删（2026-10-20，2026-11-13 更新）：
-//     cache_db 现在是**纯内存**（db/memkv.h），过期条目由 main.cpp 里每分钟一次的
+//     cache_db 是**纯内存**（db/memkv.h），过期条目由 main.cpp 里每分钟一次的
 //     sweepExpired() 统一回收，所以这里**不需要**再 remove —— 读缓存永远是「一次纯读」：
 //       · 一次 QHash 查找（64 片各一把锁，无竞争约 100ns，跟库里有多少条无关）
 //       · 不拿全局数据库锁、不碰磁盘、不阻塞别的线程的上传写入
-//     命中但已过期 → MemKV::get 直接返回空，让调用方重新上传；重传成功后 put 覆盖同一 key，
+//     命中但已过期 → getEx 直接返回 false，让调用方重新上传；重传成功后覆盖写同一 key，
 //     不会堆垃圾条目。
-//   早期为了兜住「没有 TTL、过期条目永不消失」才顺手删，那个问题已由定时清理解决。
+//
+//   ver 非空时校验文件版本（imageB_ 用 size|mtime，已拆成两个整数存在条目里）：
+//   对不上当未命中 —— 同一个路径永远只有一条 key，覆盖式改写不会堆 key（见 splitFileFp）。
 // ---------------------------------------------------------------------------
-static QString cachedValueIfFresh(const QString &key)
+static QString cachePayloadIfFresh(const QString &key, const QString &ver)
 {
     if (!cache_db || key.isEmpty()) return {};
-    const QString v = cache_db->get(key);      // ← 整个读缓存链路就这一次库访问
 
-    if (v.isEmpty()) return {};
+    MemKV::MemEntry e;
+    if (!cache_db->getEx(key, e)) return {};    // ← 整个读缓存链路就这一次库访问（含过期判断）
 
-    const qint64 now = QDateTime::currentSecsSinceEpoch();
-
-    // ① 现行格式：过期秒在最前面
-    const int sep = v.indexOf(QStringLiteral("||||"));
-    if (sep > 0) {
-        bool ok = false;
-        const qint64 expire = v.left(sep).trimmed().toLongLong(&ok);
-
-
-        if (ok && now >= expire) return {};    // 已过期：当未命中，不删
-        return v;
-    }
-
-    // ② 旧格式（早期媒体缓存）：过期秒藏在 ",Time=" 里，整串末尾还有个 ']'
-    if (v.startsWith(QLatin1Char('['))) {
-        const int ti = v.lastIndexOf(QStringLiteral(",Time="));
-        if (ti != -1) {
-            QString s = v.mid(ti + 6);
-            const int rb = s.indexOf(QLatin1Char(']'));
-            if (rb >= 0) s.truncate(rb);
-            bool ok = false;
-            const qint64 expire = s.trimmed().toLongLong(&ok);
-            if (ok && now >= expire) return {};   // 同上
+    // ① 文件版本校验：比两个整数，不再从字符串里切 "ver=…||||" 那一段
+    if (!ver.isEmpty()) {
+        const int bar = ver.indexOf(QLatin1Char('|'));
+        if (bar > 0) {
+            bool okA = false, okB = false;
+            const qint64 a = ver.left(bar).toLongLong(&okA);
+            const qint64 b = ver.mid(bar + 1).toLongLong(&okB);
+            if (okA && okB && (e.verA != a || e.verB != b))
+                return {};                      // 文件被覆盖过 → 未命中
         }
     }
-    return v;
+
+    // ② payload：富媒体用「池编号 + t」现场还原（t 必须原样用回，理由见文件头）
+    QString payload;
+    if (e.richId != 0) {
+        payload = expandRichMediaById(e.richId, e.richT);
+        if (payload.isEmpty()) return {};       // 编号已被淘汰 → 未命中，重传一次
+    } else {
+        payload = e.body;
+    }
+    if (payload.isEmpty()) return {};
+
+    // ③ 拼回 "<过期秒>||||<payload>"：下游仍按这个格式取值，接口保持不变
+    if (e.expireAt != 0)
+        return QStringLiteral("%1||||%2").arg(e.expireAt).arg(payload);
+    return payload;
 }
 
-// ---------------------------------------------------------------------------
-// 带「文件版本」校验的读：key 里只有路径，指纹挪进了值里（见 splitFileFp 的说明）。
-//
-//   值格式（新）："<过期秒>||||ver=<size>|<mtime>||||<payload>"
-//   值格式（旧/plugin 键）："<过期秒>||||<payload>"      ← 没有 ver 段
-//
+// 无版本校验的读（plugin: 键、外链 md5 走这条）
+static QString cachedValueIfFresh(const QString &key)
+{
+    return cachePayloadIfFresh(key, QString());
+}
+
+// 带「文件版本」校验的读：key 里只有路径，指纹已拆成 verA/verB 存在条目字段里（见 splitFileFp）。
 // 版本不一致 = 这个路径已经被覆盖写过 → 当**未命中**，调用方重新上传、写回同一条 key。
 // 这样「一个文件永远只有一条缓存」，覆盖式写入也不会堆 key。
-// 返回值已经**剥掉 ver 段**，下游解析函数（mediaCachedInfos / lastIndexOf 那套）一行都不用改。
-// ---------------------------------------------------------------------------
+// 返回值**不含 ver 段**，下游（mediaCachedInfos / lastIndexOf 那套）一行都不用改。
 static QString cachedValueIfFreshVer(const QString &key, const QString &ver)
 {
-    const QString v = cachedValueIfFresh(key);     // 已在里面判过过期
-    if (v.isEmpty() || ver.isEmpty()) return v;    // 无版本可比（外链 md5 / plugin 键）→ 老行为
-
-    const int b1 = v.indexOf(QStringLiteral("||||"));
-    if (b1 <= 0) return v;
-    const int b2 = v.indexOf(QStringLiteral("||||"), b1 + 4);
-    if (b2 < 0) return v;
-    const QString seg = v.mid(b1 + 4, b2 - b1 - 4);          // 固定位置，不会误命中 payload 里的 "ver="
-    if (!seg.startsWith(QLatin1String("ver="))) return v;    // 这一段不是版本 → 老格式，放行
-    if (seg.mid(4) != ver) return QString();                 // 文件被覆盖过 → 未命中
-
-    QString r = v;
-    // 只删「ver=…||||」这一段，**第一个 "||||" 必须留着** —— 它是「过期秒」和 payload 的分隔符。
-    // ⚠ 2026-11-13 这里原来写的是 r.remove(b1, b2 + 4 - b1)，从 b1 开始删 → 连分隔符一起删掉，
-    //   还原成 "1794538001https://…"（没有 "||||"），调用方 lastIndexOf("||||") 得 -1 →
-    //   cacheValid 永远 false，图片每条消息都重传（写进去、读不出来，就是这个 bug）。
-    r.remove(b1 + 4, b2 - b1);                                // 删 [b1+4, b2+4) = "ver=…||||"
-    return r;
+    return cachePayloadIfFresh(key, ver);
 }
 
 // 写一条单值缓存（图片 URL / 单条 file_info 都走它）。
-//   ver 非空 → 写成 "<过期秒>||||ver=<size>|<mtime>||||<值>"，读的时候按版本比对；
-//   ver 为空 → 老格式，与历史条目完全一致（plugin: 键永远走这条）。
+//   ver 非空 → 拆成 verA/verB 两段整数存，读时按版本比对；
+//   ver 为空 → 无版本校验（plugin: 键永远走这条）。
 //   pathHint = 这条缓存对应的本地文件路径（外链 md5 也照传，判据不会命中它）：
 //              落在工作目录 tmp/ 下的临时产物就**一律不写**，见 isEphemeralMediaPath。
+
+// 富媒体链接在腾讯侧有 7 天 CDN 缓存（cos 签名 1 小时过期不影响：命中 CDN 缓存不回源 cos），
+// 所以本地缓存也留 6 天，留一天余量。其他渠道维持调用方给的 1430 分钟：
+//   · 自己腾讯云 COS 的 ?q-sign-… 链接 1 小时就废，给它挂 6 天 = 下游拿死链、还不重传；
+//   · 本地图床 / 草料链接本身长期有效，但没必要跟着拉长。
+static const qint64 kRichCacheTtlSec = 6LL * 24 * 60 * 60;
+
+// "<size>|<mtime>" → verA/verB 两个整数；格式不对就留 0/0（= 不做版本校验）
+static void fillFileVer(MemKV::MemEntry &e, const QString &ver)
+{
+    if (ver.isEmpty()) return;
+    const int bar = ver.indexOf(QLatin1Char('|'));
+    if (bar <= 0) return;
+    bool okA = false, okB = false;
+    const qint64 a = ver.left(bar).toLongLong(&okA);
+    const qint64 b = ver.mid(bar + 1).toLongLong(&okB);
+    if (okA && okB) { e.verA = a; e.verB = b; }
+}
+
 static void putValueCacheVer(const QString &key, const QString &value, qint64 expire,
                              const QString &ver, const QString &pathHint)
 {
     if (!cache_db || key.isEmpty() || value.isEmpty() || expire <= 0) return;
     if (isEphemeralMediaPath(pathHint)) return;        // tmp/ 下的临时产物：只上传、不缓存
-    if (ver.isEmpty())
-        cache_db->put(key, QStringLiteral("%1||||%2").arg(expire).arg(value));
-    else
-        cache_db->put(key, QStringLiteral("%1||||ver=%2||||%3").arg(expire).arg(ver, value));
+
+    MemKV::MemEntry e;
+
+    // ① 富媒体：链接拆成「池编号 + 时间戳」两个整数，一个字符都不进条目
+    quint32 richId = 0;
+    qint64  richT  = 0;
+    if (splitRichMediaValue(value, &richId, &richT)) {
+        e.richId = richId;
+        e.richT  = richT;
+        // 过期时间**由分配的时间戳 t 推导**（t/1000 + 6 天），不用「写缓存时刻」：
+        //   t 是 bustRawUrlCache 分配那一刻 = 这张图进 QQ CDN 的时刻，6 天窗口从它起算最准。
+        const qint64 richEnd = richT / 1000 + kRichCacheTtlSec;
+        if (richEnd > expire) expire = richEnd;
+    } else {
+        e.body = value;                                // 普通条目：URL / file_info 原样
+    }
+
+    // ② 文件版本：拆成两个整数（"<size>|<mtime>"）
+    fillFileVer(e, ver);
+
+    e.expireAt = expire;
+    cache_db->putEx(key, e);
+}
+
+// 写一条「纯载荷 + 版本」的缓存（媒体 file_info 列表走这儿）。
+// 与 putValueCacheVer 的区别只有一点：载荷确定不是富媒体链接，不用试拆。
+static void putPayloadCache(const QString &key, const QString &payload, qint64 expire,
+                            const QString &ver)
+{
+    if (!cache_db || key.isEmpty() || payload.isEmpty() || expire <= 0) return;
+    MemKV::MemEntry e;
+    e.body     = payload;
+    e.expireAt = expire;
+    fillFileVer(e, ver);
+    cache_db->putEx(key, e);
 }
 
 // 「<过期秒>||||<url>」格式的缓存 → 新鲜时返回 url；缺失 / 过期 / 不是这个格式一律空。
@@ -1794,8 +1975,8 @@ void get_ref(QString &text,QString &message_reference)
     }
 
 }
-std::future<QString> uploadimg(const QString &filePath);
-void uploadimgCb(const QString &filePath, std::function<void(QString)> onDone);
+// 图片上传渠道链（定义在 core/cnbuploader.cpp，声明在 cnbuploader.h）。
+// 渠道 3 = QQ 富媒体（uploadRichMediaPoolAsync + put 链接池），需要 ImgUploadCtx 才生效。
 
 // 原样放行、**不做任何上传**的图片地址：
 //   · http(s) 外链 —— 平台自己去取；
@@ -2108,7 +2289,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
         int width;
         int height;
         bool needPadding;
-        QString fileMd5;          // 用于缓存写入
+        QString fileFp;          // 用于缓存写入
         QString originalUrl;      // 原始路径（上传失败时回退）
     };
 
@@ -2125,14 +2306,14 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
             int width;
             int height;
             bool needPadding;
-            QString fileMd5;
+            QString fileFp;
             QString originalUrl;
             QByteArray fileData; // 为了备用上传保存数据
             QString pluginCacheKey;  // 非空 = plugin: 键，上传成功后要覆盖的缓存 key（appid:plugin:名字）
         };
 
         QList<ReplaceInfo> replacements;
-        std::vector<std::pair<int, std::future<QString>>> uploadFutures;
+        std::vector<std::pair<int, std::future<ImgUploadResult>>> uploadFutures;
 
         // ---------- plugin: 键预检（同步版：整条都在调用线程上，一个请求都还没发） ----------
         // 只有「plugin:名字（不带路径）」需要预检：查不到 / 已过期 → 收集起来，本条一个字都不发，
@@ -2203,20 +2384,20 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                 newUrl = pluginLocalPath;
 
             if (!isPassThrough && !newUrl.isEmpty()) {
-                QString fileMd5;
+                QString fileFp;
                 // 本地文件不存在（或不是文件）→ 用运行目录下的默认图「图片不存在.webp」顶上，
                 // 否则下面的 calculateFileMD5AndSize 会失败、这个标签就原样残留在正文里
                 // ⚠ 别再「先 QFileInfo(newUrl).isFile() 再调指纹函数」——那是每条消息每张图
                 //   **两次 stat**。本机实测一次 stat ≈ 85μs（过滤器驱动，连 kernel32.dll 都要 96μs），
                 //   一张图 170μs、两张图 340μs，全部压在「图片耗时」这一列上。
                 //   这里合并成一次：指纹函数自己就 stat，失败（不存在/空/目录）才换默认图重试。
-                if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height)) {
+                if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
                     const QString placeholder = missingImagePlaceholderPath();
                     if (placeholder.isEmpty())
                         continue;                       // 连默认图都没有 → 保持原行为
                     newUrl = placeholder;
                     tag.url = placeholder;              // 回退路径也指向默认图
-                    if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height))
+                    if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height))
                         continue;
                 }
 
@@ -2230,7 +2411,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                 // ⚠ key 只带路径，指纹在值里校验（见 splitFileFp / cachedValueIfFreshVer）：
                 //   覆盖式改写同一个文件不会再多造 key，版本对不上照样重传。
                 QString ck, cver;
-                splitFileFp(fileMd5, ck, cver);
+                splitFileFp(fileFp, ck, cver);
                 QString cacheKey = m_info->appid + ":imageB_" + ck;
                 bool cacheValid = false;
                 QString cachedUrl;
@@ -2268,17 +2449,24 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                     tag.width,
                     tag.height,
                     tag.needPadding,
-                    fileMd5,
+                    fileFp,
                     newUrl,
                     fileData, // 保存数据
                     pluginCacheKey
                 });
 
                 if (!cacheValid) {
-                    // 需要上传：调用 uploadimg 并保存 future
-                    std::future<QString> future = uploadimg(newUrl); // 假设 openid 为空或由其他逻辑提供
+                    // 渠道链：COS → 本地 → 远程(127.0.0.1) → 富媒体(3 号，走 put 链接池) → CDN，
+                    // 这里只负责把上下文递进去 + 记账。
+                    ImgUploadCtx up;
+                    up.cli = this;
+                    up.appid = m_info->appid_int;
+                    up.targetType = targetType;
+                    up.openid = openid;
+                    up.blocking = true;   // 本函数最后要 future.get() 等结果 → 渠道 3 走阻塞版
+                    up.data = fileData;   // 上面已经读过了，别再读一遍盘
+                    std::future<ImgUploadResult> future = uploadimg(newUrl, up);
                     uploadFutures.emplace_back(replaceIdx, std::move(future));
-
                 }
             } else {
                 // HTTP 链接或空路径
@@ -2303,25 +2491,19 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
         // ---------- 等待所有上传任务完成并获取结果 ----------
         for (auto &pair : uploadFutures) {
             int replaceIdx = pair.first;
-            std::future<QString> &future = pair.second;
-            QString uploadedUrl;
+            std::future<ImgUploadResult> &future = pair.second;
+            ImgUploadResult res;
             try {
-                uploadedUrl = future.get();
+                res = future.get();
             } catch (const std::exception &e) {
                 //qWarning() << "uploadimg exception:" << e.what();
-                uploadedUrl = QString();
             }
+            const QString &uploadedUrl = res.url;
 
-            // 如果 uploadimg 返回空，则尝试备用富媒体上传（堵塞）
-            if (uploadedUrl.isEmpty() && !replacements[replaceIdx].fileData.isEmpty()) {
-
-                qint64 expireTime = 0;
-                QString md5;
-                bool ok = false;
-                uploadRichMediaPool(targetType, openid, 1, replacements[replaceIdx].fileData, QString(), // filename 可以为空，走图片池子复用
-                                    expireTime, md5, ok, uploadedUrl, /*usePool=*/true);
-                 if (ok) uploadedUrl += "&response-content-type=image%2Fpng";
-            }
+            // 富媒体渠道（3 号）在别的线程 park 的 put 链接 → 转存到**本线程**，
+            // 等这条消息发送完成，send_* 里的 CosPutPendingGuard 会统一回池，链接才能复用。
+            for (const CosPutPoolEntry &e : std::as_const(res.parked))
+                parkCosPutEntry(e);
 
             // 更新 replacements 中的 newUrl
             if (!uploadedUrl.isEmpty()) {
@@ -2331,10 +2513,10 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                     // plugin: 键优先写（上传成功后覆盖旧链接）
                     const QString pluginKey = replacements[replaceIdx].pluginCacheKey;
                     if (!pluginKey.isEmpty())
-                        cache_db->put(pluginKey, QString("%1||||%2").arg(expire).arg(uploadedUrl));
-                    QString fileMd5 = replacements[replaceIdx].fileMd5;
+                        putValueCacheVer(pluginKey, uploadedUrl, expire, QString(), QString());
+                    QString fileFp = replacements[replaceIdx].fileFp;
                     QString ck2, cver2;
-                    splitFileFp(fileMd5, ck2, cver2);
+                    splitFileFp(fileFp, ck2, cver2);
                     putValueCacheVer(m_info->appid + ":imageB_" + ck2, uploadedUrl, expire, cver2, ck2);
                 }
             } else {
@@ -2422,7 +2604,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
 
         // ---------- 仅对本地非 HTTP 路径执行上传 ----------
         if (!isPassThrough && !newUrl.isEmpty()) {
-            QString fileMd5;
+            QString fileFp;
             // 写法②：换成插件给的本地路径（后面照常走「读文件 → 上传」）
             if (!pluginKey.isEmpty() && !pluginLocal.isEmpty())
                 newUrl = pluginLocal;
@@ -2430,14 +2612,14 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
             // 否则下面的 calculateFileMD5AndSize 会失败、这个标签就原样残留在正文里
             // 一次 stat 搞定：指纹函数自己 stat，失败（不存在/空/目录）才换默认图重试
             // （以前是先 isFile() 再调它 = 每张图两次 stat，本机一次 85μs）
-            if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height)) {
+            if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
                 const QString placeholder = missingImagePlaceholderPath();
                 if (placeholder.isEmpty())
                     continue;                           // 连默认图都没有 → 保持原行为
                 newUrl = placeholder;
                 tag.url = placeholder;                  // 回退路径也指向默认图
                 // 计算 MD5 并获取文件实际宽高（会写入 tag.width / tag.height）
-                if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height))
+                if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height))
                     continue;
             }
 
@@ -2458,7 +2640,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                     // 缓存 key：plugin 键优先（插件自己命名）；否则走 imageA_ + **纯路径**
                     // （指纹在值里校验，见 splitFileFp —— 覆盖式改写不再堆 key）
                     QString ckA, cverA;
-                    splitFileFp(fileMd5, ckA, cverA);
+                    splitFileFp(fileFp, ckA, cverA);
                     const bool usePluginKey = !pluginKey.isEmpty();
                     const QString cacheKey = usePluginKey
                                                  ? pluginKey
@@ -2496,7 +2678,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                                 qint64 expire = QDateTime::currentSecsSinceEpoch() + 1440 * 60;
                                 // plugin: 键优先写（同一张图下次只给名字就能直接复用）
                                 if (!pluginKey.isEmpty())
-                                    cache_db->put(pluginKey, QString("%1||||%2").arg(expire).arg(newUrl));
+                                    putValueCacheVer(pluginKey, newUrl, expire, QString(), QString());
                                 putValueCacheVer(m_info->appid + ":imageA_" + ckA, newUrl, expire, cverA, ckA);
                             }
                         } else {
@@ -2627,23 +2809,60 @@ QList<CosPutPoolEntry> takeCosPutPending()
 
 
 
-// 消息发送完成后统一回池（同步路径用）
+// 消息发送完成后统一回池（老语义：本线程 pending 全刷。现在只有手工清理会用到，
+// 发送路径统一走下面的 CosPutPendingGuard —— 它只回池自己那一段）
 void flushCosPutPending()
 {
     flushCosPutList(takeCosPutPending());
 }
 
-// RAII：发送函数退出时（无论发送成败）把本线程 pending 的链接全部回池
+// RAII：发送函数退出时（无论发送成败）把**本次 park 的**链接回池。
+// ⚠ 只回池 baseline 之后新增的那一段：
+//   同一线程上若发生嵌套发送（外层消息还在等发送完成、内层又发一条），把整份 pending
+//   都刷回池 = 外层正在引用的链接被别的线程取走 put 覆盖 = **串图**。
+//   而「取走即独占」是池的硬保证（takeCosPutEntry 加锁 + takeFirst 移出），
+//   所以这里唯一的漏洞就是"回池范围过大"，用基线卡住即可。
 struct CosPutPendingGuard {
-    ~CosPutPendingGuard() { flushCosPutPending(); }
+    const int baseline;
+    CosPutPendingGuard() : baseline(t_cosPutPending.size()) {}
+    ~CosPutPendingGuard()
+    {
+        if (t_cosPutPending.size() <= baseline) return;   // 本次没 park 任何链接
+        QList<CosPutPoolEntry> mine = t_cosPutPending.mid(baseline);
+        while (t_cosPutPending.size() > baseline)          // Qt5 的 QList 没有 resize()，尾部逐个删（O(1)）
+            t_cosPutPending.removeLast();
+        flushCosPutList(mine);
+    }
 };
 
-// raw_url 加时间戳：重复链接有缓存，加时间戳才会实时读取 cos 文件
+// 分配一个「保证不重复」的时间戳（毫秒）。
+//   · 平时就是当前毫秒；
+//   · 同一毫秒内的并发调用（高吞吐下很常见）→ 顺延 +1ms；
+//   · 系统时间被往回调 → 也只会继续往前走。
+// ★ 为什么必须严格不重复：一个 t 对应腾讯 CDN 里的一条缓存，两条不同的图拿到同一个 t
+//   = 共用同一条链接 = 后发的那条命中前一张图的缓存 = **串图**。
+static qint64 nextRichStamp()
+{
+    static QAtomicInteger<qint64> last(0);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    for (;;) {
+        const qint64 prev = last.loadAcquire();
+        const qint64 want = (now > prev) ? now : prev + 1;
+        if (last.testAndSetRelease(prev, want)) return want;
+    }
+}
+
+// raw_url 加时间戳：重复链接有缓存，加时间戳才会实时读取 cos 文件。
+// ⚠ 这里生成的 t 会被 splitRichMediaValue 拆出来**单独存成整数字段**（MemEntry::richT），
+//   读缓存时原样拼回。它不是一个可以随时重算的随机数：
+//     · 每次「复用 put」都要一个**全新**的 t —— 旧的已被腾讯缓存，新 t 才会回源拿到刚 put 的图；
+//     · 而缓存里存的那条消息必须用**当初那个** t —— 只有它对应腾讯 CDN 里那张原图。
+//   （详见文件头「为什么 t 必须原样存回来」。）
 QString bustRawUrlCache(const QString &rawUrl)
 {
     if (rawUrl.isEmpty()) return rawUrl;
     QString sep = rawUrl.contains('?') ? "&" : "?";
-    return rawUrl + sep + "t=" + QString::number(QDateTime::currentMSecsSinceEpoch());
+    return rawUrl + sep + "t=" + QString::number(nextRichStamp());
 }
 
 
@@ -2656,10 +2875,10 @@ QString bustRawUrlCache(const QString &rawUrl)
 //   阶段2：每个待上传项走 uploadimgCb（uploadimg 的纯回调版，内部回调链，不占线程），
 //     原子计数聚合并发回调（回调在 NetManager 线程池线程触发）
 //   阶段3：最后一个回调所在线程统一替换文本 + convert 链接 → onDone
-// 备用上传也全回调：uploadimg 全渠道失败且有 fileData → uploadRichMediaPoolAsync
-//   （prepare→put→finish→files 全异步，零线程）；其回调线程 park 的池条目经
-//   takeCosPutPending 收进共享状态，完成时统一 re-park 到 onDone 线程 ——
-//   「发送后回池」闭环不依赖特定线程
+// 备用上传也全回调：整条渠道链（0 COS → 1 本地 → 2 远程 → 3 富媒体 → 4 CDN）都由 uploadimgCb
+//   负责，其中 3 号就是 uploadRichMediaPoolAsync（prepare→put→finish→files 全异步，零线程）；
+//   它在回调线程 park 的池条目由链自己 takeCosPutPending 收进出参，这里再收进共享状态，
+//   完成时统一 re-park 到 onDone 线程 —— 「发送后回池」闭环不依赖特定线程
 // 仅 type!=1（非 md 图片，低频）保留单线程包装（processImageTags 阻塞本体）
 // 全部中间状态挂 shared_ptr，this 销毁安全（每个 touchpoint 用 appid 重查 m_botClients）。
 //
@@ -2728,7 +2947,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         int width;
         int height;
         bool needPadding;
-        QString fileMd5;
+        QString fileFp;
         QString originalUrl;
         QByteArray fileData;
         QString pluginCacheKey;   // 非空 = plugin: 键，上传成功后要写的缓存 key（appid:plugin:名字）
@@ -2808,55 +3027,10 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             completeAll();
     };
 
-    // ---------- 单项结果：空且备选数据在 → 全异步备用上传（uploadRichMediaPoolAsync）；否则写缓存 ----------
-    auto handleResult = [appid, st, targetType, openid, finishOne](int replaceIdx, QString uploadedUrl) {
+    // ---------- 单项结果：写缓存 + 设置 newUrl ----------
+    // 富媒体已经在渠道链的 3 号那一步试过了（uploadRichMediaPoolAsync），这里不再兜底重试。
+    auto handleResult = [appid, st, finishOne](int replaceIdx, QString uploadedUrl) {
         QQBotClient *c = m_botClients.value(appid);
-
-        bool needFallback = false;
-        {
-            QMutexLocker locker(&st->mutex);
-            needFallback = uploadedUrl.isEmpty() && !st->replacements[replaceIdx].fileData.isEmpty();
-        }
-        if (needFallback) {
-            QByteArray data;
-            {
-                QMutexLocker locker(&st->mutex);
-                data = st->replacements[replaceIdx].fileData;
-            }
-            QQBotClient *c3 = m_botClients.value(appid);
-            if (!c3) { finishOne(); return; }
-            c3->uploadRichMediaPoolAsync(targetType, openid, 1, data, QString(), // filename 可以为空，走图片池子复用
-                                         /*usePool=*/true,
-                [appid, st, replaceIdx, finishOne](const QString &result, qint64, const QString &,
-                                                   bool ok, const QString &outurl) {
-                    QQBotClient *c2 = m_botClients.value(appid);
-                    QString url = outurl;
-                    if (ok) url += "&response-content-type=image%2Fpng";
-
-                    {
-                        QMutexLocker locker(&st->mutex);
-                        // 本回调线程 park 的池条目收进共享状态（completeAll 时统一 re-park 到 onDone 线程）
-                        st->parked.append(takeCosPutPending());
-                        ReplaceInfo &ri = st->replacements[replaceIdx];
-                        if (ok && !url.isEmpty()) {
-                            ri.newUrl = url;
-                            if (c2 && cache_db) {
-                                qint64 expire = QDateTime::currentSecsSinceEpoch() + 1430 * 60;
-                                // plugin: 键优先写（上传成功后覆盖旧链接）
-                                if (!ri.pluginCacheKey.isEmpty())
-                                    cache_db->put(ri.pluginCacheKey, QString("%1||||%2").arg(expire).arg(url));
-                                QString ck, cver;
-                                splitFileFp(ri.fileMd5, ck, cver);
-                                putValueCacheVer(c2->m_info->appid + ":imageB_" + ck, url, expire, cver, ck);
-                            }
-                        } else {
-                            ri.newUrl = ri.originalUrl;
-                        }
-                    }
-                    finishOne();
-                });
-            return;
-        }
 
         // 正常结果：写缓存 + 设置 newUrl
         {
@@ -2868,9 +3042,9 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
                     qint64 expire = QDateTime::currentSecsSinceEpoch() + 1430 * 60;
                     // plugin: 键优先写（上传成功后覆盖旧链接）
                     if (!ri.pluginCacheKey.isEmpty())
-                        cache_db->put(ri.pluginCacheKey, QString("%1||||%2").arg(expire).arg(uploadedUrl));
+                        putValueCacheVer(ri.pluginCacheKey, uploadedUrl, expire, QString(), QString());
                     QString ck, cver;
-                    splitFileFp(ri.fileMd5, ck, cver);
+                    splitFileFp(ri.fileFp, ck, cver);
                     putValueCacheVer(c->m_info->appid + ":imageB_" + ck, uploadedUrl, expire, cver, ck);
                 }
             } else {
@@ -3080,16 +3254,16 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             newUrl = pluginLocalPath;
 
         if (!isPassThrough && !newUrl.isEmpty()) {
-            QString fileMd5;
+            QString fileFp;
             // 一次 stat 搞定（以前 isFile() + 指纹函数 = 每张图两次）
-            if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height)) {
+            if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
                 // 与堵塞版一致：本地文件不存在 → 换成运行目录下的默认图「图片不存在.webp」
                 const QString placeholder = missingImagePlaceholderPath();
                 if (placeholder.isEmpty())
                     continue;                       // 连默认图都没有 → 保持原行为
                 newUrl = placeholder;
                 tag.url = placeholder;
-                if (!calculateFileMD5AndSize(newUrl, fileMd5, tag.width, tag.height))
+                if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height))
                     continue;
             }
 
@@ -3103,7 +3277,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             //   否则「改了同名文件但指纹没变」拿到的还是旧链接（写法②的语义就是覆盖）。
             // ⚠ key 只带路径，指纹在值里校验（见 splitFileFp / cachedValueIfFreshVer）。
             QString ck, cver;
-            splitFileFp(fileMd5, ck, cver);
+            splitFileFp(fileFp, ck, cver);
             QString cacheKey = m_info->appid + ":imageB_" + ck;
             bool cacheValid = false;
             QString cachedUrl;
@@ -3141,7 +3315,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
                 tag.width,
                 tag.height,
                 tag.needPadding,
-                fileMd5,
+                fileFp,
                 newUrl,
                 fileData,
                 pluginCacheKey
@@ -3150,8 +3324,21 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             if (!cacheValid) {
                 // 需要上传：先计数再发起（发起可能同步重入回调，保证计数完整）
                 ++st->pending;
-                uploadimgCb(newUrl, [st, handleResult, replaceIdx](QString uploadedUrl) {
-                    handleResult(replaceIdx, uploadedUrl);
+                // 渠道链顺序：COS → 本地 → 远程(127.0.0.1) → 富媒体(3 号 = uploadRichMediaPoolAsync，
+                // 走 put 链接池) → CDN。链里的池条目可能 park 在**别的线程**，
+                // 一律收进 st->parked，completeAll 时 re-park 到 onDone 线程再回池。
+                ImgUploadCtx up;
+                up.cli = m_botClients.value(appid);
+                up.appid = appid;
+                up.targetType = targetType;
+                up.openid = openid;
+                up.data = fileData;   // 阶段1 已读过，链里不要再读一遍盘
+                uploadimgCb(newUrl, up, [st, handleResult, replaceIdx](const ImgUploadResult &r) {
+                    if (!r.parked.isEmpty()) {
+                        QMutexLocker locker(&st->mutex);
+                        st->parked.append(r.parked);
+                    }
+                    handleResult(replaceIdx, r.url);
                 });
             }
         } else {
@@ -3193,10 +3380,12 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
     expireTime = 0;
     if(data.isEmpty()) return QString();
 
-    // targetType==4 不支持 100K 申请/池子流程（会报错）；
-    // usePool=false（视频/语音/文件）→ 走原始分片上传：每次 upload_prepare 拿全新 presigned_url，
-    //   逐分片 put，再 part_finish + files。只有图片（fileType==1）才启用池子复用。
-    if (targetType == 4 || !usePool) {
+    // 池子只服务图片（fileType==1）：usePool=false（视频/语音/文件）→ 走原始分片上传，
+    //   每次 upload_prepare 拿全新 presigned_url，逐分片 put，再 part_finish + files。
+    // ⚠ 这里再兜一道 fileType != 1 —— 别指望调用方一定把 usePool 传对（本函数它默认 true）。
+    // ⚠ 旧代码写的是 `targetType == 4`：targetType 是**消息来源类型**（0 群聊 / 1 判断 /
+    //   2 私聊 / 3 频道私聊），压根没有 4 这个值 → 条件恒假，等于没挡。
+    if (!usePool || fileType != 1) {
         return uploadRichMedia(targetType, openid, fileType, data, filename, expireTime, md5, ok, outurl);
     }
 
@@ -3574,8 +3763,9 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
 
     // usePool=false（视频/语音/文件）→ 一律转「原始分片上传」的异步版（uploadRichMediaAsync）。
     //   池子那套（100K 申请 + 链复用 + 占位 PNG）只给图片用：链复用会把同一个 COS 对象交给多条消息，
-    //   异步 put 重试时极易互相覆盖。targetType==4（私聊）本来也不支持 100K 申请流程。
-    if (targetType == 4 || !usePool) {
+    //   异步 put 重试时极易互相覆盖。
+    // ⚠ 判的是 **fileType**，不是 targetType（后者是消息来源：0 群聊 / 1 判断 / 2 私聊 / 3 频道私聊）。
+    if (!usePool || fileType != 1) {
         uploadRichMediaAsync(targetType, openid, fileType, data, filename, onDone);
         return;
     }
@@ -4301,8 +4491,9 @@ void QQBotClient::uploadRichMediaPoolAAsync(int targetType, const QString &openi
     const QByteArray data = file.readAll();
     file.close();
     const QString filename = QFileInfo(filePath).fileName();
-    // 池子只服务图片（targetType==4 不支持 100K 申请流程）；其余走原始分片上传的异步版
-    if (usePool && targetType != 4) {
+    // 池子只服务图片（fileType==1）；其余走原始分片上传的异步版。
+    // ⚠ 旧代码判的是 `targetType != 4` —— targetType 是消息来源（0/1/2/3），恒真，等于没挡。
+    if (usePool && fileType == 1) {
         uploadRichMediaPoolAsync(targetType, openid, fileType, data, filename, true, onDone);
         return;
     }
@@ -5044,36 +5235,28 @@ static QStringList mediaCachedInfos(const QString &cached)
 //   file_uuid / file_id / 权限串，拿去给另一个 appid 发，平台直接判无效（表现：发送失败、
 //   卡住、或者被当成非法文件）。同一份本地文件在 A 号传过，B 号绝对不能复用这条缓存。
 //   所以库里所有上传缓存的键统一是 "<appid>:<类型>_<文件指纹>"，缺了 appid 就是跨号串号。
-static void putMediaUploadCache(const QString &appid, const QString &mediaType, const QString &fileMd5,
+static void putMediaUploadCache(const QString &appid, const QString &mediaType, const QString &fileFp,
                                 const QStringList &infos, qint64 expire, bool allOk)
 {
-    if (!cache_db || fileMd5.isEmpty() || !allOk || infos.isEmpty() || expire <= 0) return;
+    if (!cache_db || fileFp.isEmpty() || !allOk || infos.isEmpty() || expire <= 0) return;
     // key 只留**路径**，把 size|mtime 挪进值里（见 splitFileFp）——
     // 覆盖式写同名文件的插件以前每条消息都造一个新 key，一天能把 MemKV 顶到 10 万条上限。
     QString ck, ver;
-    splitFileFp(fileMd5, ck, ver);
+    splitFileFp(fileFp, ck, ver);
     if (isEphemeralMediaPath(ck)) return;    // tmp/ 下的临时产物：只上传、不缓存（见该函数说明）
     const QString key = appid + QLatin1Char(':') + mediaType + QLatin1Char('_') + ck;
-    if (ver.isEmpty())
-        cache_db->put(key, QStringLiteral("%1||||%2").arg(expire).arg(infos.join(QStringLiteral("||"))));
-    else
-        cache_db->put(key, QStringLiteral("%1||||ver=%2||||%3")
-                               .arg(expire).arg(ver, infos.join(QStringLiteral("||"))));
+    putPayloadCache(key, infos.join(QStringLiteral("||")), expire, ver);
 }
 
-// 按「现成的 key」写一条同样格式（"过期秒||||info1||info2||…"）的媒体缓存。
+// 按「现成的 key」写一条媒体缓存（载荷 = "info1||info2||…"）。
 // 给 plugin: 键用 —— 插件自己命名（appid:plugin:名字），跟文件指纹无关，所以要能指定 key。
 // 条件与 putMediaUploadCache 完全一致：有段失败 / 没 ttl / 没内容一律不写。
-//   ver 非空时多插一段 "ver=<size>|<mtime>"（本地文件路径缓存用，见 splitFileFp）。
+//   ver 非空时按版本校验（本地文件路径缓存用，见 splitFileFp）。
 static void putMediaCacheRaw(const QString &key, const QStringList &infos, qint64 expire, bool allOk,
                              const QString &ver = QString())
 {
     if (!cache_db || key.isEmpty() || !allOk || infos.isEmpty() || expire <= 0) return;
-    const QString payload = infos.join(QStringLiteral("||"));
-    if (ver.isEmpty())
-        cache_db->put(key, QStringLiteral("%1||||%2").arg(expire).arg(payload));
-    else
-        cache_db->put(key, QStringLiteral("%1||||ver=%2||||%3").arg(expire).arg(ver, payload));
+    putPayloadCache(key, infos.join(QStringLiteral("||")), expire, ver);
 }
 
 // 复制一份 ctx 但**去掉回调**。
@@ -5104,7 +5287,7 @@ struct QQBotClient::MediaTagCtx {
     QString     srcPath;            // 原始 path（或 URL）；产物路径一律由它推导
     QString     filePath;           // 会被替换成产物路径
     QString     m4aPath;
-    QString     fileMd5;
+    QString     fileFp;
     QStringList audioSegs;          // 音频超长切段列表；空 = 单文件直传
     QStringList cachedInfos;        // 缓存命中的整串列表（1 条 = 整文件/单段；N 条 = 切好的多段）
     QStringList segInfos;           // 本次各段上传成功的整串 —— 全部段处理完时一次性写缓存
@@ -5251,19 +5434,19 @@ void QQBotClient::mediaChainStep(std::shared_ptr<MediaSendChain> st)
     //    转码 → 切段 → 逐段上传」整条兜底链（那条链慢到调用方会超时重试，表现得像"循环重复发"）。
     if (!tc->filePath.startsWith("http")) {
         int w = 0, h = 0;
-        calculateFileMD5AndSize(tc->filePath, tc->fileMd5, w, h);
+        calculateFileMD5AndSize(tc->filePath, tc->fileFp, w, h);
     } else {
-        tc->fileMd5 = QString::fromLatin1(
+        tc->fileFp = QString::fromLatin1(
             QCryptographicHash::hash(tc->filePath.toUtf8(), QCryptographicHash::Md5).toHex());
     }
     // 缓存检查（纯读一次；过期就当未命中，不删 —— 见 cachedValueIfFresh）
     // ⚠ plugin 写法②（带路径）= 插件要求「用这个新文件覆盖」→ 跳过指纹缓存，一定重传
     // ⚠ key 只带路径（外链是 URL 的 md5，splitFileFp 原样放行），指纹在值里校验：
     //   覆盖式改写同一个文件不会再多造 key，版本对不上照样重传。
-    if (tc->pluginCacheKey.isEmpty() && cache_db && !tc->fileMd5.isEmpty()) {
+    if (tc->pluginCacheKey.isEmpty() && cache_db && !tc->fileFp.isEmpty()) {
         // ⚠ 带账号：<file_info> 跟着上传它的机器人走，跨号复用必失效（见 putMediaUploadCache 注释）
         QString ck, cver;
-        splitFileFp(tc->fileMd5, ck, cver);
+        splitFileFp(tc->fileFp, ck, cver);
         const QString cacheKey = st->appidStr + QLatin1Char(':') + mediaType + QLatin1Char('_') + ck;
         // 命中可能是 1 条（整文件/单段），也可能是切好的 N 段（见 mediaCachedInfos）
         tc->cachedInfos = mediaCachedInfos(cachedValueIfFreshVer(cacheKey, cver));
@@ -5392,7 +5575,7 @@ void QQBotClient::mediaChainSegLoop(std::shared_ptr<MediaSendChain> st, std::sha
     if (!clientAlive(this, st->appid)) return;
     if (job->idx >= job->paths.size()) {
         // 全部段处理完 → 写缓存：整文件/单段存 1 条、真多段存 N 条，同一格式 "过期秒||||info1||info2||…"
-        putMediaUploadCache(st->appidStr, tc->mediaType, tc->fileMd5, tc->segInfos, tc->segExpire, tc->segAllOk);
+        putMediaUploadCache(st->appidStr, tc->mediaType, tc->fileFp, tc->segInfos, tc->segExpire, tc->segAllOk);
         // 插件命名的那份（path=plugin:名字|本地路径 上传成功后覆盖）
         putMediaCacheRaw(tc->pluginCacheKey, tc->segInfos, tc->segExpire, tc->segAllOk);
         mediaChainFinishTag(st, tc);
@@ -5408,7 +5591,7 @@ void QQBotClient::mediaChainSegLoop(std::shared_ptr<MediaSendChain> st, std::sha
     // ⚠ 图片（fileType==1）继续复用池子；**视频/语音/文件一律不复用**（usePool=false）：
     //   这几类的分片上传本来就是每次 upload_prepare 拿全新 presigned_url，一旦复用池链接，
     //   异步链下 put 重试时链接可能已被别的消息取走 → 互相覆盖（内容串号）。
-    //   池子只对图片那条「100K 申请 + 单分片复写」有意义。targetType==4（私聊）内部还会再挡一次。
+    //   池子只对图片那条「100K 申请 + 单分片复写」有意义。函数内部还会按 fileType!=1 再挡一次。
     uploadRichMediaPoolAAsync(st->type, st->openid, tc->fileType, upPath, /*usePool=*/(tc->fileType == 1),
         [this, st, tc, job, upPath, lastSeg](const QString &fileInfo, qint64 expireTime, const QString &, bool ok, const QString &) {
             if (!clientAlive(this, st->appid)) return;
@@ -5677,7 +5860,7 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
         bool needUpload = true;
         QStringList audioSegs;   // 音频超长切段列表；空 = 单文件直传
         QStringList cachedInfos; // 缓存命中的整串列表（1 条 = 整文件/单段；N 条 = 切好的多段）
-        QString fileInfo,fileMd5;
+        QString fileInfo,fileFp;
         int fileType = 1;
         if (mediaType == "video") fileType = 2;
         else if (mediaType == "audio") fileType = 3;
@@ -5709,24 +5892,24 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
         if(!filePath.startsWith("http"))
         {
             int w=0,h=0;
-            calculateFileMD5AndSize(filePath,fileMd5,w,h);
+            calculateFileMD5AndSize(filePath,fileFp,w,h);
         }
         else
         {
             // 外链没有本地文件可算 md5 → 用 URL 自身的 md5 当缓存键（与异步链同款）：
             // 同一条外链再发一次直接重放上次上传好的分段/整串，不用重新注册+下载+转码+切段。
-            fileMd5 = QString::fromLatin1(
+            fileFp = QString::fromLatin1(
                 QCryptographicHash::hash(filePath.toUtf8(), QCryptographicHash::Md5).toHex());
         }
         // 缓存检查（纯读一次；过期就当未命中，不删 —— 见 cachedValueIfFresh）
         // ⚠ plugin 键（写法①已在上面的分支里查过并 return/命中；写法②要每次覆盖）→ 这里跳过指纹缓存
         // ⚠ key 只带路径，指纹在值里校验（见 splitFileFp / cachedValueIfFreshVer）
-        if (pluginKey.isEmpty() && cache_db && !fileMd5.isEmpty()) {
+        if (pluginKey.isEmpty() && cache_db && !fileFp.isEmpty()) {
             // ⚠ 带账号：<file_info> 跟着上传它的机器人走，跨号复用必失效
             //   账号标识统一用 m_info->appid（与图片/插件链路同一来源），否则同一文件
             //   走同步/异步两条路会各存一份、互不命中
             QString ck, cver;
-            splitFileFp(fileMd5, ck, cver);
+            splitFileFp(fileFp, ck, cver);
             QString cacheKey = m_info->appid + QLatin1Char(':') + mediaType + QLatin1Char('_') + ck;
             // 命中可能是 1 条（整文件/单段），也可能是切好的 N 段（见 mediaCachedInfos）
             cachedInfos = mediaCachedInfos(cachedValueIfFreshVer(cacheKey, cver));
@@ -5804,15 +5987,6 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
                 qint64 expireTime = 0;
                 QString md5;
                 QString uploadedUrl;
-                /*
-                if (g_cnb.e) {
-                    uploadedUrl = uploadFileSync(upPath);
-                }
-                // 2. COS
-                if (uploadedUrl.isEmpty() && g_cos.e) {
-                    uploadedUrl = uploadFileSync_cos(upPath);
-                }
-                */
                 if(uploadedUrl.isEmpty())
                 {
                     uploadedUrl = upPath;
@@ -5915,7 +6089,7 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
             }
 
             // 写缓存：整文件/单段存 1 条、真多段存 N 条，同一格式 "过期秒||||info1||info2||…"
-            putMediaUploadCache(m_info->appid, mediaType, fileMd5, segInfos, segExpire, segAllOk);
+            putMediaUploadCache(m_info->appid, mediaType, fileFp, segInfos, segExpire, segAllOk);
             // 插件命名的那份（path=plugin:名字|本地路径 上传成功后覆盖）
             putMediaCacheRaw(pluginKey, segInfos, segExpire, segAllOk);
         }else{

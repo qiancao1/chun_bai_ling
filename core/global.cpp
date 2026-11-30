@@ -1351,6 +1351,8 @@ QString handlePluginMarket(const QString& msg) {
 
     if (page > 1) {
         result += QString("[上一页](#插件市场 %1) | [下一页](#插件市场 %2)\n").arg(page-1).arg(page+1);
+    }else{
+        result += QString("[下一页](#插件市场 %1)\n").arg(page+1);
     }
     if (!keyword.isEmpty() || !tagFilter.isEmpty()) {
         result += "提示：使用 [#插件市场]() 页码 搜索词`\n或 `#插件市场 页码 标签:标签名` 筛选\n";
@@ -3184,7 +3186,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         deleted++;
                         if (deleted >= count) break;
                     }
-                    return QString("[撤回] 已撤回机器人自己的 %1 条消息").arg(deleted);
+                    return QString();
                 } else {
                     if(!ev.bot_admin) return wuqx;
                     for (const auto &m : std::as_const(msgList)) {
@@ -3405,18 +3407,37 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
     // ---------- 入群事件（缓存起来，等待主线程合并发送） ----------
     if (ev.subType == 2) {
         if (info->rqhy.isEmpty()) return QString(); // 无回复内容则忽略
-        auto *db = g_botdb[info->appid_int];
+        auto *db = g_botdb.value(info->appid_int, nullptr);
+        if (!db) return QString();                   // 账号还没建库：别拿空指针去 getGroupInfo
         if (ev.bitmap & BIT_ruqun) return QString(); // 已关闭入群提示
+        // ⚠ ev.bitmap 只是这条事件进来时的一次快照。getOrUpdateUser() 在「每日重载 / 扩容换 env /
+        //   领不到租约 / 写事务失败（MAP_FULL 等）」这些路径上会直接 return 0，
+        //   根本不回填 ev.bitmap（保持 0）→ 上面的判断会把「已关闭」当成「开」，照样发欢迎语。
+        //   所以开关一律以库里的群记录为准，这里再确认一次。
+        {
+            GroupRecord2 gsw;
+            if (db->getGroupInfo(ev.groupId, gsw) && (gsw.bitmap & BIT_ruqun))
+            {
+                // 走到这里 = 库里是「关」，但事件的 bitmap 没带上这一位（就是上面说的没回填）
+                if (!(ev.bitmap & BIT_ruqun))
+                    AppendEventLog(QString("[入群提示] 库里已关闭但 ev.bitmap 未回填 ev=%1 db=%2 群:%3")
+                                       .arg(ev.bitmap).arg(gsw.bitmap).arg(ev.groupId), 0xff);
+                return QString(); // 已关闭入群提示（以群记录为准）
+            }
+        }
         qint64 now = QDateTime::currentSecsSinceEpoch();
         if (info->rq_lq > 0) {
             GroupRecord2 gid;
-            db->getGroupInfo(ev.groupId, gid);
-            qint64 lastSend = gid.xychy_time;
-            if (now - lastSend < info->rq_lq) {
-                return QString();
+            // ⚠ 读不到群记录时**不能**写回：gid 是默认构造的全 0，addGroup 会把整条群记录
+            //   （bitmap / qid / autoref / xychy_time…）覆盖成 0，等于把「入群提示」开关悄悄打开。
+            if (db->getGroupInfo(ev.groupId, gid)) {
+                qint64 lastSend = gid.xychy_time;
+                if (now - lastSend < info->rq_lq) {
+                    return QString();
+                }
+                gid.xychy_time = now;
+                db->addGroup(ev.groupId, gid);
             }
-            gid.xychy_time = now;
-            db->addGroup(ev.groupId, gid);
         }
         if(info->rq_ychf==0)
         {
@@ -3448,17 +3469,29 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
         if (info->tqhy.isEmpty()) return QString();
 
         if (ev.bitmap & BIT_tuiqun) return QString(); // 已关闭退群提示
+        // 同入群：ev.bitmap 可能因 getOrUpdateUser() 提前 return 而没被回填（恒为 0），
+        // 以库里的群记录为准再确认一次。
+        {
+            GroupRecord2 lsw;
+            // 用 value() 而不是 operator[]：后者在 appid 不存在时会**插入一个 nullptr**，
+            // 之后 qqbotclient 里 `g_botdb.contains(appid)` 为真就敢直接解引用 → 空指针崩溃。
+            auto *ldb = g_botdb.value(info->appid_int, nullptr);
+            if (ldb && ldb->getGroupInfo(ev.groupId, lsw) && (lsw.bitmap & BIT_tuiqun))
+                return QString(); // 已关闭退群提示（以群记录为准）
+        }
         qint64 now = QDateTime::currentSecsSinceEpoch();
         if (info->tq_lq > 0) {
-            auto *db = g_botdb[info->appid_int];
+            auto *db = g_botdb.value(info->appid_int, nullptr);
             GroupRecord2 gid;
-            db->getGroupInfo(ev.groupId, gid);
-            qint64 lastSend = gid.tq_CD;
-            if (now - lastSend < info->tq_lq) {
-                return QString();
+            // 同入群：读不到群记录就别写回，否则会把整条群记录（含 bitmap）覆盖成 0。
+            if (db && db->getGroupInfo(ev.groupId, gid)) {
+                qint64 lastSend = gid.tq_CD;
+                if (now - lastSend < info->tq_lq) {
+                    return QString();
+                }
+                gid.tq_CD = now;
+                db->addGroup(ev.groupId, gid);
             }
-            gid.tq_CD = now;
-            db->addGroup(ev.groupId, gid);
         }
 
         if(info->tq_ychf==0)
@@ -3526,6 +3559,18 @@ void processPendingEvents()
             }
         }
         for (const PendingOut &p : std::as_const(joinOut)) {
+            // 开关可能在「排队等延迟」这段时间里被关掉：排队时校验过一次不够，
+            // 发送前再按库里的群记录确认一次，否则关了开关照样会把攒着的人发出去。
+            {
+                BotDB *pdb = g_botdb.value(acc->appid_int, nullptr);
+                GroupRecord2 psw;
+                if (pdb && pdb->getGroupInfo(p.groupId, psw) && (psw.bitmap & BIT_ruqun))
+                {
+                    AppendEventLog(QString("[入群提示] 延迟队列发送前拦下（库里已关闭）群:%1 db=%2")
+                                       .arg(p.groupId).arg(psw.bitmap), 0xff);
+                    continue;
+                }
+            }
             QString sentText = sendapp(acc->appid_int, acc->rqhy, p.evt);
             client->send_msgAsync(0, p.groupId, "[入群提示]", sentText, p.evt.msgid);
         }
@@ -3544,6 +3589,13 @@ void processPendingEvents()
             }
         }
         for (const PendingOut &p : std::as_const(leaveOut)) {
+            // 同入群：排队期间开关可能被关掉，发送前按群记录再确认一次。
+            {
+                BotDB *pdb = g_botdb.value(acc->appid_int, nullptr);
+                GroupRecord2 psw;
+                if (pdb && pdb->getGroupInfo(p.groupId, psw) && (psw.bitmap & BIT_tuiqun))
+                    continue;
+            }
             QString sentText = sendapp(acc->appid_int, acc->tqhy, p.evt);
             client->send_msgAsync(0, p.groupId, "[退群提示]", sentText, QString());
         }

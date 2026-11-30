@@ -122,14 +122,6 @@ struct cos_data{
     QString host;      // 完整域名
     QString baseUrl;   // https://bucket.cos.ap-guangzhou.myqcloud.com
 };
-struct cnb_data{
-
-    QString repo;
-    QString key;
-    int qcjs=0;
-    int errcs=0;
-    bool e=false;
-};
 
 
 extern NickReviewWidget *m_nickReviewWidget;
@@ -189,7 +181,6 @@ extern LmdbKV *accdb;
 extern quint16 g_ws_port;
 extern QString ws_token;
 extern cos_data g_cos;
-extern cnb_data g_cnb;
 extern std::array<std::unique_ptr<LogDB>, 5> g_logdb;
 // 发送错误独立库（botdb/logdb_err）：**只** 记「发不出去」的消息。
 //   由 addmsglog（core/api2.cpp）在「平台没回 id = 失败」时额外写一条，原来的

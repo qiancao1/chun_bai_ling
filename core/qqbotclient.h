@@ -36,6 +36,8 @@
 #include <memory>
 #include <qnetworkreply.h>
 #include <chrono>
+#include "cospool.h"
+#include "cnbuploader.h"   // ImgUploadCtx / ImgUploadResult（图片上传链的上下文与出参）
 using Callback = std::function<void(const QString&, QNetworkReply::NetworkError)>;
 
 // 「上传富媒体」异步链的统一回调（同步版靠出参 ok / expireTime / md5 / outurl 回值，异步版改走这里）
@@ -182,15 +184,8 @@ struct MessageLogContext {
 
 
 };
-struct CosPutPoolEntry {
-    QString presignedUrl;   // 可重复 put 的 cos 链接
-    QString uploadId;       // upload_prepare 返回的 upload_id
-    int     partIndex = 0;  // 分片 index（100K 申请只有 1 片）
-    qint64  expireAt = 0;     // 链接诞生时刻 + 55 分钟（毫秒），cos 实际 60 分钟
-    QString fileInfo;         // 首次 /files 返回的 file_info —— 同 upload_id 固定不变，复用时直接用
-    QString rawUrl;           // 首次 /files 返回的原始 raw_url（不带时间戳，出参时再加工）
-    int     infoFileType = -1; // fileInfo 是哪类 fileType 上传后拿到的（捷径防跨类型误用）
-};
+// CosPutPoolEntry（cos put 链接池条目）与回池/取池函数已挪到 core/cospool.h，
+// 便于 cnbuploader.cpp 的图片上传链在「发完消息回池」这条时序上与发送端共用一份声明。
 using Callback2 = std::function<void()>;
 
 Q_DECLARE_METATYPE(MessageEvent)   // 这行必须加在结构体定义之后
@@ -220,11 +215,15 @@ public:
     //   1) 收到「签到」时 signAggBegin() 领一个 token，把**交给插件的 msgid** 打成 "|S<token>|<真实msgid>"；
     //   2) 插件照着把 msgid 回传时，发送入口 send_msgAsync 用 signAggTokenFromMsgId() 认出 token
     //      → signAggIntercept() 把正文**扣下来**、当发送成功返回（不 POST、不写日志、一个字都不出）；
-    //   3) 3 秒后（最后一条回执再往后 3 秒，总上限 10 秒）由主线程定时器拼成一条发出去：
+    //   3) 等到点（最后一条回执再往后 kSignAggWaitMs，总上限 10 秒）由主线程定时器拼成一条发出去：
     //        #签到结果
     //        **插件名**
     //        >插件返回内容
     //     （有几条回执就几个 "**插件名** + >正文" 块）
+    //   3.5) **预期数学习**（2026-11-30）：每轮结算时记下「本轮有几个插件回了话」（m_signAggExpect），
+    //     下一轮开始就知道该等几个 —— 收齐这几个插件的回执就**立刻发**，不用干等超时；
+    //     没收齐（插件出错/在冷却）才退回到点结算，并按本轮实测值修正预期（自愈）。
+    //     只认插件 uuid 去重：同一个插件多说几句算同一个，不提前触发。
     // 只收**插件发的**（pname 是裸 uuid）；框架自己的回复 pname 一律以 '[' 开头（如 "[签到]"），
     // 照常立刻发，不参与聚合。token 过期/已结算 → 拦截返回 false，消息照常发出（绝不吞消息）。
     int  signAggBegin(int type, const QString &openid, const QString &msgId);
@@ -486,7 +485,10 @@ private:
                              qint64& expireTime, const QString& md5, const QString& sha1, const QString& md5_10m,
                              bool& ok, QString& outurl);
     //复用 cos put 链接的快速上传（put 链接池，55 分钟超时 / 发送完成即回池无 CD / raw_url 加时间戳防缓存）
-    //usePool=false 时只用「100K 申请 + 整文件直传」的快速路径，不入池（给音视频/文件用）；targetType==4 回退原始上传
+    //⚠ 参数别搞混：targetType = **消息来源类型**（0 群聊 / 1 判断 / 2 私聊 / 3 频道私聊）；
+    //              fileType   = 1 图片 / 2 视频 / 3 音频 / 4 文件。
+    //只有 usePool=true **且 fileType==1（图片）** 才入池复用；音视频/文件一律回退原始分片上传
+    //（复用池链接服务端报「文件格式不对」，且异步 put 重试会互相覆盖）
     QString uploadRichMediaPool(int targetType, const QString& openid,int fileType, const QByteArray& data,const QString &filename,
                                 qint64& expireTime,QString &md5, bool &ok, QString &outurl, bool usePool=true);
     //uploadRichMediaA 的池子版：入参与 A 一致；返回**裸 file_info**（成功）/ 平台报错文本（失败）
@@ -500,6 +502,11 @@ private:
                                   const QByteArray& data, const QString& filename, bool usePool,
                                   std::function<void(const QString &result, qint64 expireTime,
                                                      const QString &md5, bool ok, const QString &outurl)> onDone);
+    // 图片上传渠道链（实现见 core/cnbuploader.cpp）：3 号渠道就是上面的 uploadRichMediaPoolAsync，
+    // 它是私有的，所以把渠道链用到的几个自由函数提成友元 —— 渠道链因此能直接复用富媒体上传 + put 链接池。
+    friend void doRichMediaUpload(const QByteArray &fileData, const ImgUploadCtx &up, ImgUploadDone onDone);
+    friend void uploadimgCb(const QString &filePath, const ImgUploadCtx &up, ImgUploadDone onDone);
+    friend std::future<ImgUploadResult> uploadimg(const QString &filePath, const ImgUploadCtx &up);
     // pname 传值：插件侧直接把**发起方 uuid**当 pname 传（不带 '['）→ 内部先用 pluginPnameText()
     // 还原成展示标签 "[插件名|%1ms]" 再显示；带 '[' 的普通标签原样用。
     // tstat：发送耗时账本（可为空）。非空且总开关打开时，addmsglog 会把「处理/图片上传/发送」三段拼进 pname 的方括号。
@@ -560,7 +567,7 @@ private:
     //processImageTags 纯回调版（堵塞版不受影响）：type==1 热路径零线程——
     //阶段1（同步微秒级）解析+缓存判断+读文件 → 待上传项走 uploadimgCb 回调链（不占线程）
     //→ 原子计数聚合 → 最后回调所在线程替换文本并回调 onDone(text, info, message_reference)。
-    //仅两类罕见路径临时起线程：uploadimg 全失败走阻塞备用上传；type==0/2 阻塞型上传单线程包装。
+    //仅 type==0/2 的阻塞型上传还保留单线程包装；type==1 全程零线程（渠道 3 富媒体用异步版）。
     //onDone 里可直接接着违禁词过滤+发消息（备用线程 park 的池条目会在收尾时 re-park 到
     //onDone 线程，发送走带 ctx 的 PostAsync，回池由发送回调负责）。
     // allowPluginKey：是否支持「plugin:名字」缓存键（见 api.cpp 的说明）。
@@ -647,20 +654,29 @@ private:
         QString msgId;           // **真实** msgid —— 被动回复要用它
         qint64  startMs = 0;     // 这轮签到的时刻
         qint64  dueMs   = 0;     // 结算时刻（新回执会往后推，但不超过 startMs + kSignAggMaxMs）
+        int     expect  = 0;     // 本轮**预期**回话的插件数（开轮时按上一轮实测值取；0 = 还不知道，老实等超时）
+        QStringList pluginUuids; // 本轮已经回过话的插件 uuid（去重；内置签到那块不算）
         QList<SignAggItem> items;
     };
     QMutex            m_signAggMutex;   // 回执可能来自插件的工作线程 → 表要加锁
     QHash<int, SignAgg> m_signAggs;
     int               m_signAggNext = 0;
+    // 运行时学习：上一次结算时「实际回了话的插件数」+ 是否学过（0 也有意义：这账号没插件响应签到）
+    int               m_signAggExpect  = 0;
+    bool              m_signAggLearned = false;
     QTimer            m_signAggTimer;   // 主线程（构造里 connect），待结算期间 500ms 一跳
     // 把一块正文塞进聚合表（内置签到和插件回执共用的唯一落点）。命中 true = 已收下、别真发。
-    bool signAggPush(int token, const QString &name, const QString &text);
+    // uuid 非空 = 插件回执（参与预期数计数/去重）；空 = 内置签到（只排队，不计数）。
+    bool signAggPush(int token, const QString &name, const QString &text,
+                     const QString &uuid = QString());
     void signAggArmTimer();             // 拉起定时器（跨线程会投递到主线程）
+    bool signAggTake(int token, SignAgg &out);   // 锁内取出+删除，顺手更新「预期数」
+    void signAggSettle(int token);               // 立刻结算（收齐了 → 不等超时）
     void onSignAggTimeout();            // 定时器到点：把到期的拼成一条发掉
     void sendSignAggOne(const SignAgg &a);
     static constexpr int kSignAggWaitMs = 1500;    // 起始等待
     static constexpr int kSignAggMaxMs  = 10000;   // 总上限（插件太慢就不再等了）
-    static constexpr int kSignAggTickMs = 500;     // 定时器粒度
+    static constexpr int kSignAggTickMs = 200;     // 定时器粒度
 
     QString m_accessToken,m_accessToken2;              // 运行时 token
     qint64 m_tokenExpireTime;           // 过期时间戳（秒）
