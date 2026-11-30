@@ -821,6 +821,7 @@ QString webhook(QTcpSocket *socket, const QByteArray &pathQuery, const QByteArra
     //qDebug() <<"time:" << t.elapsed();
 
     client->onTextMessageReceived(QString::fromUtf8(body));
+    if(client->m_info->autoht)  return "{\"code\":0}";
     return "{}";
 }
 

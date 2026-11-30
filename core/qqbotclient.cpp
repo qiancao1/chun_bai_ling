@@ -2081,7 +2081,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     }
     if(logPage->wanzjson) logPage->onNewLogAdded(ev.raw);
     Messages(m_info, ev);
-    if(m_info->autoht && ev.subType== 1 && ev.type<=3) respond_interaction(ev.callbackId,0);
+    if(m_info->type==0 && m_info->autoht && ev.subType== 1 && ev.type<=3) respond_interaction(ev.callbackId,0);
 
     return ;//3736 ms
 }
