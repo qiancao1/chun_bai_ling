@@ -2718,6 +2718,21 @@ void MainWindow::applyStyleSheet()
         }
         QTableWidget { border: 1px solid #AE8AB1; gridline-color: #d0d0d0; }
         QHeaderView::section { background-color: #f5f5f5; border: 1px solid #d0d0d0; }
+
+        /* ⚠ tooltip 必须在这里再写一遍，不能只靠 qApp 的应用级样式表：
+           QTipLabel 的父链挂在本窗口的控件上（setToolTip 的是哪个控件，父就是它），
+           窗口级样式表会 cascade 下去，把上面 `QLabel { background: transparent }`
+           套到 tooltip 上 → 背景透明，露出发黑的原生窗口底色。
+           Qt 的优先级是「本控件 > 祖先链 > 应用级」，所以只有写进这份表才压得住 QLabel。
+           同类型选择器之间「后出现的赢」，所以放在最末尾。 */
+        QToolTip {
+            background-color: #FFFDF9;
+            color: #263241;
+            border: 1px solid #F0B680;
+            border-radius: 4px;
+            padding: 4px 6px;
+            font-size: 12px;
+        }
     )")));
 
     // ---- QToolTip 必须单独用「应用级」样式表 ----

@@ -256,6 +256,16 @@ void AddAccountDialog::setupUI() {
             background: #EAB2B6;      /* 选中时的圆点颜色（橙色） */
             border: 1px solid #FF7F32;
         }
+        /* 同 MainWindow：本窗口的 QLabel 规则会 cascade 到 tooltip 上把它变透明，
+           这里再写一条 QToolTip（后声明优先）压住。 */
+        QToolTip {
+            background-color: #FFFDF9;
+            color: #263241;
+            border: 1px solid #F0B680;
+            border-radius: 4px;
+            padding: 4px 6px;
+            font-size: 12px;
+        }
     )"));
     QVBoxLayout *outerLayout = new QVBoxLayout(this);
     outerLayout->setContentsMargins(0, 0, 0, 0);

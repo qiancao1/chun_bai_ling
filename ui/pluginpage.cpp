@@ -52,6 +52,7 @@
 #include <QTextCharFormat>   // 日志按行上色（普通 / stderr / 结果）
 #include <QColor>
 #include <QFont>
+#include <QTextBoundaryFinder>   // 文字图标只取第一个字形（emoji 是代理对，不能 left(1) 硬切）
 #include <memory>            // std::shared_ptr：pip/npm 每次安装各持一份独立状态
 #include <QScopeGuard>       // 铃铛商店：在途锁的自动释放（任何提前 return 都不会漏放）
 #include <functional>
@@ -117,6 +118,54 @@ static void safeCall(const py::object &func) {
         func();
     } catch (...) {}
 }
+// ── 插件图标字段现在支持三种写法 ─────────────────────────────────────────
+//   1) 图片链接 / 本地图片路径   （老行为，原样加载）
+//   2) 一个 emoji（🐟 🎣 ⚡️ 🇨🇳）→ 当文字画，字号跟着格子大小走
+//   3) 单个汉字（铃 / 鱼）        → 同上
+// 判断顺序是「先试图片、再试文字」：反过来会把 "铃.png" 这种短文件名当成文字。
+static bool qcLooksLikeTextIcon(const QString &raw)
+{
+    const QString t = raw.trimmed();
+    if (t.isEmpty() || t.size() > 32) return false;         // 路径 / URL 一定有分隔符，这层只是兜底
+    if (t.contains(QLatin1Char('/')) || t.contains(QLatin1Char('\\'))
+        || t.contains(QLatin1Char(':')) || t.contains(QLatin1Char('.')))
+        return false;                                        // 协议 / 盘符 / 分隔符 / 扩展名
+    return true;
+}
+
+// 只取**第一个字形**：多写了几个 emoji / 几个汉字也只画第一个。
+// 用 QTextBoundaryFinder 而不是 left(1)：emoji 是代理对（"🐟" = 2 个 UTF-16 单元），
+// 直接 left(1) 会切出半个字符 → 显示成方块；组合 emoji（👨‍👩‍👧）和国旗也能整块取出来。
+static QString qcFirstGrapheme(const QString &s)
+{
+    const QString t = s.trimmed();
+    if (t.isEmpty()) return QString();
+    QTextBoundaryFinder bf(QTextBoundaryFinder::Grapheme, t);
+    const int end = bf.toNextBoundary();
+    return end > 0 ? t.left(end) : t.left(1);
+}
+
+// 文字图标：字号 ≈ 框高的 0.62，水平和垂直都居中。
+// ⚠ 字号必须走 HTML 内联样式，不能用 setFont：全局样式表里有 `QWidget { font-size: 13px; }`，
+//   QSS 的字体优先级高于 widget->setFont()，setFont 会被它盖掉（emoji 只剩 13px 一个小点）。
+// ⚠ 居中也要写在 HTML 里（`<div align="center">`）：富文本的段落默认左对齐，
+//   光靠 QLabel::setAlignment 只能管住「整块文档」在控件里的位置，管不住段落内部的排版。
+// 不指定字体族 —— 交给 Windows 的字体回退去挑 Segoe UI Emoji / 微软雅黑，
+// emoji 和中文都能落到正确字形（硬写 Emoji 字体反而会让汉字变方框）。
+static void qcApplyTextIcon(QLabel *lb, const QString &text, int boxPx)
+{
+    if (!lb) return;
+    const QString ch = qcFirstGrapheme(text);
+    if (ch.isEmpty()) { lb->clear(); return; }
+
+    const int px = qMax(12, qRound(boxPx * 0.62));
+    lb->setTextFormat(Qt::RichText);
+    lb->setText(QStringLiteral("<div align=\"center\" style=\"font-size:%1px;\">%2</div>")
+                    .arg(px)
+                    .arg(ch.toHtmlEscaped()));
+    lb->setAlignment(Qt::AlignCenter);
+}
+
 PluginItemWidget::PluginItemWidget(const PluginInfo &info, QWidget *parent)
     : QWidget(parent)
 {
@@ -140,8 +189,12 @@ PluginItemWidget::PluginItemWidget(const PluginInfo &info, QWidget *parent)
     // 所以这里的 QLabel 一律自带 `background: transparent;`（自身规则优先于全局的 QFrame）。
     iconLabel->setStyleSheet("border: 1px solid #89b4fa; border-radius: 2px; background: transparent;");
     QPixmap pix(info.icon);
-    if (!pix.isNull()) iconLabel->setPixmap(pix);
-    else iconLabel->clear();
+    if (!pix.isNull())
+        iconLabel->setPixmap(pix);
+    else if (qcLooksLikeTextIcon(info.icon))
+        qcApplyTextIcon(iconLabel, info.icon, 36);   // emoji / 单个汉字
+    else
+        iconLabel->clear();
     QVBoxLayout *vLayout = new QVBoxLayout;
     vLayout->setSpacing(2);
     QHBoxLayout *line1 = new QHBoxLayout;
@@ -188,6 +241,8 @@ void PluginItemWidget::updateInfo(const PluginInfo &info) {
     QPixmap pix(info.icon);
     if (!pix.isNull())
         iconLabel->setPixmap(pix);
+    else if (qcLooksLikeTextIcon(info.icon))
+        qcApplyTextIcon(iconLabel, info.icon, 36);   // emoji / 单个汉字
     else
         iconLabel->clear();
     // 更新名称
@@ -210,9 +265,9 @@ void PluginItemWidget::updateInfo(const PluginInfo &info) {
 
 // ============ 图标（宫格）模式的列表项 ============
 // 格子尺寸：同时用于 item->setSizeHint、setGridSize 和滚动条单步，三处必须一致。
-// 58px 宽时 260px 的列表一行放 4 个（4×58=232，留出滚动条的余量）；
-// 再窄就会掉回 3 列，再宽又挤不满。
-static const int kPluginIconCellW = 58;
+// 62px 宽时 260px 的列表一行放 4 个（4×61=244，右侧几乎填满，剩十几像素给滚动条）；
+// 再宽到 66 就会掉回 3 列。
+static const int kPluginIconCellW = 61;
 static const int kPluginIconCellH = 70;
 
 // 和 PluginItemWidget 用同一份 PluginInfo，只是把「一行横排」压成「图标 + 名字」的方块。
@@ -230,10 +285,15 @@ PluginIconItemWidget::PluginIconItemWidget(const PluginInfo &info, QWidget *pare
     vLayout->setSpacing(1);
 
     // 图标固定 42×42，状态灯直接挂在图标右上角（子控件绝对定位，不额外占高度）
+    // ⚠ 这里必须带 #objectName：不带选择器的声明块**会传给所有子控件**，
+    //   而 tooltip（QTipLabel）正是以这个 label 为 parent 的窗口，
+    //   一旦继承到 background: transparent，就会露出发黑的原生底色
+    //   （表现：鼠标停在图标/名字上是黑框，停在格子空白处是白框）。
     iconLabel = new QLabel;
+    iconLabel->setObjectName("qcPluginIconThumb");
     iconLabel->setFixedSize(42, 42);
     iconLabel->setAlignment(Qt::AlignCenter);
-    iconLabel->setStyleSheet("border: 1px solid #89b4fa; border-radius: 4px; background: transparent;");
+    iconLabel->setStyleSheet("#qcPluginIconThumb { border: 1px solid #89b4fa; border-radius: 4px; background: transparent; }");
 
     statusIndicator = new QLabel(iconLabel);
     statusIndicator->setFixedSize(8, 8);
@@ -241,8 +301,9 @@ PluginIconItemWidget::PluginIconItemWidget(const PluginInfo &info, QWidget *pare
     statusIndicator->raise();
 
     nameLabel = new QLabel;
+    nameLabel->setObjectName("qcPluginIconName");
     nameLabel->setAlignment(Qt::AlignHCenter);
-    nameLabel->setStyleSheet("font-size: 10px; font-weight: bold; color: #111111; background: transparent;");
+    nameLabel->setStyleSheet("#qcPluginIconName { font-size: 10px; font-weight: bold; color: #111111; background: transparent; }");
     nameLabel->setMinimumWidth(1);   // 允许被压窄，绝不把格子撑宽
 
     vLayout->addStretch(1);
@@ -258,10 +319,12 @@ void PluginIconItemWidget::updateInfo(const PluginInfo &info)
     QPixmap pix(info.icon);
     if (!pix.isNull())
         iconLabel->setPixmap(pix.scaled(40, 40, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    else if (qcLooksLikeTextIcon(info.icon))
+        qcApplyTextIcon(iconLabel, info.icon, 40);   // emoji / 单个汉字
     else
         iconLabel->clear();
 
-    // 格子只有 58px 宽：10px 加粗汉字大约装 5 个，超出的截断（完整信息在 tooltip 里）
+    // 格子只有 61px 宽：10px 加粗汉字大约装 5 个，超出的截断（完整信息在 tooltip 里）
     const QString fullName = info.name.isEmpty() ? QStringLiteral("未命名") : info.name;
     QString showName = fullName;
     if (showName.length() > 5)
@@ -4324,7 +4387,10 @@ void PluginPage::rebuildConfigPanel(int index)
         rowLayout->setSpacing(3);
 
         QLabel *lb = new QLabel(desc, row);
-        lb->setStyleSheet("font-size: 12px; color: #222222; background: transparent;");
+        // 同样要带 #objectName：这条声明块若无选择器会传给子控件，
+        // 而下面 setToolTip 让 QTipLabel 成了它的子窗口 → tooltip 背景被刷成透明（黑框）
+        lb->setObjectName("qcConfigRowLabel");
+        lb->setStyleSheet("#qcConfigRowLabel { font-size: 12px; color: #222222; background: transparent; }");
         rowLabels.append(lb);
         // ⚠ 本文件里 `#define QLineEdit PlaceholderLineEdit` 是**活跃**的（appwindow.h 间接引入），
         // PlaceholderLineEdit 只有 (QWidget*) 一个构造函数，不能像 QLineEdit 那样一次传文本

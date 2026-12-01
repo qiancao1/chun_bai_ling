@@ -21,6 +21,7 @@
 #include <QFontMetrics>   // ElidedLabel：按当前宽度算省略号
 #include <QResizeEvent>   // ElidedLabel::resizeEvent 形参
 #include <QEvent>         // ElidedLabel::changeEvent（字体变化后重算）
+#include <QTextBoundaryFinder>   // 文字图标只取第一个字形（emoji 是代理对，不能 left(1) 硬切）
 
 // ======================== 单行省略号标签 ========================
 // QLabel 自己不做省略号：文本比可用宽度长时只会被**硬切**，而且换行 / 富文本会让它的
@@ -77,6 +78,48 @@ private:
     QString m_full;   // 完整文本（当前显示的可能是省略版）
 };
 
+// ======================== 图标字段：图片 / emoji / 单个汉字 ========================
+// 规则与 ui/pluginpage.cpp 里的同名函数完全一致（那边是插件列表页）：
+//   · 先试 QPixmap，能加载就是图片；加载不出来再看是不是「短文本」→ 当文字图标；
+//   · 文字只取第一个字形（QTextBoundaryFinder，不能 left(1)：emoji 是代理对，
+//     硬切会出半个字符变方块；组合 emoji / 国旗也能整块取出）；
+//   · 字号必须走 HTML 内联样式（全局 `QWidget{font-size:13px}` 的 QSS 会盖掉 setFont），
+//     居中也要写在 HTML 里（富文本段落默认左对齐）。
+static bool qcLooksLikeTextIcon(const QString &raw)
+{
+    const QString t = raw.trimmed();
+    if (t.isEmpty() || t.size() > 32) return false;         // 路径 / URL 一定有分隔符，这层只是兜底
+    if (t.contains(QLatin1Char('/')) || t.contains(QLatin1Char('\\'))
+        || t.contains(QLatin1Char(':')) || t.contains(QLatin1Char('.')))
+        return false;                                        // 协议 / 盘符 / 分隔符 / 扩展名
+    return true;
+}
+
+static QString qcFirstGrapheme(const QString &s)
+{
+    const QString t = s.trimmed();
+    if (t.isEmpty()) return QString();
+    QTextBoundaryFinder bf(QTextBoundaryFinder::Grapheme, t);
+    const int end = bf.toNextBoundary();
+    return end > 0 ? t.left(end) : t.left(1);
+}
+
+// 画到 48px 的图标位：字号 ≈ 0.62×框高，边框沿用「无图标」时那套浅蓝圆角，视觉统一
+static void qcApplyTextIcon(QLabel *lb, const QString &text, int boxPx)
+{
+    if (!lb) return;
+    const QString ch = qcFirstGrapheme(text);
+    if (ch.isEmpty()) { lb->clear(); return; }
+
+    const int px = qMax(12, qRound(boxPx * 0.62));
+    lb->setTextFormat(Qt::RichText);
+    lb->setText(QStringLiteral("<div align=\"center\" style=\"font-size:%1px;\">%2</div>")
+                    .arg(px)
+                    .arg(ch.toHtmlEscaped()));
+    lb->setAlignment(Qt::AlignCenter);
+    lb->setStyleSheet("border: 2px solid #82B1FF; border-radius: 8px; background: transparent;");
+}
+
 // ======================== PluginCard 实现 ========================
 PluginCard::PluginCard(const PluginInfo2 &info, QWidget *parent)
     : QWidget(parent), m_info(info) {
@@ -92,7 +135,10 @@ PluginCard::PluginCard(const PluginInfo2 &info, QWidget *parent)
     m_iconLabel->setScaledContents(true);
     QPixmap pix(info.iconPath);
 
-    if (pix.isNull()) {
+    if (pix.isNull() && qcLooksLikeTextIcon(info.iconPath)) {
+        // 市场 JSON 里 icon 写的就是一个 emoji / 单个汉字 → 直接画文字
+        qcApplyTextIcon(m_iconLabel, info.iconPath, 48);
+    } else if (pix.isNull()) {
         QPixmap fallback(48, 48);
         fallback.fill(Qt::transparent); // 填充透明（如果需要白底可以改为 Qt::white）
 
@@ -137,7 +183,11 @@ PluginCard::PluginCard(const PluginInfo2 &info, QWidget *parent)
     m_remarkLabel = new ElidedLabel(remarkOneLine);
     // 万一 remark 里有 '<' '&' 之类，别让 QLabel 按富文本解析（那会再引入一次"渲染 ≠ sizeHint"）
     m_remarkLabel->setTextFormat(Qt::PlainText);
-    m_remarkLabel->setStyleSheet("background: transparent; color: #666; font-size: 12px;");
+    // ⚠ 样式表必须带 #objectName：不带选择器的声明块等价于「本控件 + 所有后代」，
+    //   而下面 setToolTip 会让 QTipLabel 成为它的子窗口 → 继承 `background: transparent`，
+    //   tooltip 就露出发黑的原生底色（表现：只有「说明」这一行的悬停提示是黑框）。
+    m_remarkLabel->setObjectName("qcMarketRemark");
+    m_remarkLabel->setStyleSheet("#qcMarketRemark { background: transparent; color: #666; font-size: 12px; }");
     // 被省略掉的部分挂 tooltip 里，信息不丢
     if (!info.remark.trimmed().isEmpty())
         m_remarkLabel->setToolTip(info.remark.trimmed());
@@ -236,6 +286,7 @@ PluginCard::PluginCard(const PluginInfo2 &info, QWidget *parent)
     // 操作按钮（右侧）
     QVBoxLayout *btnLayout = new QVBoxLayout;
     m_actionBtn = new QPushButton;
+    m_actionBtn->setObjectName("qcMarketActionBtn");   // 下面 setStyleSheet 必须带 #id，见 updateStatus 注释
     m_actionBtn->setFixedSize(80, 28);
     updateStatus(info.isInstalled);
 
@@ -275,7 +326,10 @@ void PluginCard::updateStatus(bool installed) {
                                                                                      : m_info.installedVersionName,
                                                m_info.versionName)
                                     : QStringLiteral("重新下载并热重载该插件"));
-        m_actionBtn->setStyleSheet(hasNew ? "color: #FF6B00; font-weight: bold;" : QString());
+        // ⚠ 必须带 #objectName：不带选择器的声明块会**向下传给所有子控件**，
+        //   而 tooltip（QTipLabel）就是这个按钮的子窗口 → 文字被染成橙色。
+        m_actionBtn->setStyleSheet(hasNew ? "#qcMarketActionBtn { color: #FF6B00; font-weight: bold; }"
+                                          : QString());
         m_actionBtn->setEnabled(true);
     } else {
         m_actionBtn->setText("安装");
