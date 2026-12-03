@@ -720,7 +720,14 @@ private:
     int  configAvailableWidth() const;        // 配置区可用宽度（兜底 260）
     QString callGetConfigList(int index);
     QString callSetConfigValue(int index, const QString &id, const QString &value);
-    void applyPluginConfig(int index, const QString &id, const QString &value);
+    // isButton = true 表示这次是 button 项触发的（框架内部用）：
+    //   · 成功（插件返回空串）后重建一次配置区 —— 插件点完按钮常常是「刚生成了一张图 /
+    //     刚改了别的项」，不重建图片框就还停在旧图上；
+    //   · 失败（返回非空）按「提示」弹，不当成保存失败 —— 检测类按钮的返回值本来就是
+    //     要给用户看的信息（比如「当前账号：xxx」）。
+    // input / checkbox 不能重建：那会把用户正在输入的文本冲掉。
+    void applyPluginConfig(int index, const QString &id, const QString &value,
+                           bool isButton = false);
     QListWidget *pluginListWidget;
     bool m_pluginViewIcon = false;      // true = 图标（宫格）模式；false = 列表模式
     QPushButton *pluginViewModeBtn = nullptr;   // 「图标 / 列表」切换按钮（标题右侧）

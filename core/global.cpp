@@ -2727,7 +2727,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
     // 用户照菜单敲了一份完整指令却一点反应都没有 —— 这条判断必须走在开关前面。
     if (ev.member_role >= 6 && isGroupManageCmd(ev.msg))
         return QString::fromUtf8(kGroupManageDenied);
-    if(info->cbl || ev.member_role <=2) {
+    if(info->cbl) {
         bool admin=(ev.member_role <=3);
 
         if(admin)
@@ -2798,7 +2798,6 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
 
         }else if(ev.member_role==4 || ev.member_role==5)
         {
-
             if (ev.msg.startsWith("添加本群代管"))  return "添加本群代管 这个指令只有群主才能使用";
             if (ev.msg.startsWith("删除本群代管")) return "删除本群代管 这个指令只有群主才能使用";
             admin =true;
@@ -2808,9 +2807,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             {
                 QString text;
                 text.reserve(256);
-
                 text.append("已开启状态\n>");
-
                 text.append(ev.bitmap & BIT_ruqun ? "❌" : "✅"); //这两个 0是开
                 text.append("入群提示\n>");
                 text.append(ev.bitmap & BIT_tuiqun ? "❌" : "✅");
@@ -2831,9 +2828,6 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 text.append("自动撤回");
                 if (reclv > 0) text.append(QString("(%1%)").arg(recallLevelPercent(reclv)));
                 text.append("\n>");
-
-
-
                 text.append(ev.bitmap & BIT_AUTO_JOJN ? "✅" : "❌");
                 text.append("自动同意入群..");
                 if(g_botdb.contains(ev.appid)){
@@ -2842,9 +2836,6 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     db->getGroupInfo(ev.groupId,gid);
                     text.append(QString::number(gid.autoref.size()));
                 }
-
-
-
                 text.append("\n\n关键词撤回 不在计划内");
                 return text;
             }
@@ -2918,7 +2909,6 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 if (count == 0) {
                     return "📋 当前没有待处理的加群申请。";
                 }
-
                 // 遍历所有申请，逐个同意
                 for (const QJsonValue &val : std::as_const(list)) {
                     QJsonObject item = val.toObject();
@@ -2964,15 +2954,11 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
 
                     return "❌ 获取禁言列表失败，可能接口超过调用频率";
                 }
-
                 QJsonObject root = doc.object();
                 QJsonObject globalRule = root["global_rule"].toObject();
                 QString mode = globalRule["mode"].toString();
                 const QJsonArray members = root["members"].toArray();
-
-
                 int memberCount = members.size();
-
                 int estimatedSize = 100 + memberCount * 80;
                 QString reply;
                 reply.reserve(estimatedSize);
@@ -2996,13 +2982,11 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         }
                     }
                 }
-
                 return reply;
             }
             if (ev.msg.contains("踢")) {
 
                 QString trimmed = ev.msg.trimmed();
-
                 static const QRegularExpression re(
                     "^踢\\s*(?:<@([0-9a-fA-F]{32})>|([0-9a-fA-F]{32}))$"
                     );
@@ -3013,34 +2997,23 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 if (!ev.bot_admin) {
                     return wuqx;
                 }
-
                 QString QID = match.captured(1).isEmpty() ? match.captured(2) : match.captured(1);
-
-
                 return QString("确认移除该成员 发送 [确认移除](#确认移除%1) 移除该成员").arg(QID);
             }
-
             // ---------- #确认移除 命令处理 ----------
             if (ev.msg.startsWith("#确认移除")) {
 
                 if (!ev.bot_admin) {
                     return wuqx;
                 }
-
-
                 QString trimmed = ev.msg.trimmed();
                 static const QRegularExpression re("^#确认移除\\s*([0-9a-fA-F]{32})$");
                 QRegularExpressionMatch match = re.match(trimmed);
                 if (!match.hasMatch()) {
                     return "确认移除命令格式错误：请使用“#确认移除”+32位十六进制ID，例如“#确认移除 a1b2c3d4...”";
                 }
-
                 QString QID = match.captured(1);
-
-
                 auto *c = m_botClients[ev.appid];
-
-
                 c->del_members(ev.groupId,QID,false,[c,ev](const QString &resp,auto){
                     QString text = "移除成功";
                     if(!resp.contains("success")) text = "移除失败 结果:"+resp;

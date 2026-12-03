@@ -26,6 +26,13 @@
 #include <QEventLoop>       // 32 位命令的同步外壳：GUI 线程上用局部事件循环跑 100ms 轮询
 #include <QElapsedTimer>
 #include <QThread>
+#include <QMouseEvent>       // 配置区「图片」项：缩略图左键点击放大
+#include <QScreen>           // 原图窗口按屏幕可用区域定上限（别弹到桌面外面去）
+#include <QFileInfo>         // 图片缓存按「路径 + 修改时间」判失效
+#include <QDateTime>         // 网络图缓存的 TTL
+#include <QHash>             // 配置区图片缓存表
+#include <QGuiApplication>   // 原图窗口取主屏可用区域
+#include "netmanager.h"      // 配置项图片支持 http(s) 链接（downloadAsync 带体积上限）
 #include <memory>          // make_shared：测试汇总的 rows / 计时器要跨「500ms 轮询」活下来
 #include <qlibrary.h>
 #include "appwindow.h"
@@ -4180,11 +4187,14 @@ static QLayout *createConfigLayout(QWidget *parent)
 //   type 2 32 位 DLL -> 共享内存桥发给 miaomiao32.exe（sendData32 12/13）
 //   type 3 JS        -> 请 node 宿主转发给对应 Worker（NodePluginManager::callXxx，跨进程阻塞等待）
 //   get_config_list()            -> JSON 文本：
-//        [{"desc":"配置说明","type":"input|checkbox|button","id":"cookie","default":"xxx"}]
+//        [{"desc":"配置说明","type":"input|checkbox|button|image","id":"cookie","default":"xxx"}]
 //   set_config_value(id, value)  -> 文本；空串 = 成功，非空 = 失败原因
 //        input    -> value 是输入框内容（回车才写回）
 //        checkbox -> value 是 "1" / "0"
 //        button   -> value 是空串
+//        image    -> **没有确认按钮、也不会回调 set_config_value**；
+//                    default 是本地图片路径或 http(s) 链接，显示成 32×32 缩略图，
+//                    点击弹独立窗口看原图（详见下面「配置区图片项」）
 // 配置项本身不设数量上限，但区域高度按 5 行封顶，多出来的滚动查看。
 
 // 读配置项列表：拿不到（没实现 / 返回空 / 不是 JSON 数组）就返回空串
@@ -4213,6 +4223,22 @@ QString PluginPage::callGetConfigList(int index)
             if (!fn || !PyCallable_Check(fn.ptr())) return QString();
             py::object ret = fn();
             if (ret.is_none()) return QString();
+            // ⚠ Python 插件很容易直接 `return [{...}, {...}]`：py::str() 对 list/dict 走的是
+            //    repr，出来是**单引号**的 `[{'desc': ...}]`，QJsonDocument 一定解析失败
+            //    （现象就是「get_config_list 返回的内容不是 JSON 数组」）。
+            //    这里直接兜住：list / dict 用 json.dumps 序列化成真正的 JSON 双引号文本，
+            //    插件写 `return [...]` 或 `return json.dumps(...)` 都能用。
+            if (PyList_Check(ret.ptr()) || PyDict_Check(ret.ptr())) {
+                try {
+                    // pybind11 3.x 已经没有 py::module 这个别名了，只能用 py::module_
+                    py::object dumps = py::module_::import("json").attr("dumps");
+                    py::object text  = dumps(ret, py::arg("ensure_ascii") = false);
+                    return QString::fromStdString(py::str(text).cast<std::string>());
+                } catch (const py::error_already_set &e) {
+                    qWarning() << "get_config_list 转 JSON 失败:" << e.what();
+                    PyErr_Clear();     // 转不了就退回原来的 str()，至少别崩
+                }
+            }
             return QString::fromStdString(py::str(ret).cast<std::string>());
         } catch (const py::error_already_set &e) {
             qWarning() << "get_config_list 执行异常:" << e.what();
@@ -4269,14 +4295,30 @@ QString PluginPage::callSetConfigValue(int index, const QString &id, const QStri
 }
 
 // 统一入口：写回 + 失败提示（成功时插件返回空串，什么都不做）
-void PluginPage::applyPluginConfig(int index, const QString &id, const QString &value)
+void PluginPage::applyPluginConfig(int index, const QString &id, const QString &value,
+                                   bool isButton)
 {
     if (index < 0 || index >= m_pluginList.size()) return;
     // 控件是 rebuildConfigPanel 生成时绑定的 index，切走插件后旧控件可能还在事件队列里，
     // 不是当前面板的插件就直接丢弃，免得把值写到别的插件身上
     if (index != currentSelected_index) return;
     const QString err = callSetConfigValue(index, id, value);
-    if (err.isEmpty()) return;
+    if (err.isEmpty()) {
+        // 按钮成功后重建一次配置区：插件这一下常常是「刚生成了一张图 / 刚改了别的项」，
+        // 不重建图片框还停在旧图上。input / checkbox 不重建 —— 那会把用户正在输入的
+        // 文本冲掉（回车提交后输入框保持原样才是对的）。
+        if (isButton && index == currentSelected_index) rebuildConfigPanel(index);
+        return;
+    }
+
+    if (isButton) {
+        // 检测类按钮的返回值本来就是给用户看的信息（「当前账号：xxx」「已开始还原…」），
+        // 不该按「保存失败」弹 —— 只有 input / checkbox 的返回值才是真错误。
+        AppendEventLog(QString("[插件配置] %1 项 %2：%3")
+                           .arg(m_pluginList[index].name, id, err), 0x333333);
+        showAutoCloseMessageBox("插件提示", err);
+        return;
+    }
 
     AppendEventLog(QString("[插件配置] %1 项 %2 保存失败：%3")
                        .arg(m_pluginList[index].name, id, err), 0xff);
@@ -4295,6 +4337,186 @@ void PluginPage::clearConfigPanel()
         }
         delete item;
     }
+}
+
+// ==================== 配置区「图片」项（type = "image"）====================
+// JSON 写法（和 input 一样是整行项）：
+//   {"desc":"二维码","type":"image","id":"qr","default":"本地图片路径 或 http(s) 链接"}
+// 布局： [标签][32×32 图片框][获取图片]
+//   · 图片框只放缩略图，左键点一下弹**独立窗口**看原图（可拖动 / 缩放 / 双击关）；
+//   · 这类项**没有「确认」按钮** —— 图片是插件产出的展示物，不需要写回；
+//     插件要自己的按钮就再挂一条 type="button" 的项。
+//   · 「获取图片」按钮 = 重新读本地文件 / 重新下网络图。不点就不重复请求：
+//     本地图按「路径 + 修改时间」缓存，网络图按 TTL 缓存（见下面 configImgCache）。
+//   · 远程图一律异步下载（NetManager::downloadAsync，带体积上限），不卡界面。
+static const int kConfigImageSize   = 32;     // 缩略图边长（框架约定：默认 32×32）
+static const int kConfigImgRemoteTtl = 600;   // 网络图缓存 10 分钟（面板反复重建不用重下）
+
+// 可点击的 QLabel。QLabel 没有 clicked 信号，而在这里用 Q_OBJECT 子类要走 AUTOMOC 的
+// `#include "pluginpage.moc"`，为一个点击事件不值当 —— 直接用 std::function 回调。
+class ConfigImageLabel : public QLabel
+{
+public:
+    explicit ConfigImageLabel(QWidget *parent = nullptr) : QLabel(parent) {}
+    std::function<void()> onClick;          // 左键在控件内松开时触发
+protected:
+    void mouseReleaseEvent(QMouseEvent *e) override
+    {
+        if (e && e->button() == Qt::LeftButton && rect().contains(e->pos()) && onClick)
+            onClick();
+        QLabel::mouseReleaseEvent(e);
+    }
+};
+
+// 图片缓存：key = 原样路径 / URL。
+//   本地图：stamp = 文件修改时间，变了才重读（插件重新生成二维码后 mtime 会变）；
+//   网络图：fetchedAt = 取回时刻，TTL 内直接用缓存。
+struct ConfigImgEntry
+{
+    QPixmap pm;
+    qint64  stamp     = -1;
+    qint64  fetchedAt = 0;
+};
+static QHash<QString, ConfigImgEntry> &configImgCache()
+{
+    static QHash<QString, ConfigImgEntry> s_cache;
+    return s_cache;
+}
+
+static bool isRemoteImage(const QString &src)
+{
+    return src.startsWith("http://", Qt::CaseInsensitive)
+        || src.startsWith("https://", Qt::CaseInsensitive);
+}
+
+// 取图：force=false 时优先命中缓存。done 一定在 GUI 线程回调（本地图同步、网络图异步）。
+static void loadConfigImage(const QString &src, bool force, std::function<void(const QPixmap &)> done)
+{
+    const QString key = src.trimmed();
+    if (key.isEmpty()) { done(QPixmap()); return; }
+    QHash<QString, ConfigImgEntry> &cache = configImgCache();
+
+    if (!isRemoteImage(key)) {
+        // 本地文件：直接读（几十 KB，几毫秒，不必异步）
+        // 失效判据 = 修改时间(ms) + 文件大小：插件重新生成二维码时是**覆盖同一个路径**，
+        // 只看秒级 mtime 的话「同一秒内重写」会被当成没变（图变了缩略图不动）。
+        const QFileInfo fi(key);
+        const qint64 stamp = fi.exists()
+                ? fi.lastModified().toMSecsSinceEpoch() * 131 + fi.size()
+                : -1;
+        QHash<QString, ConfigImgEntry>::const_iterator it = cache.constFind(key);
+        if (!force && it != cache.constEnd() && it->stamp == stamp) { done(it->pm); return; }
+
+        QPixmap pm;
+        if (stamp >= 0) pm.load(key);        // 读失败就是空图，调用方会显示「无图」
+        ConfigImgEntry e;
+        e.pm        = pm;
+        e.stamp     = stamp;
+        e.fetchedAt = QDateTime::currentSecsSinceEpoch();
+        cache.insert(key, e);
+        done(pm);
+        return;
+    }
+
+    // 网络图：TTL 内不重复请求
+    const qint64 now = QDateTime::currentSecsSinceEpoch();
+    QHash<QString, ConfigImgEntry>::const_iterator it = cache.constFind(key);
+    if (!force && it != cache.constEnd() && now - it->fetchedAt < kConfigImgRemoteTtl) {
+        done(it->pm);
+        return;
+    }
+
+    // 8MB 上限够放二维码 / 头像；回调在线程池线程，解码与回填都投回 GUI 线程。
+    // 用 qApp 当投递目标：图片框可能已经被 rebuildConfigPanel 删了，
+    // 回调里的 QPointer 判空才是真正的存活检查。
+    NetManager::instance()->downloadAsync(
+        key, 8 * 1024 * 1024, 10000,
+        [key, done](const QByteArray &data, bool tooBig, QNetworkReply::NetworkError err) {
+            const bool ok = !tooBig && err == QNetworkReply::NoError && !data.isEmpty();
+            const QByteArray buf = ok ? data : QByteArray();
+            QMetaObject::invokeMethod(qApp, [key, buf, done]() {
+                QPixmap pm;
+                if (!buf.isEmpty()) pm.loadFromData(buf);
+                ConfigImgEntry e;
+                e.pm        = pm;
+                e.stamp     = -1;
+                e.fetchedAt = QDateTime::currentSecsSinceEpoch();
+                configImgCache().insert(key, e);      // 失败也缓存空图，避免每次重建都重试
+                done(pm);
+            }, Qt::QueuedConnection);
+        });
+}
+
+// 把 pixmap 塞进 32×32 缩略图。放大用最近邻：二维码放大必须保持硬边，
+// 平滑插值会把模块糊成一团（缩略图看不清没关系，点开是原图）。
+static void applyConfigThumb(ConfigImageLabel *thumb, const QPixmap &pm)
+{
+    if (!thumb) return;
+    const QSize box(kConfigImageSize, kConfigImageSize);
+    if (pm.isNull()) {
+        thumb->setPixmap(QPixmap());
+        thumb->setText(QStringLiteral("无"));
+        thumb->setToolTip(QStringLiteral("暂无图片，点「获取图片」重试"));
+        thumb->setStyleSheet("QLabel { border: 1px dashed #bbbbbb; background: #fafafa;"
+                             " color: #999999; font-size: 11px; }");
+        return;
+    }
+    const Qt::TransformationMode mode =
+        (pm.width() < box.width() || pm.height() < box.height()) ? Qt::FastTransformation
+                                                                 : Qt::SmoothTransformation;
+    thumb->setText(QString());
+    thumb->setPixmap(pm.scaled(box, Qt::KeepAspectRatio, mode));
+    thumb->setStyleSheet("QLabel { border: 1px solid #cccccc; background: #ffffff; }");
+}
+
+// 点缩略图弹的原图窗口：非模态（不挡主界面），按屏幕可用区域的 80% 定上限，
+// 太小的图（比如 32×32 的图标）放大到看得清。
+static void showConfigImageDialog(QWidget *parent, const QString &title,
+                                 const QString &src, const QPixmap &pm)
+{
+    QDialog *dlg = new QDialog(parent, Qt::Dialog);
+    dlg->setAttribute(Qt::WA_DeleteOnClose, true);
+    dlg->setWindowTitle(title.isEmpty() ? QStringLiteral("图片预览") : title);
+
+    QVBoxLayout *lay = new QVBoxLayout(dlg);
+    lay->setContentsMargins(8, 8, 8, 8);
+    lay->setSpacing(6);
+
+    QLabel *lb = new QLabel(dlg);
+    lb->setAlignment(Qt::AlignCenter);
+    if (pm.isNull()) {
+        lb->setText(QStringLiteral("图片加载失败（文件不存在 / 链接不可用）"));
+        lb->setMinimumSize(260, 80);
+        lb->setWordWrap(true);
+        lb->setStyleSheet("color: #888888; font-size: 12px;");
+    } else {
+        QSize maxSz(720, 720);
+        QScreen *scr = parent ? parent->screen() : QGuiApplication::primaryScreen();
+        if (scr) {
+            const QRect avail = scr->availableGeometry();
+            maxSz = QSize(qMax(320, int(avail.width()  * 0.8)),
+                          qMax(240, int(avail.height() * 0.8)));
+            maxSz = maxSz.boundedTo(QSize(900, 900));
+        }
+        QPixmap shown = pm;
+        if (shown.width() > maxSz.width() || shown.height() > maxSz.height())
+            shown = shown.scaled(maxSz, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        else if (shown.width() < 160 && shown.height() < 160)
+            shown = shown.scaled(shown.size() * 8, Qt::KeepAspectRatio, Qt::FastTransformation);
+        lb->setPixmap(shown);
+        lb->setToolTip(QStringLiteral("%1 × %2").arg(pm.width()).arg(pm.height()));
+    }
+    lay->addWidget(lb, 1);
+
+    // 底下带一行来源（路径 / URL）：扫不出来时方便判断是不是图本身不对
+    QLabel *srcLabel = new QLabel(src, dlg);
+    srcLabel->setStyleSheet("color: #999999; font-size: 11px;");
+    srcLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    srcLabel->setWordWrap(true);
+    lay->addWidget(srcLabel);
+
+    dlg->adjustSize();
+    dlg->show();
 }
 
 // 按当前选中的插件重建配置区
@@ -4317,9 +4539,14 @@ void PluginPage::rebuildConfigPanel(int index)
     QJsonParseError perr;
     const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8(), &perr);
     if (perr.error != QJsonParseError::NoError || !doc.isArray()) {
-        QString err = QString("插件：%1 get_config_list 返回的内容不是 JSON 数组:%2").arg(m_pluginList[index].name,json.left(200))  ;
+        // QJsonDocument 只认**标准 JSON（双引号）**：Python 的 list repr 是单引号，
+        // 直接 return 列表（没走 json.dumps）就会落到这里。提示里把这条写清楚，
+        // 省得下一个人以为是框架的解析器坏了。
+        QString err = QString("插件：%1 get_config_list 返回的内容不是 JSON 数组"
+                              "（要求双引号标准 JSON；Python 请 return json.dumps(列表, ensure_ascii=False)）:%2")
+                          .arg(m_pluginList[index].name, json.left(200));
         qWarning() << err;
-        AppendEventLog(err);
+        AppendEventLog(err, 0xff);
         configScroll->setVisible(false);
         return;
     }
@@ -4370,8 +4597,61 @@ void PluginPage::rebuildConfigPanel(int index)
             btn->setFixedHeight(kConfigRowHeight);
             configLayout->addWidget(btn);
             connect(btn, &QPushButton::clicked, this, [this, index, id]() {
-                applyPluginConfig(index, id, QString());   // 按钮不带值，传空串
+                // 按钮不带值，传空串；成功后重建面板 —— 插件常常是「刚生成了一张图」
+                // 或「刚改了别的配置」，不重建的话图片框 / 输入框还停在旧值上。
+                applyPluginConfig(index, id, QString(), true);
             });
+            ++rows;
+            continue;
+        }
+
+        if (itemType == "image") {
+            // 整行项：[标签][32×32 图片框][获取图片]，没有「确认」（图片不写回插件）
+            QWidget *row = new QWidget(configContainer);
+            row->setObjectName("qcConfigRow");
+            row->setStyleSheet("#qcConfigRow { background: transparent; }");
+            row->setProperty("qc_config_full_row", true);   // 告诉 ConfigFlowLayout 这行要拉满
+            QHBoxLayout *rowLayout = new QHBoxLayout(row);
+            rowLayout->setContentsMargins(0, 0, 0, 0);
+            rowLayout->setSpacing(6);
+
+            QLabel *lb = new QLabel(desc, row);
+            lb->setObjectName("qcConfigRowLabel");
+            lb->setStyleSheet("#qcConfigRowLabel { font-size: 12px; color: #222222; background: transparent; }");
+            rowLabels.append(lb);                            // 和 input 行的标签同宽 → 左边缘对齐
+
+            ConfigImageLabel *thumb = new ConfigImageLabel(row);
+            thumb->setFixedSize(kConfigImageSize, kConfigImageSize);
+            thumb->setAlignment(Qt::AlignCenter);
+            thumb->setCursor(Qt::PointingHandCursor);
+            applyConfigThumb(thumb, QPixmap());              // 先摆个虚线空框，取到图再换
+
+            QPushButton *getBtn = new QPushButton(QStringLiteral("获取图片"), row);
+            getBtn->setFixedHeight(kConfigRowHeight);
+            getBtn->setToolTip(QStringLiteral("重新读取本地图片 / 重新下载网络图片（平时有缓存，不会重复请求）"));
+
+            // 当前图放在 shared_ptr 里：缩略图和点击放大共用一份，
+            // 异步下载回来时即使面板已经重建，也只是更新这份副本，不会碰到野指针。
+            std::shared_ptr<QPixmap> cur = std::make_shared<QPixmap>();
+            QPointer<ConfigImageLabel> thumbGuard(thumb);
+            std::function<void(bool)> refresh = [thumbGuard, cur, def](bool force) {
+                loadConfigImage(def, force, [thumbGuard, cur](const QPixmap &pm) {
+                    *cur = pm;
+                    if (thumbGuard) applyConfigThumb(thumbGuard.data(), pm);
+                });
+            };
+            refresh(false);                                 // 建行时先出图（命中缓存就是零开销）
+
+            connect(getBtn, &QPushButton::clicked, row, [refresh]() { refresh(true); });
+            thumb->onClick = [row, desc, def, cur]() {
+                showConfigImageDialog(row->window(), desc, def, *cur);
+            };
+
+            rowLayout->addWidget(lb);
+            rowLayout->addWidget(thumb);
+            rowLayout->addWidget(getBtn);
+            rowLayout->addStretch(1);                       // 图片和按钮贴左边，别被拉散
+            configLayout->addWidget(row);
             ++rows;
             continue;
         }

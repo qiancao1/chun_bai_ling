@@ -2246,7 +2246,7 @@ void ChatPage::updateAllContactLists(int index)
     }
     int type=0;
 
-    const QStringList list = g_logdb[bufferIdx]->getLatestKeys(1000);
+    const QStringList list = g_logdb[bufferIdx]->getLatestKeys(10000);
     QSet<QPair<int, QString>> seen;
     QMap<int, QSet<QString>> appidGroups;   // appid -> 去重后的群ID集合
     contactList->setUpdatesEnabled(false);

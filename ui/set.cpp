@@ -226,8 +226,8 @@ void set::setupUI()
     content->setAttribute(Qt::WA_StyledBackground, true);
 
     QVBoxLayout *mainVLayout = new QVBoxLayout(content);
-    mainVLayout->setContentsMargins(8, 8, 8, 8);
-    mainVLayout->setSpacing(10);
+    mainVLayout->setContentsMargins(12, 12, 12, 12);
+    mainVLayout->setSpacing(12);
     scroll->setWidget(content);
 
     // ---- 小工具：卡片 / 字段行 ----
@@ -246,27 +246,48 @@ void set::setupUI()
         cardLayout->setSpacing(12);
 
         auto *head = new QHBoxLayout;
-        head->setSpacing(8);
+        head->setSpacing(10);
         head->addWidget(makeLabel(title, "setCardTitle"));
-        if (!hint.isEmpty())
-            head->addWidget(makeLabel(hint, "setCardHint"));
+        if (!hint.isEmpty()) {
+            auto *hintLabel = makeLabel(hint, "setCardHint");
+            hintLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+            head->addWidget(hintLabel);
+        }
         head->addStretch();
         cardLayout->addLayout(head);
 
         mainVLayout->addWidget(card);
         return cardLayout;
     };
-    // 字段单元：输入框 + 右侧按钮（按钮跟着输入框走，不会被拉伸跑远）
+    // 字段单元：输入框 + 右侧按钮（按钮贴着输入框右缘）
+    // ⚠ 这里有两个坑，改之前先看：
+    //   1) 按钮必须 Fixed：QPushButton 默认横向策略是 Minimum（可以长大），
+    //      输入框一旦被限宽，剩余空间就全被按钮吃掉（「确认」横跨半行）。
+    //   2) 输入框**不能** setMaximumWidth：限宽后它在 HBox 里仍然占着 stretch 槽位，
+    //      widget 只能居中在槽里，按钮被挤到槽位末尾 —— 表现是「输入框在左、按钮在很远右边」。
+    //   想要按钮贴边，就让输入框吃满、按钮 Fixed；两列等宽由 makeGrid() 保证。
     auto fieldUnit = [](QWidget *input, const QList<QWidget *> &buttons) -> QWidget * {
         auto *unit = new QWidget;
         auto *h = new QHBoxLayout(unit);
         h->setContentsMargins(0, 0, 0, 0);
-        h->setSpacing(6);
+        h->setSpacing(8);
         h->addWidget(input, 1);
         for (QWidget *button : buttons) {
-            if (button) h->addWidget(button);
+            if (!button) continue;
+            button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            if (button->minimumWidth() < 64) button->setMinimumWidth(64);
+            h->addWidget(button, 0);
         }
         return unit;
+    };
+
+    // 字段标签：统一宽度，左右两列才能对齐（宽度由最长的「webhook 端口」决定）
+    const int kFieldLabelW = 92;
+    auto fieldLabel = [&](const QString &text) -> QLabel * {
+        QLabel *label = makeLabel(text, "setFieldLabel");
+        label->setFixedWidth(kFieldLabelW);
+        label->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        return label;
     };
 
     QLabel *urlLabel1 = new QLabel(tr("ffmpeg路径"), this);
@@ -284,7 +305,9 @@ void set::setupUI()
     m_xcs->setText(QString::number(xcs));
     QThreadPool *pool = QThreadPool::globalInstance();
     pool->setMaxThreadCount(xcs);
-    m_xcs->setMaximumWidth(70);
+    // ⚠ 别给这些输入框设 setMaximumWidth：一旦限宽，QHBoxLayout 里输入框那个槽位
+    //   仍然吃满 stretch，widget 只能居中在槽里，按钮就被挤到槽位末尾 —— 看着就是
+    //   「输入框在左、按钮在很远右边」。输入框吃满、按钮贴边，每行结构才一致。
 
 
     QLabel *urlLabel3 = new QLabel(tr("日志数"), this);
@@ -294,7 +317,6 @@ void set::setupUI()
                            "日志库是文件映射（mmap）：条数多不代表全读进内存，只按访问过的页占；\n"
                            "但清理/压缩时要全表遍历一遍，那一趟会把整库页都摸进来。");
     m_日志数量->setText(QString::number(g_config["logs"].toInt(100000)));
-    m_日志数量->setMaximumWidth(120);
     QPushButton *bt2 = new QPushButton(tr("确认"), this);
 
     // 内存诊断：把所有日志库卸载再挂上（munmap → mmap），顺带清用户/群/图片缓存，
@@ -394,12 +416,9 @@ void set::setupUI()
 
     webhook->setText(QString::number(port));
     webhook->setPlaceholderText("8080");
-    webhook->setMaximumWidth(70);
-
 
 
     webws_port->setText(QString::number(port2));
-    webws_port->setMaximumWidth(70);
     QUuid uuid= QUuid::createUuid();
     ws_token = uuid.toString(QUuid::WithoutBraces);
 
@@ -507,7 +526,7 @@ void set::setupUI()
         msgBox.setText("框架里面没有自动删除 上传的文件\n\n"
                        "请在 <a href=\"https://console.cloud.tencent.com/cos/bucket\">腾讯云COS控制台</a> 设置自动删除规则\n\n"
                        "否则 容量超限制 可能会造成额外费用\n"
-                       "框架使用优先级 1.QQ富媒体 2.第三方图床 3.COS 4.内部图床");
+                       "框架使用优先级 1.COS 2.内部图床 3.QQ富媒体 4.第三方图床");
         msgBox.setStandardButtons(QMessageBox::Ok);
         msgBox.exec();
     });
@@ -532,11 +551,20 @@ void set::setupUI()
         line->setFixedHeight(1);
         parent->addWidget(line);
     };
-    auto makeGrid = []() {
+    auto makeGrid = [kFieldLabelW]() {
         auto *grid = new QGridLayout;
-        grid->setHorizontalSpacing(10);
+        grid->setHorizontalSpacing(12);
         grid->setVerticalSpacing(8);
+        // 0 / 2 是标签列（固定宽度），1 / 3 是内容列。
+        // 两个内容列给同样的最小宽度 + 同样的 stretch，剩余空间才会 1:1 均分 ——
+        // 否则列宽会被「谁的 sizeHint 大」左右（之前左右两列差 60px，看着就是歪的）。
+        grid->setColumnMinimumWidth(0, kFieldLabelW);
+        grid->setColumnMinimumWidth(2, kFieldLabelW);
+        grid->setColumnMinimumWidth(1, 260);
+        grid->setColumnMinimumWidth(3, 260);
+        grid->setColumnStretch(0, 0);
         grid->setColumnStretch(1, 1);
+        grid->setColumnStretch(2, 0);
         grid->setColumnStretch(3, 1);
         return grid;
     };
@@ -545,37 +573,48 @@ void set::setupUI()
     {
         QVBoxLayout *card = addCard(QStringLiteral("运行参数"),
                                     QStringLiteral("改完点右侧的确认才会生效"));
-        urlLabel1->setObjectName("setFieldLabel");
-        urlLabel3->setObjectName("setFieldLabel");
+        // 只有落在「标签列」上的才需要固定宽度对齐；颜色那两个是行内说明，按内容宽就行
+        for (QLabel *l : {urlLabel1, urlLabel3}) {
+            l->setObjectName("setFieldLabel");
+            l->setFixedWidth(kFieldLabelW);
+            l->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        }
         urlLabel4->setObjectName("setFieldLabel");
         urlLabel5->setObjectName("setFieldLabel");
 
         auto *grid = makeGrid();
         grid->addWidget(urlLabel1, 0, 0);
         grid->addWidget(fieldUnit(m_ffmpegpath, {bt}), 0, 1);
-        grid->addWidget(makeLabel(tr("线程数"), "setFieldLabel"), 0, 2);
+        grid->addWidget(fieldLabel(tr("线程数")), 0, 2);
         grid->addWidget(fieldUnit(m_xcs, {btn_xc}), 0, 3);
 
         grid->addWidget(urlLabel3, 1, 0);
         grid->addWidget(fieldUnit(m_日志数量, {bt2}), 1, 1);
-        grid->addWidget(urlLabel4, 1, 2);
 
-        // 两个颜色块 + 各自的说明，放在同一个格子里
+        // 两个颜色块 + 各自的说明，放在同一个格子里（标签在块左边，读起来顺序一致）
         auto *colorUnit = new QWidget;
         auto *colorRow = new QHBoxLayout(colorUnit);
         colorRow->setContentsMargins(0, 0, 0, 0);
         colorRow->setSpacing(8);
+        colorRow->addWidget(urlLabel4);
         colorRow->addWidget(colorPreview);
+        colorRow->addSpacing(10);
         colorRow->addWidget(urlLabel5);
         colorRow->addWidget(colorPreview2);
         colorRow->addStretch();
         grid->addWidget(colorUnit, 1, 3);
 
-        // 内存诊断按钮：单独一行，右边跟一句灰字说明
-        grid->addWidget(makeLabel(tr("内存"), "setFieldLabel"), 2, 0);
-        grid->addWidget(btReloadDb, 2, 1);
-        grid->addWidget(makeLabel(tr("卸载并重新挂载全部日志库 + 清空用户/群/图片缓存，弹窗给出前后对比"),
-                                  "setCardHint"), 2, 2, 1, 2);
+        // 内存诊断：按钮 + 一句灰字说明合成一行靠左，别让说明跑到第二列去
+        btReloadDb->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        btReloadDb->setMinimumWidth(96);
+        auto *memRow = new QHBoxLayout;
+        memRow->setSpacing(10);
+        memRow->addWidget(btReloadDb);
+        memRow->addWidget(makeLabel(tr("卸载重挂全部日志库 + 清空缓存，弹窗对比前后内存"),
+                                    "setCardHint"));
+        memRow->addStretch();
+        grid->addWidget(fieldLabel(tr("内存")), 2, 0);
+        grid->addLayout(memRow, 2, 1, 1, 3);
 
         card->addLayout(grid);
     }
@@ -585,14 +624,17 @@ void set::setupUI()
         QVBoxLayout *card = addCard(QStringLiteral("网络与服务"),
                                     QStringLiteral("端口改完要点确认，会重启对应监听"));
         auto *grid = makeGrid();
-        grid->addWidget(makeLabel(tr("对外链接"), "setFieldLabel"), 0, 0);
-        grid->addWidget(fieldUnit(m_addrEdit, {m_pubIpBtn, m_startStopBtn}), 0, 1);
-        grid->addWidget(makeLabel(tr("聊天室链接"), "setFieldLabel"), 0, 2);
+        // 每半行只留「一个输入框 + 一个按钮」，按钮数量不一致时那一行就会明显歪
+        grid->addWidget(fieldLabel(tr("对外链接")), 0, 0);
+        grid->addWidget(fieldUnit(m_addrEdit, {m_startStopBtn}), 0, 1);
+        grid->addWidget(fieldLabel(tr("聊天室链接")), 0, 2);
+        lts_but->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        lts_but->setMinimumWidth(64);
         grid->addWidget(lts_but, 0, 3, Qt::AlignLeft);
 
-        grid->addWidget(makeLabel(tr("webhook 端口"), "setFieldLabel"), 1, 0);
+        grid->addWidget(fieldLabel(tr("webhook 端口")), 1, 0);
         grid->addWidget(fieldUnit(webhook, {webhook_but}), 1, 1);
-        grid->addWidget(makeLabel(tr("聊天室端口"), "setFieldLabel"), 1, 2);
+        grid->addWidget(fieldLabel(tr("聊天室端口")), 1, 2);
         grid->addWidget(fieldUnit(webws_port, {web_qr}), 1, 3);
 
         auto *switchRow = new QHBoxLayout;
@@ -600,15 +642,21 @@ void set::setupUI()
         switchRow->addWidget(Ewebhook);
         switchRow->addWidget(Ews);
         switchRow->addWidget(ESSL);
-        switchRow->addStretch();
 
+        // 两个「去探测」的按钮放一起：获取公网IP 是给上面「对外链接」用的，
+        // 测试能否访问 是验证 webhook 能不能连上 —— 都属于检查类，挪到这一行不再挤占输入行
+        m_pubIpBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         // 测试 webhook 端口是否真的能访问（本机 + 公网两跳，见 testWebhookReach()）
         if (!m_testWebhookBtn)
             m_testWebhookBtn = new QPushButton(tr("测试能否访问"), this);
         m_testWebhookBtn->setCursor(Qt::PointingHandCursor);
+        m_testWebhookBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         m_testWebhookBtn->setToolTip(tr("先用 127.0.0.1 测本机监听，再用「对外链接」测公网地址能不能连上\n"
                                        "（只看能不能建立 HTTP 响应，404 也算通）"));
+        switchRow->addSpacing(10);
+        switchRow->addWidget(m_pubIpBtn);
         switchRow->addWidget(m_testWebhookBtn);
+        switchRow->addStretch();
 
         grid->addLayout(switchRow, 2, 0, 1, 4);
 
@@ -628,6 +676,7 @@ void set::setupUI()
                "· 勾「启用SSL」时证书要放程序目录：ssl.crt（证书）、ssl.key（私钥）、"
                "ssl.pem（可选，中间证书链），缺文件时 http/ws 都会启动失败"),
             "setCardHint");
+        hint->setObjectName("setNote");
         hint->setWordWrap(true);
         grid->addWidget(hint, 3, 0, 1, 4);
 
@@ -637,19 +686,28 @@ void set::setupUI()
     // ---- 图床 ----
     {
         QVBoxLayout *card = addCard(QStringLiteral("图床"),
-                                    QStringLiteral("上传优先级：QQ富媒体 → 第三方图床 → COS → 本地图床 → 远程图床"));
+                                    QStringLiteral("上传优先级：1.COS 2.内部图床 3.QQ富媒体 4.第三方图床"));
 
+        // 开关一行、端口配置一行：原来全挤在一行里，勾选框和输入框几乎贴到一起
         auto *localTop = new QHBoxLayout;
-        localTop->setSpacing(10);
+        localTop->setSpacing(18);
         localTop->addWidget(Eimg);
         localTop->addWidget(loadimg);
-        localTop->addWidget(makeLabel(tr("端口"), "setFieldLabel"));
-        m_loadport->setMaximumWidth(90);
-        localTop->addWidget(m_loadport);
-        localTop->addWidget(m_loadbut);
-        localTop->addWidget(m_test_api);
         localTop->addStretch();
         card->addLayout(localTop);
+
+        auto *localPortRow = new QHBoxLayout;
+        localPortRow->setSpacing(8);
+        localPortRow->addWidget(makeLabel(tr("端口"), "setFieldLabel"));
+        m_loadport->setMaximumWidth(110);
+        localPortRow->addWidget(m_loadport);
+        m_loadbut->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        m_loadbut->setMinimumWidth(64);
+        m_test_api->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        localPortRow->addWidget(m_loadbut);
+        localPortRow->addWidget(m_test_api);
+        localPortRow->addStretch();
+        card->addLayout(localPortRow);
 
         addDivider(card);
 
@@ -657,16 +715,20 @@ void set::setupUI()
         cosHead->setSpacing(8);
         cosHead->addWidget(m_cos);
         cosHead->addStretch();
+        for (QPushButton *b : {m_cos_qr, m_cos_cs}) {
+            b->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+            b->setMinimumWidth(64);
+        }
         cosHead->addWidget(m_cos_qr);
         cosHead->addWidget(m_cos_cs);
         card->addLayout(cosHead);
 
         auto *cosGrid = makeGrid();
-        cosGrid->addWidget(makeLabel(tr("SecretId"), "setFieldLabel"), 0, 0);
+        cosGrid->addWidget(fieldLabel(tr("SecretId")), 0, 0);
         cosGrid->addWidget(m_cos_secretId, 0, 1);
-        cosGrid->addWidget(makeLabel(tr("SecretKey"), "setFieldLabel"), 0, 2);
+        cosGrid->addWidget(fieldLabel(tr("SecretKey")), 0, 2);
         cosGrid->addWidget(m_cos_secretKey, 0, 3);
-        cosGrid->addWidget(makeLabel(tr("Host"), "setFieldLabel"), 1, 0);
+        cosGrid->addWidget(fieldLabel(tr("Host")), 1, 0);
         cosGrid->addWidget(m_cos_host, 1, 1, 1, 3);
         card->addLayout(cosGrid);
     }
@@ -677,8 +739,8 @@ void set::setupUI()
         card->setObjectName("setCard");
         card->setAttribute(Qt::WA_StyledBackground, true);
         auto *cardLayout = new QVBoxLayout(card);
-        cardLayout->setContentsMargins(16, 12, 16, 14);
-        cardLayout->setSpacing(8);
+        cardLayout->setContentsMargins(16, 14, 16, 14);
+        cardLayout->setSpacing(10);
         cardLayout->addWidget(new ThemeColorWidget(card));
         mainVLayout->addWidget(card);
     }
@@ -716,6 +778,15 @@ void set::setupUI()
         QLabel#setCardTitle { color: #263241; font-size: 14px; font-weight: 700; background: transparent; }
         QLabel#setCardHint { color: #8A94A6; font-size: 12px; background: transparent; }
         QLabel#setFieldLabel { color: #596579; font-size: 12px; background: transparent; }
+        /* 大段配置说明：做成一块淡色提示卡，不再是一堆散落的小字 */
+        QLabel#setNote {
+            background: #FBF6EF;
+            border: 1px solid #EFE3D5;
+            border-radius: 8px;
+            padding: 10px 12px;
+            color: #7C8798;
+            font-size: 12px;
+        }
         QPushButton#setPrimary {
             background: #FF7F32;
             color: #FFFFFF;

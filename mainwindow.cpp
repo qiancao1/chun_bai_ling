@@ -83,17 +83,23 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.3.219"
-#define APP_BUILD_NUMBER 219
+#define APP_VERSION_STR "v1.6.4.222"
+#define APP_BUILD_NUMBER 222
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.3.219  (2026-11-30)
+## v1.6.4.222  (2026-12-03)
+- 优化 生成二维码 使用本地纯算
+- 增加 插件组件增加图片框
+
+
+## v1.6.3.220  (2026-12-01)
 - 优化 签到延迟耗时
 - 优化 图片缓存占用
 - 移除 cnb图床
 - 修复 post 堵塞函数 抛出异常无try捕获 被全局捕获重启问题
 - 修复 上传文件的一个错误？实际上好像是正常上传的 但是他没按照我要求跑
+- 优化 插件列表 插件市场 支持显示特殊表情图标，增加图标列表快速找插件
 
 ## v1.6.2.214  (2026-11-25)
 - 修复 webhook签名

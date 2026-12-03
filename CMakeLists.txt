@@ -198,6 +198,7 @@ set(PROJECT_SOURCES_ALL
     core/api2.cpp
     core/cnbuploader.cpp
     core/qcffmpeg.h core/qcffmpeg.cpp
+    core/qrcodegen.h core/qrcodegen.cpp   # 本地二维码生成（扫码登录用，纯标准库，不联网）
 )
 
 

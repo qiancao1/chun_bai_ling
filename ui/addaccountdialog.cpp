@@ -1,6 +1,7 @@
 #include "addaccountdialog.h"
 #include "pluginpage.h"
 #include "qq_bind_login.h"
+#include "qrcodegen.h"     // 本地生成二维码（不再走第三方网络接口）
 #include "themecolors.h"   // 页面自带样式表也要跟着主题走
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -22,7 +23,6 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QApplication>
-#include <qurlquery.h>
 extern QList<PluginInfo> m_pluginList;
 
 // 连接方式小图标（14px 自绘向量图：不占资源文件体积，高 DPI 下也清晰）
@@ -346,32 +346,16 @@ void AddAccountDialog::setupUI() {
                 qrLabel->setAlignment(Qt::AlignCenter);
                 qrLabel->setFixedSize(300, 300); // 固定大小，也可自适应
                 layout->addWidget(qrLabel);
-                QUrl url("https://api.2dcode.biz/v1/create-qr-code");
-                QUrlQuery query;
-                query.addQueryItem("data", qrUrl);
-                query.addQueryItem("size", "300x300");
-                url.setQuery(query);
 
-                QNetworkAccessManager *netManager = new QNetworkAccessManager(qrDialog);
-                QNetworkReply *reply = netManager->get(QNetworkRequest(url));
-
-                connect(reply, &QNetworkReply::finished, qrDialog, [qrLabel, reply, netManager]() {
-                    if (reply->error() == QNetworkReply::NoError) {
-                        QByteArray imageData = reply->readAll();
-                        QPixmap pixmap;
-                        if (pixmap.loadFromData(imageData)) {
-                            // 显示二维码，自适应大小
-                            qrLabel->setPixmap(pixmap.scaled(qrLabel->size(), Qt::KeepAspectRatio));
-                        } else {
-                            qrLabel->setText("二维码加载失败");
-                        }
-                    } else {
-                        qrLabel->setText("网络错误: " + reply->errorString());
-                    }
-                    reply->deleteLater();
-                    netManager->deleteLater(); // 网络管理器也回收
-                });
-
+                // 本地生成二维码：原来请求 https://api.2dcode.biz/v1/create-qr-code，
+                // 断网 / 被墙 / 服务停掉就登不了号，而且把登录地址发给了第三方。
+                // 现在用 core/qrcodegen 现场画，走整数倍缩放（非整数倍会让模块边缘发虚）。
+                const QPixmap qrPixmap = QrCodeGen::toPixmapFit(qrUrl, qrLabel->width(), 4);
+                if (qrPixmap.isNull()) {
+                    qrLabel->setText("二维码生成失败\n（登录地址过长）");
+                } else {
+                    qrLabel->setPixmap(qrPixmap);
+                }
 
                 qrDialog->show();
 
