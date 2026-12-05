@@ -34,6 +34,7 @@
 #include <QThreadPool>
 #include <QThread>
 #include <QDateTime>
+#include <algorithm>   // std::sort（指令整理排版按字数排序）
 #include "qq_bind_login.h"
 bool 框架退出=false;
 bool g_restartRequested=false;
@@ -1103,6 +1104,21 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
 }
 
 
+// ==================== 指令文本归一化 ====================
+// 只做两件**无损**的事：
+//   ① 去掉首尾空白 —— 机器人自己的 at 被框架过滤掉之后，经常留下一个前导空格，
+//      " 撤回" 会让 startsWith / == 全部失配（这就是「发了没反应」的元凶之一）；
+//   ② <@!id> 折成 <@id> —— parseBanCommand / parseRecallCommand / 各指令的正则只按 <@ 写，
+//      遇到 <@! 会解析失败（另一个元凶）。
+// ⚠ **不切开头的 at**：框架已经把「@机器人」那个标签过滤掉了，消息里出现的 at 一定是**别人**，
+//   也就是指令目标 —— 群里最自然的写法就是「@某人 踢」。切掉的话目标就没了。
+static QString normalizeCmdMsg(QString msg)
+{
+    msg = msg.trimmed();
+    msg.replace(QLatin1String("<@!"), QLatin1String("<@"));
+    return msg;
+}
+
 QString ruqunhy(AccountInfo *info,const MessageEvent &ev);
 QString 内置指令(MessageEvent &ev)
 {
@@ -1869,8 +1885,109 @@ void restartFramework()
     }, Qt::QueuedConnection);
 }
 
+// 插件名指令的前缀：必须发「AA插件名」才查这个插件的指令。
+// 直接用插件名会跟插件自己注册的指令撞车（如插件叫「签到」），所以统一加前缀。
+static const QString kCmdListPluginPrefix = QStringLiteral("AA");
+
+// ==================== 指令整理：按长度排版 ====================
+// 给「指令列表」和「AA插件名」共用：把一串指令词 / 插件名排成可点列表。
+// 排版规则（用户定的）：
+//   · 标题一行（#指令列表 / #插件名），然后每行都以 ">" 开头（QQ 的引用块），末尾再补一行 ">"；
+//   · 先按字数升序排（同字数按名字排），每档单独起行；
+//   · 2 字（含 1 字）一行 5 个、3 字 4 个、4 字 3 个、5~6 字 2 个、7 字及以上一行 1 个；
+//   · 每项 = [词](目标) —— prefixLink=true 时目标是 "AA词"（插件名列表用，点一下发 AA插件名），
+//     否则保留原来的空链接 [词]()（插件指令列表用，点一下还是发原指令，不能被 AA 污染）；
+//   · 行内分隔固定为 " | "（两侧空格要留着）。
+static QString layoutCmdLinks(const QString &title, QStringList words, bool prefixLink)
+{
+    if (words.isEmpty()) return QString();
+
+    // 去空白 + 忽略大小写去重（同一条指令被两个插件注册过只留一条）
+    QStringList list;
+    list.reserve(words.size());
+    QSet<QString> seen;
+    for (const QString &w : std::as_const(words)) {
+        const QString t = w.trimmed();
+        if (t.isEmpty()) continue;
+        const QString k = t.toLower();
+        if (seen.contains(k)) continue;
+        seen.insert(k);
+        list.append(t);
+    }
+    if (list.isEmpty()) return QString();
+
+    std::sort(list.begin(), list.end(), [](const QString &a, const QString &b) {
+        if (a.size() != b.size()) return a.size() < b.size();
+        return a < b;
+    });
+
+    QString out = title;
+    out.append('\n');
+    for (int i = 0; i < list.size(); ) {
+        const int len = list[i].size();
+        const int perLine = (len <= 2) ? 5
+                          : (len == 3) ? 4
+                          : (len == 4) ? 3
+                          : (len <= 6) ? 2 : 1;
+        int end = i + 1;
+        while (end < list.size() && list[end].size() == len) ++end;   // 同字数的一段
+        for (int k = i; k < end; k += perLine) {
+            QStringList row;
+            for (int m = k; m < end && m < k + perLine; ++m) {
+                const QString &w = list[m];
+                // 插件名要带 AA（裸名和插件指令撞车）；插件指令本身必须原样发出去
+                row.append(prefixLink
+                           ? QStringLiteral("[%1](%2)").arg(w, kCmdListPluginPrefix + w)
+                           : QStringLiteral("[%1]()").arg(w));
+            }
+            out.append('>');
+            out.append(row.join(QStringLiteral(" | ")));
+            out.append('\n');
+        }
+        i = end;
+    }
+    out.append('>');
+    return out;
+}
+
 QString admin_zl(AccountInfo *info,MessageEvent &ev)
-{    if(ev.member_role>2){
+{
+    // ==================== 指令整理（「指令列表」/「AA插件名」） ====================
+    // 权限：默认只给超管 / 机器人管理；账号勾了「指令列表公开」(cmdlist_all) 后群里所有人都能用，
+    //       其它指令的权限一点不变（下面 member_role > 2 那道照旧）。
+    // 群里要艾特机器人；私聊 / 后台 at_you 本来就是 true，直接可用。
+    if (info && ev.at_you && (info->cmdlist_all || ev.member_role <= 2)) {
+        // 1) 「指令列表」→ 全部可用插件的名字，按长度排版成可点列表；
+        // 2)「AA插件名」→ 这个插件可用的指令，同样按长度排版。
+        //    ⚠ 必须带 AA 前缀：裸插件名会跟插件自己注册的指令撞车（插件叫「签到」时尤其明显）。
+        if (ev.msg == QStringLiteral("指令列表") || ev.msg == QStringLiteral("#指令列表")) {
+            const QString out = layoutCmdLinks(QStringLiteral("#指令列表"),
+                                               pluginPage->enabledPluginNames(ev.appid), true);
+            return out.isEmpty() ? QStringLiteral("当前没有可用的插件") : out;
+        }
+        {
+            // 「AA插件名」= 插件名指令（前缀忽略大小写，插件名忽略大小写）
+            const QString key = ev.msg.trimmed();
+            if (key.startsWith(kCmdListPluginPrefix, Qt::CaseInsensitive)) {
+                const QString pname = key.mid(kCmdListPluginPrefix.size()).trimmed();
+                if (!pname.isEmpty()) {
+                    for (const PluginInfo &p : std::as_const(m_pluginList)) {
+                        if (!p.enabled) continue;
+                        if (p.appid.contains(ev.appid)) continue;      // 这个插件对该机器人禁用
+                        if (p.name.trimmed().compare(pname, Qt::CaseInsensitive) != 0) continue;
+                        const QString out = layoutCmdLinks(QStringLiteral("#") + p.name.trimmed(),
+                                                           pluginPage->pluginCommandWordsOf(p, ev.appid), false);
+                        return out.isEmpty() ? QStringLiteral("插件「%1」没有可用的指令").arg(p.name) : out;
+                    }
+                    // 没匹配到任何插件 → 不拦这条消息（可能只是插件自己注册的 "AA…" 指令），
+                    // 继续走后面的插件分发。
+                    return QString();
+                }
+            }
+        }
+    }
+
+    if(ev.member_role>2){
 
         if(!info->cbl) return QString();
         if(ev.msg=="#纯白铃铛" || ev.msg.startsWith("纯白铃") )
@@ -1941,7 +2058,8 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
             ">[数据统计]() 查看机器人收发统计\n\n"
             "**插件相关**\n"
             ">JS:%1 | Python:%4\nDLL:%2 | DLL32:%3\n>"
-            "[#插件启用]() <序号>\n>[#插件禁用]() <序号>\n>[#插件列表]() | [#插件列表A]()\n\n"
+            "[#插件启用]() <序号>\n>[#插件禁用]() <序号>\n>[#插件列表]() | [#插件列表A]()\n>"
+            "[指令列表]() 按插件看全部指令（发 AA插件名 看单个插件的指令）\n\n"
             "**其他**\n"
             ">[开启拟人]() | [关闭拟人]()\n"
             ">[%5]() 启用或取消白名单系统\n"
@@ -1990,6 +2108,7 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
         }
     }
     if(!ev.at_you) return QString();
+
     if (ev.msg == "#插件列表") {
         // 你已有的代码，保持不变
         QString res;
@@ -2272,6 +2391,20 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
 //===========================================================================================================================================我猜你在找这个
 void Messages(AccountInfo *info,MessageEvent &ev) {
 
+    // 先归一化（只 trim + 把 <@!id> 折成 <@id>，不切 at —— 见 normalizeCmdMsg 的注释）。
+    ev.msg = normalizeCmdMsg(ev.msg);
+
+    // 收消息时框架已经删掉了「@机器人」那个标签，剩下的 at 都是别人 = 指令目标，绝不能动。
+    // 这里只兜一种漏网写法：<@!机器人id>（qqbotclient 里只删了 <@id>，带 ! 的会漏）。
+    // 万一漏了，尾部多一个 at 会让「踢 <@目标>」这类整句正则的 $ 匹配不上。
+    if (QQBotClient *bc = m_botClients.value(info->appid_int, nullptr)) {
+        const QString buid = bc->m_info->unid;
+        if (!buid.isEmpty()) {
+            ev.msg.remove(QLatin1String("<@!") + buid + QLatin1Char('>'));
+            ev.msg.remove(QLatin1String("<@")  + buid + QLatin1Char('>'));
+            ev.msg = ev.msg.trimmed();
+        }
+    }
 
     QString ret= 内置指令(ev);
     if(ret.isEmpty())
@@ -2528,14 +2661,23 @@ static std::pair<QString, int> parseBanCommand(const QString &msg) {
         "\\s+(" + idPattern + ")\\s*$"                           // 组3: ID
         );
 
+    // 模式3: 目标在前 —— "<@id> 禁言 60"（群里更自然的写法）。形状和 re1 一样：ID=1 数字=2 单位=3
+    //        数字同样可以省略（"@某人 禁言" = 默认 30 秒），和 re1 保持一致
+    static const QRegularExpression re3(
+        "^\\s*(" + idPattern + ")\\s*禁言(?:\\s*(\\d+)\\s*(秒|分钟|分|月|s|m|min|month)?)?\\s*$"
+        );
+
     QRegularExpressionMatch match = re1.match(clean);
     bool isTimeFirst = false;
 
     if (!match.hasMatch()) {
-        match = re2.match(clean);
-        isTimeFirst = true;
+        match = re3.match(clean);
         if (!match.hasMatch()) {
-            return {"", -1}; // 解析失败
+            match = re2.match(clean);
+            isTimeFirst = true;
+            if (!match.hasMatch()) {
+                return {"", -1}; // 解析失败
+            }
         }
     }
 
@@ -2597,6 +2739,10 @@ static QPair<QString, int> parseRecallCommand(const QString &msg) {
     // 模式4: 只有数字 (无 ID → 撤回自己的)
     static const QRegularExpression re4("^\\s*(\\d+)\\s*$");
 
+    // 模式0: 光秃秃一句「撤回」（没目标也没条数）→ 撤机器人自己最近 1 条。
+    //        条数默认 1，和「撤回 <@id>」一致，不用非得写数字。
+    if (clean.isEmpty()) return qMakePair(QString(), 1);
+
     QRegularExpressionMatch match;
 
     if ((match = re1.match(clean)).hasMatch()) {
@@ -2616,6 +2762,53 @@ static QPair<QString, int> parseRecallCommand(const QString &msg) {
     return qMakePair(QString(), -1);
 }
 
+// 撤回指令：两种语序都认（「撤回 [<@id>] [条数]」/「<@id> 撤回 [条数]」），
+// 且**必须能解析出条数**才算命令 —— 否则「撤回不了」这种聊天会被当成指令。
+// 判定和执行共用这一个函数，免得两边口径漂移。
+static bool isRecallCmd(const QString &msg)
+{
+    if (!msg.contains(QStringLiteral("撤回"))) return false;
+    // 「开/关自动撤回」是开关指令，别被「撤回」两个字带进来（它们本来也解析不出条数，这里是兜底）
+    if (msg.startsWith(QStringLiteral("开自动撤回")) || msg.startsWith(QStringLiteral("关自动撤回")))
+        return false;
+    return parseRecallCommand(msg).second >= 0;
+}
+
+// ==================== 「指令 + 目标」的严格匹配 ====================
+// 聊天里随手带个「踢」「解禁」再加个 @ 人，不该被当成指令执行。口径统一成：
+//   整句 = 指令词 + 一个目标，前后不许再有多余的字（框架已过滤机器人的 at，at 只会是别人）。
+//   两种语序都认：词在前「踢 <@某人>」、目标在前「<@某人> 踢」（群里更自然的写法）。
+//   目标 = <@openid> / <@!openid>（内容不限定 32 位，频道场景可能是别的 uid）
+//        或裸的 32 位 id；allowNumId=true 时还认纯数字 id（代管用）。
+// 返回目标 id；不匹配返回空 → 调用方当聊天放过去，一个字都不回。
+static QString matchAtCmd(const QString &msg, const QString &word, bool allowNumId = false)
+{
+    const QString w = QRegularExpression::escape(word);
+    const QString at = QStringLiteral("<@!?([^>]{1,80})>");
+
+    // ① 词在前：踢 <@某人> / 踢 32位id
+    //    （带时间尾巴的禁言不走这里，它有自己的 parseBanCommand）
+    const QString target = allowNumId
+        ? QStringLiteral("(?:<@!?([^>]{1,80})>|([0-9a-fA-F]{32})|(\\d{1,10}))")
+        : QStringLiteral("(?:<@!?([^>]{1,80})>|([0-9a-fA-F]{32}))");
+    const QRegularExpressionMatch m1 =
+        QRegularExpression(QStringLiteral("^\\s*") + w + QStringLiteral("\\s*") + target
+                           + QStringLiteral("\\s*$")).match(msg);
+    if (m1.hasMatch()) {
+        if (!m1.captured(1).isEmpty()) return m1.captured(1);   // <@id>
+        if (!m1.captured(2).isEmpty()) return m1.captured(2);   // 裸 32 位 id
+        return m1.captured(3);                                  // 纯数字 id（allowNumId）
+    }
+
+    // ② 目标在前：<@某人> 踢 —— 后面不许再有任何字（不然就是聊天）
+    const QRegularExpressionMatch m2 =
+        QRegularExpression(QStringLiteral("^\\s*") + at + QStringLiteral("\\s*") + w
+                           + QStringLiteral("\\s*$")).match(msg);
+    if (m2.hasMatch()) return m2.captured(1);
+
+    return QString();
+}
+
 // ==================== 群管指令的权限判定 ====================
 // member_role 取值见 qqbotclient.h：1超管 2机器人管理 3群主 4群管 5代管 6群成员。
 // 下面这批指令都写在 ruqunhy 的 if(admin) 块里，只有 role 6（普通成员）走不到那儿 ——
@@ -2625,27 +2818,11 @@ static const char *kGroupManageDenied =
 
 // 这个 msg 是不是「群管指令」。判断口径要和下面 if(admin){...} 里的分支保持一致，
 // 否则会出现「管理员能用、普通成员却被当聊天放过去」的漏判。
-// 消息里有 @ 人吗（<@openid> / <@!openid> 两种写法都认；id 不限定 32 位，
-// 免得某些场景平台给的是 uid —— 否则会「管理员能用、普通人被当聊天」）
-static bool hasMention(const QString &msg)
-{
-    static const QRegularExpression re(QStringLiteral("<@!?[^>]{1,80}>"));
-    return re.match(msg).hasMatch();
-}
-
 static bool isGroupManageCmd(const QString &rawMsg)
 {
-    // 归一化，两个坑都在这里：
-    //   ① 机器人自己的 at 有时没被剥掉，会留在消息最前面 → 不切掉的话 startsWith 全失配；
-    //   ② at 有两种写法 <@id> / <@!id>，而 parseBanCommand / parseRecallCommand
-    //      只认 <@，遇到 <@! 会解析失败 → 统一成 <@。
-    QString msg = rawMsg.trimmed();
-    while (msg.startsWith(QStringLiteral("<@"))) {
-        const int gt = msg.indexOf(QLatin1Char('>'));
-        if (gt < 0) break;
-        msg = msg.mid(gt + 1).trimmed();
-    }
-    msg.replace(QStringLiteral("<@!"), QStringLiteral("<@"));
+    // 归一化交给 normalizeCmdMsg（trim + <@!id> 折成 <@id>），
+    // 口径和 Messages() 里那次完全一致，否则会出现「判定是命令、执行时却匹配不上」。
+    const QString msg = normalizeCmdMsg(rawMsg);
 
     // 1) 整句指令（不带参数）
     //    ⚠ 铃铛商店**不在这**：它是面向全体成员的商店（积分靠看广告来），
@@ -2672,49 +2849,33 @@ static bool isGroupManageCmd(const QString &rawMsg)
     };
     if (kExact.contains(msg)) return true;
 
-    // 2) 参数型指令：**带得上参数才算命令**。
-    //    普通成员聊天里蹦出「禁言」「撤回」两个字不该被糊一句权限提示；
-    //    但写了目标（@人 / 32 位 id）就是真的想执行，必须回。
-    static const QRegularExpression kId32(QStringLiteral("[0-9a-fA-F]{32}"));
-    // 代管可以写 32 位 openid，也可以写库里的数字 id（见添加本群代管的实现）
-    static const QRegularExpression kNumId(QStringLiteral("\\b\\d{1,10}\\b"));
-    auto hasTarget = [](const QString &s) {
-        return hasMention(s) || kId32.match(s).hasMatch();
-    };
-
+    // 2) 参数型指令：**整句就是「指令 + 目标」才算命令**。
+    //    口径必须和下面 if(admin) 里的解析完全一致（同一套 matchAtCmd / parseBanCommand /
+    //    parseRecallCommand），否则会出现「管理员能用、普通成员却被当聊天放过去」或者反过来
+    //    「聊天里带个禁言 + 随手 @ 个人，普通成员被糊一句没权限」。
     if (msg.startsWith(QStringLiteral("开自动撤回"))) {    // 开自动撤回[75|50]，不带数字 = 全部撤回
         return true;
     }
-    if (msg.startsWith(QStringLiteral("禁言"))) {          // 禁言 <@id> [秒/分钟/月]
-        return hasTarget(msg);
-    }
-    if (msg.startsWith(QStringLiteral("撤回"))) {          // 撤回 [<@id>] [条数]
-        // 只写条数也算命令（撤回机器人自己那几条）
-        return parseRecallCommand(msg).second >= 0 || hasMention(msg);
-    }
-    if (msg.startsWith(QStringLiteral("解禁"))) {          // 解禁 <@id>（「一键解禁」是整句，走上面）
-        return hasTarget(msg);
-    }
-    if (msg.startsWith(QStringLiteral("免验证"))) {        // 免验证 <@id>
-        return hasTarget(msg);
-    }
-    if (msg.startsWith(QStringLiteral("添加本群代管"))) {  // <@id openid> 或 <数字id>
-        const QString rest = msg.mid(QStringLiteral("添加本群代管").length());
-        return hasTarget(rest) || kNumId.match(rest).hasMatch();
-    }
-    if (msg.startsWith(QStringLiteral("删除本群代管"))) {  // <@id openid> 或 <数字id>
-        const QString rest = msg.mid(QStringLiteral("删除本群代管").length());
-        return hasTarget(rest) || kNumId.match(rest).hasMatch();
-    }
+    // 先用 contains 粗筛：绝大多数聊天连这几个词都没有，直接跳过正则（matchAtCmd 里的正则
+    // 是按词动态拼的，不像 parseBanCommand 那样能 static 缓存，别让每条消息都去编译一遍）。
+    if (msg.contains(QStringLiteral("踢"))
+        && !matchAtCmd(msg, QStringLiteral("踢")).isEmpty())     return true;   // 踢 <@id> / <@id> 踢
+    if (msg.contains(QStringLiteral("解禁"))
+        && !matchAtCmd(msg, QStringLiteral("解禁")).isEmpty())   return true;   // 解禁 <@id>
+    if (msg.contains(QStringLiteral("免验证"))
+        && !matchAtCmd(msg, QStringLiteral("免验证")).isEmpty()) return true;   // 免验证 <@id>
+    // 代管：<@openid> / 32 位 id / 库里的纯数字 id
+    if (msg.contains(QStringLiteral("添加本群代管"))
+        && !matchAtCmd(msg, QStringLiteral("添加本群代管"), true).isEmpty()) return true;
+    if (msg.contains(QStringLiteral("删除本群代管"))
+        && !matchAtCmd(msg, QStringLiteral("删除本群代管"), true).isEmpty()) return true;
+    // 禁言 / 撤回：解析函数里的正则自带 ^…$，能解析出来就说明整句就是命令
+    if (msg.contains(QStringLiteral("禁言")) && parseBanCommand(msg).second >= 0) return true;
+    if (isRecallCmd(msg)) return true;                      // 撤回（两种语序，见 isRecallCmd）
     if (msg.startsWith(QStringLiteral("设置自动同意加群答案"))) {   // 后面必须有关键词
         return !msg.mid(QStringLiteral("设置自动同意加群答案").length()).trimmed().isEmpty();
     }
-
-    // 3) 踢：只认「踢 <@id>」/「踢 id」这种真命令。
-    //    这里故意不用 contains("踢")——普通成员聊天里带个「踢」字就回权限提示太吵。
-    static const QRegularExpression kTuo(
-        QStringLiteral("^踢\\s*(?:<@!?[^>]{1,80}>|[0-9a-fA-F]{32})$"));
-    return kTuo.match(msg).hasMatch();
+    return false;
 }
 
 
@@ -2734,9 +2895,9 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
         {
             if (ev.msg.startsWith("添加本群代管"))
             {
-                QString QID;
-                int cnt = extractParams(ev.msg, "添加本群代管", 0, QID);
-                if (cnt == -1) return "[添加本群代管] 缺少ID|openid";
+                // 整句只能是「添加本群代管 + 一个 @人 / 32位openid / 数字id」，多一个字当聊天
+                const QString QID = matchAtCmd(ev.msg, QStringLiteral("添加本群代管"), true);
+                if (QID.isEmpty()) return QString();
                 int id = QID.toInt();
                 if(QID.size()==32)
                 {
@@ -2769,9 +2930,9 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             }
             if (ev.msg.startsWith("删除本群代管"))
             {
-                QString QID;
-                int cnt = extractParams(ev.msg, "删除本群代管", 0, QID);
-                if (cnt == -1) return "[删除本群代管] 缺少id";
+                // 同添加：整句只能是「删除本群代管 + 一个目标」
+                const QString QID = matchAtCmd(ev.msg, QStringLiteral("删除本群代管"), true);
+                if (QID.isEmpty()) return QString();
                 int id = QID.toInt();
                 if(QID.size()==32)
                 {
@@ -2984,20 +3145,15 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 }
                 return reply;
             }
+            // 只认整句：「踢 <@某人>」/「<@某人> 踢」/「踢 32位id」。
+            // 聊天里带个「踢」字、或者后面多写一个字都不算（matchAtCmd 里两条正则都带 ^…$）。
             if (ev.msg.contains("踢")) {
 
-                QString trimmed = ev.msg.trimmed();
-                static const QRegularExpression re(
-                    "^踢\\s*(?:<@([0-9a-fA-F]{32})>|([0-9a-fA-F]{32}))$"
-                    );
-                QRegularExpressionMatch match = re.match(trimmed);
-                if (!match.hasMatch()) {
-                    return "";
-                }
+                const QString QID = matchAtCmd(ev.msg, QStringLiteral("踢"));
+                if (QID.isEmpty()) return QString();      // 不是命令 → 当聊天放过去，别插嘴
                 if (!ev.bot_admin) {
                     return wuqx;
                 }
-                QString QID = match.captured(1).isEmpty() ? match.captured(2) : match.captured(1);
                 return QString("确认移除该成员 发送 [确认移除](#确认移除%1) 移除该成员").arg(QID);
             }
             // ---------- #确认移除 命令处理 ----------
@@ -3024,12 +3180,14 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             }
 
             if (ev.msg.contains("禁言")) {
-                if(!ev.bot_admin) return wuqx;
+                // ⚠ 先解析再判权限：反过来的话，机器人不是管理员时，管理员在群里
+                //    聊到「禁言」两个字（「禁言是什么意思」）就会被糊一句无权限。
                 auto [QID, sj] = parseBanCommand(ev.msg);
 
-                if (QID.isEmpty()) {
-                    return "";
+                if (QID.isEmpty() && sj != -2) {
+                    return QString();     // 不是完整指令 → 当聊天放过去，一个字都不回
                 }
+                if(!ev.bot_admin) return wuqx;
                 if (sj == -2) {
                     return "[禁言] 未知的时间单位，支持：秒、分钟、月";
                 }
@@ -3043,9 +3201,9 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 return "*"; //异步 这里不返回消息
             }
             if (ev.msg.startsWith("免验证")) {
-                QString strid = ev.msg;
-                strid.remove("免验证");
-                QString qid  = strid.trimmed();
+                // 整句必须是「免验证 + @某人 / 32位id」，后面多写一个字就当聊天
+                const QString qid = matchAtCmd(ev.msg, QStringLiteral("免验证"));
+                if (qid.isEmpty()) return QString();
                 if (qid.size()!=32) {
                     return "错误的 id 不是 32字节hex";
                 }
@@ -3071,12 +3229,11 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             }
             if (ev.msg.contains("解禁"))
             {
+                // 整句必须是「解禁 + @某人 / 32位id」。用 matchAtCmd 锚定开头，聊天里带个「解禁」
+                // 不会再拿一串聊天文字去调解禁接口；「一键解禁」也不在这（它下面有 == 分支）。
+                const QString QID = matchAtCmd(ev.msg, QStringLiteral("解禁"));
+                if (QID.isEmpty()) return QString();
                 if(!ev.bot_admin) return wuqx;
-                QString text = ev.msg;
-                text.remove("解禁");
-                QString QID;
-                int cnt = extractParams(text, "", 0, QID);
-                if (cnt == -1) return "[解除禁言] 缺少被禁言人";
                 auto *c = m_botClients[ev.appid];
                 QString res = c->setGroupRestrictChatSetting(ev.groupId,QID,0);
                 if(res=="{}")
@@ -3139,12 +3296,11 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 return immediateReply;   // 或 return "";
             }
 
-            if (ev.msg.startsWith("撤回")) {
+            // 撤回：两种语序都认（「撤回 [<@id>] [条数]」/「<@id> 撤回 [条数]」）。
+            // 解析不出条数 = 聊天（「撤回不了」）→ 直接放过去，一个字都不回。
+            if (isRecallCmd(ev.msg)) {
 
                 auto [targetId, count] = parseRecallCommand(ev.msg);
-                if (count < 0) {
-                    return "[撤回] 解析失败，请使用格式：撤回 [<@ID>] [条数]，如“撤回 <@a1b2...> 5”";
-                }
 
                 // 限制最大条数
                 if (count > 30) count = 30;

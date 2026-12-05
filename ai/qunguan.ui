@@ -63,36 +63,61 @@
        </property>
        <item>
         <widget class="QCheckBox" name="zdht">
+         <property name="toolTip">
+          <string>收到需要回调的事件时自动回应</string>
+         </property>
          <property name="text">
-          <string>自动回应回调</string>
+          <string>自动回调</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QCheckBox" name="checkBox_2">
+         <property name="toolTip">
+          <string>忽略其它机器人发出的消息</string>
+         </property>
          <property name="text">
-          <string>屏蔽机器人信息</string>
+          <string>屏蔽机器人</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QCheckBox" name="checkBox">
+         <property name="toolTip">
+          <string>允许群里使用框架的内置指令（纯白铃 / 管理员指令）</string>
+         </property>
          <property name="text">
-          <string>启用纯白铃指令</string>
+          <string>纯白铃指令</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QCheckBox" name="checkBox_3">
+         <property name="toolTip">
+          <string>延迟回应里还没处理掉的消息保留下来</string>
+         </property>
          <property name="text">
-          <string>延迟回应未被处理</string>
+          <string>延迟未处理</string>
          </property>
         </widget>
        </item>
        <item>
         <widget class="QCheckBox" name="checkBox_4">
+         <property name="toolTip">
+          <string>私聊回复时附带快捷按钮</string>
+         </property>
          <property name="text">
-          <string>私聊附加小按钮</string>
+          <string>私聊按钮</string>
+         </property>
+        </widget>
+       </item>
+       <item>
+        <widget class="QCheckBox" name="checkBox_5">
+         <property name="toolTip">
+          <string>勾选后群里所有人都能发「指令列表」/「AA插件名」查看指令；不勾只有超管和机器人管理能用</string>
+         </property>
+         <property name="text">
+          <string>指令列表公开</string>
          </property>
         </widget>
        </item>

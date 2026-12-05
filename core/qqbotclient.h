@@ -603,16 +603,15 @@ private:
     QTimer m_reconnectTimer; //重连
     QTimer m_handshakeTimer; //握手看门狗（单次 15 秒）
 
-    // ── 自动撤回的环形缓冲：m_recallChunk[120][16]，每块存 16 条 ──
+    // ── 自动撤回的环形缓冲：m_recallSlot[120][10]，每槽固定 10 条 ──
     //   定位：槽 = 到期时刻的秒数 % 120。扫描时只扫「上次扫到的那一秒」到「此刻-1 秒」
     //         之间的槽 —— 正常每跳 1 个槽，不遍历全部待撤消息。
     //   不用判到期时间：撤回上限 110 < 120 槽，而且扫描扫的是**上一秒**的槽（见 recallTickSelf），
     //         跟添加侧（[1,110] 秒后到期）永远差至少一个槽 —— 两边绝不会碰同一个槽。
-    //   写入全程无锁：每槽一个原子游标，fetch_add 拿下标 → 按「第几块 + 块内偏移」直接写。
-    //         块指针用原子 CAS 挂上去，块**只追加、永不搬移**（所以不需要"扩容后把旧内存搬走"，
-    //         也就没有任何互斥）；每次多开一块，等价于扩容，但已有数据一个字节都不动。
-    //         每块 kRecallChunk(16) 条、每槽最多 kRecallMaxChunks(16) 块 = 256 条/秒，正常到不了。
-    //   撤回：清空元素内容、块和位置都留着，扫完游标归零 —— 稳态下零分配、零释放。
+    //   容量就是**每秒 10 条**（撤回接口的实际上限），不再自动扩容：满了这一秒多登记的
+    //         直接丢掉。槽内是定长数组，写入只写自己那一格，没有分配、没有搬移。
+    //   跨线程：登记可能来自插件工作线程、扫描在主线程 → 一把锁保护「槽内容 + 当前条数」，
+    //         锁里只做字符串拷贝，真正的撤回请求（delete_messages）放到锁外发。
     // ⚠ 定时器**不在每个机器人身上**：几十个机器人各挂一个 1 秒定时器纯属浪费，
     //   改成全进程**一个**全局定时器，每秒遍历所有机器人各扫自己的槽（见 recallTickAll）。
     struct RecallItem {
@@ -620,12 +619,12 @@ private:
         QString openid;
         QString msgid;          // 平台回执里的 "id"；空 = 该位空闲
     };
-    static constexpr int kRecallSlots     = 120;
-    static constexpr int kRecallChunk     = 16;    // 每块条数
-    static constexpr int kRecallMaxChunks = 16;    // 每槽最多块数（= 一秒最多 256 条）
-    std::atomic<RecallItem *> m_recallChunk[kRecallSlots][kRecallMaxChunks]{};
-    std::atomic<int>  m_recallCursor[kRecallSlots]{};   // 各槽写入游标（添加可能在任意线程）
-    std::atomic<int>  m_recallPending{0};               // 本机器人待撤条数
+    static constexpr int kRecallSlots   = 120;
+    static constexpr int kRecallPerSlot = 10;   // 每秒最多撤 10 条（平台上限），不做自动扩容
+    QMutex            m_recallMutex;                      // 保护下面两个数组（写入可在任意线程）
+    RecallItem        m_recallSlot[kRecallSlots][kRecallPerSlot]{};
+    int               m_recallUsed[kRecallSlots]{};       // 各槽已登记条数（≤ kRecallPerSlot）
+    std::atomic<int>  m_recallPending{0};                 // 本机器人待撤条数
     // 上次处理到的那一秒（时间戳）。下一跳只扫 now-1 .. last+1 之间的槽 ——
     // 跨度 1 就扫 1 个，卡了几秒就补几个，但只在安全窗内补（见 recallTickSelf）。
     qint64 m_recallLastSec = 0;
@@ -641,7 +640,6 @@ private:
     static QTimer *s_recallTimer;                  // 主线程创建，parent = qApp
     static std::atomic<bool> s_recallStarted;      // 定时器是否已启动（避免重复投递）
     static std::atomic<bool> s_recallPosted;       // 是否已投递过「去主线程启动」
-    void freeRecallChunks();    // 析构时统一释放所有块
 
     // ── 签到聚合（见上面 signAggBegin 的说明）──
     struct SignAggItem {

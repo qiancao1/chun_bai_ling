@@ -78,6 +78,7 @@ QString AccountInfo::toJson() const {
     obj["e_PrivateChat"] = enablePrivateChat;
     obj["action_button"]= action_button;
     obj["ychfwcl"] = ychfwcl;
+    obj["cmdlist_all"] = cmdlist_all;
     obj["e_Channel"] = enableChannel;
     obj["atTrigger"] = atTrigger;
     obj["e_ChannelPersonal"] = enableChannelPersonal;
@@ -239,6 +240,7 @@ void AccountInfo::fromJson(const QJsonObject &obj,AccountInfo &info) {
     info.auto_recall = obj["auto_recall"].toInt();
     info.recall_prob = qBound(0, obj["recall_prob"].toInt(), 100);
     info.ychfwcl = obj["ychfwcl"].toBool(true);
+    info.cmdlist_all = obj["cmdlist_all"].toBool(false);
     info.message_received = obj["message_received"].toInt();
     info.message_sent = obj["message_sent"].toInt();
 

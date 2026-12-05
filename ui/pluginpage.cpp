@@ -2880,6 +2880,52 @@ QStringList PluginPage::pluginCommandWords(int appid) const
     return out;
 }
 
+// ==================== 指令整理：取数据 ====================
+// 只给框架指令「指令列表 / 插件名」用（core/global.cpp 的 admin_zl），
+// 口径与 dispatch_message 完全一致：插件没启用 / 对该 appid 禁用 → 整个跳过。
+QStringList PluginPage::enabledPluginNames(int appid) const
+{
+    QStringList out;
+    for (const PluginInfo &p : std::as_const(m_pluginList)) {
+        if (!p.enabled) continue;
+        if (p.appid.contains(appid)) continue;          // 这个插件对该机器人禁用
+        const QString n = p.name.trimmed();
+        if (!n.isEmpty()) out.append(n);
+    }
+    return out;
+}
+
+QStringList PluginPage::pluginCommandWordsOf(const PluginInfo &p, int appid) const
+{
+    QStringList out;
+    QSet<QString> seen;                                  // 忽略大小写去重（"签到" / "签到" 只留一条）
+    const QString cfgKey = p.id.isEmpty() ? p.name : p.id;
+
+    auto take = [&](int type, const QString &key, const QString &newKey0, int role0) {
+        if (role0 <= kRuleRoleOff) return;               // 这条指令停用了
+        if (type == static_cast<int>(MatchType::Regex) ||
+            type == static_cast<int>(MatchType::event)) return;   // key 不是「用户能打出来的话」
+        int role = role0;
+        QString newKey = newKey0;
+        botRuleOverrideOf(appid, cfgKey, type, key, role, newKey);   // 该机器人的改名 / 启用覆盖
+        if (role <= kRuleRoleOff) return;
+        const QString w = ruleMatchKey(key, newKey).trimmed();
+        if (w.isEmpty()) return;
+        const QString k = w.toLower();
+        if (seen.contains(k)) return;
+        seen.insert(k);
+        out.append(w);
+    };
+
+    for (const Rule &r : std::as_const(p.python.rules))
+        take(static_cast<int>(r.type), r.key, r.newKey, r.role);
+    for (const Rule_js &r : std::as_const(p.js.rules))
+        take(static_cast<int>(r.type), r.key, r.newKey, r.role);
+    for (const Rule_Dll &r : std::as_const(p.DLL.rules))
+        take(static_cast<int>(r.type), r.key, r.newKey, r.role);
+    return out;
+}
+
 int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
 {
 
@@ -4312,17 +4358,18 @@ void PluginPage::applyPluginConfig(int index, const QString &id, const QString &
     }
 
     if (isButton) {
-        // 检测类按钮的返回值本来就是给用户看的信息（「当前账号：xxx」「已开始还原…」），
-        // 不该按「保存失败」弹 —— 只有 input / checkbox 的返回值才是真错误。
+
         AppendEventLog(QString("[插件配置] %1 项 %2：%3")
                            .arg(m_pluginList[index].name, id, err), 0x333333);
         showAutoCloseMessageBox("插件提示", err);
+
+        if (index == currentSelected_index) rebuildConfigPanel(index);
         return;
     }
 
-    AppendEventLog(QString("[插件配置] %1 项 %2 保存失败：%3")
+    AppendEventLog(QString("[插件配置] %1 项 %2 插件信息：%3")
                        .arg(m_pluginList[index].name, id, err), 0xff);
-    showAutoCloseMessageBox("配置保存失败", err);
+    showAutoCloseMessageBox("插件提示", err);
 }
 
 void PluginPage::clearConfigPanel()

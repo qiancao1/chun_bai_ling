@@ -128,7 +128,6 @@ QQBotClient::~QQBotClient()
         s_recallTimer->stop();
         s_recallStarted.store(false, std::memory_order_release);
     }
-    freeRecallChunks();
     stop();
 }
 
@@ -200,38 +199,24 @@ void QQBotClient::scheduleAutoRecall(int type, const QString &openid, const QStr
     if (sec > kRecallMaxSec) sec = kRecallMaxSec;
 
     const int slot = int((QDateTime::currentSecsSinceEpoch() + sec) % kRecallSlots);
-    const int idx  = m_recallCursor[slot].fetch_add(1, std::memory_order_relaxed);
 
-    // 先记账、先拉表，再判断装不装得下：
-    //   扫描时是按游标（used）整批减 pending 的，只要游标加了 1，pending 就必须也加 1，
-    //   否则「这一秒超过 256 条被丢掉」时 pending 会被多减、变成负数，定时器会提前停掉、
-    //   把别的槽里真正该撤的消息一起漏掉。丢掉的这条不写内容即可（到期那一秒扫到空位会跳过）。
-    m_recallPending.fetch_add(1, std::memory_order_relaxed);
+    {
+        QMutexLocker lock(&m_recallMutex);
+        const int idx = m_recallUsed[slot];
+        // 这一秒已经排满 10 条：多的直接不登记（撤回接口每秒就只能撤 10 条，排下去也撤不完）
+        if (idx >= kRecallPerSlot) return;
+        RecallItem &it = m_recallSlot[slot][idx];
+        it.type   = type;
+        it.openid = openid;
+        it.msgid  = msgid;
+        m_recallUsed[slot] = idx + 1;
+        m_recallPending.fetch_add(1, std::memory_order_relaxed);
+    }
+
     // 拉起全局定时器（所有机器人共用一个）。任意线程都能登记，内部自己投递到主线程。
     // 每个「全部空闲→有活」的周期最多投一次，不是每条消息都投，主线程基本感觉不到。
     if (!s_recallStarted.exchange(true, std::memory_order_relaxed))
         recallEnsureTimer();
-
-    const int ci = idx / kRecallChunk;
-    if (ci >= kRecallMaxChunks) return;      // 这一秒超过 256 条（正常到不了）→ 这条不登记
-
-    // 块第一次用到才分配。CAS 抢输了就扔掉自己那份，用别人挂上去的那块。
-    std::atomic<RecallItem *> &cell = m_recallChunk[slot][ci];
-    RecallItem *chunk = cell.load(std::memory_order_acquire);
-    if (!chunk) {
-        RecallItem *fresh = new RecallItem[kRecallChunk];
-        RecallItem *expect = nullptr;
-        if (cell.compare_exchange_strong(expect, fresh, std::memory_order_acq_rel)) {
-            chunk = fresh;
-        } else {
-            delete[] fresh;
-            chunk = expect;
-        }
-    }
-    RecallItem &it = chunk[idx % kRecallChunk];
-    it.type   = type;
-    it.openid = openid;
-    it.msgid  = msgid;
 }
 
 
@@ -247,46 +232,44 @@ void QQBotClient::recallTickSelf()
 
     // pending == 0 ⇒ 所有槽都是空的（登记才 +1、扫到才 -used），整段循环跳过。
     const bool hasPending = m_recallPending.load(std::memory_order_relaxed) > 0;
+    RecallItem batch[kRecallPerSlot];                     // 先从槽里拷出来，撤回请求在锁外发
     for (qint64 s = fromSec; hasPending && s <= nowSec - 1; ++s) {
         const int slot = int(s % kRecallSlots);
-        const int used = m_recallCursor[slot].exchange(0, std::memory_order_acq_rel);
+
+        int used = 0;
+        {
+            QMutexLocker lock(&m_recallMutex);
+            used = qMin(m_recallUsed[slot], kRecallPerSlot);
+            if (used > 0) {
+                for (int i = 0; i < used; ++i) {
+                    batch[i] = m_recallSlot[slot][i];
+                    // 只清内容、不删位置：这一槽下次用到时直接在原格上覆盖。
+                    m_recallSlot[slot][i].msgid.clear();
+                    m_recallSlot[slot][i].openid.clear();
+                    m_recallSlot[slot][i].type = 0;
+                }
+                m_recallUsed[slot] = 0;
+            }
+        }
         if (used <= 0) continue;
+
         // 按「登记的条数」减，不是按真撤了几条：同一个 id 重复登记过就会多算，用 fired 减会永远减不完
         m_recallPending.fetch_sub(used, std::memory_order_relaxed);
 
         QSet<QString> seen;                   // 同一 id 只撤一次（重复登记来自媒体段 + 外层收尾）
-        const int n = qMin(used, kRecallChunk * kRecallMaxChunks);
-        for (int i = 0; i < n; ++i) {
-            RecallItem *chunk = m_recallChunk[slot][i / kRecallChunk].load(std::memory_order_acquire);
-            if (!chunk) continue;
-            RecallItem &it = chunk[i % kRecallChunk];
+        for (int i = 0; i < used; ++i) {
+            const RecallItem &it = batch[i];
             if (it.msgid.isEmpty()) continue;             // 空位，跳过
-            const QString id = it.msgid;
-            const QString op = it.openid;
-            const int     tp = it.type;
-            // 只清内容、不删块、不退容量：这一槽下次用到时直接在原位置上覆盖。
-            it.msgid.clear();
-            it.openid.clear();
-            it.type = 0;
-            if (seen.contains(id)) continue;
-            seen.insert(id);
+            if (seen.contains(it.msgid)) continue;
+            seen.insert(it.msgid);
             // 异步撤回：传了非空回调 → 底层走 DeleteAsync，不占主线程等网络。
             // 结果直接丢：消息可能早已过期 / 被管理员删掉，撤回失败没有任何补救手段，也不值得刷日志。
-            delete_messages(tp, op, id, [](const QString &, QNetworkReply::NetworkError) {});
+            delete_messages(it.type, it.openid, it.msgid, [](const QString &, QNetworkReply::NetworkError) {});
         }
     }
     m_recallLastSec = nowSec - 1;
     // 启停全局定时器不在这里管 —— 由 recallTickAll 统一判断「所有机器人都空了」再停表。
 }
-
-void QQBotClient::freeRecallChunks()
-{
-    for (int s = 0; s < kRecallSlots; ++s)
-        for (int c = 0; c < kRecallMaxChunks; ++c)
-            delete[] m_recallChunk[s][c].exchange(nullptr, std::memory_order_relaxed);
-}
-
-
 
 void QQBotClient::start()
 {

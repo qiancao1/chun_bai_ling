@@ -439,7 +439,7 @@ void set::setupUI()
     ESSL = new QCheckBox;
     Eimg = new QCheckBox;
     loadimg = new QCheckBox;
-    Ewebhook->setText("启动用webhook");
+    Ewebhook->setText("启动webhook");
     Ews->setText("启用web管理");
     ESSL->setText("启用SSL");
     Eimg->setText("启用图床");

@@ -158,6 +158,9 @@ struct AccountInfo {
     //   群一旦用「开自动撤回」设了挡位（100%/75%/50%），以群为准。
     int recall_prob=0;
     bool ychfwcl=false; //延迟回应未处理
+    // 「指令列表」对所有人开放：勾了之后群里谁都能发「指令列表 / AA插件名」查指令，
+    // 不勾则只有超管 / 机器人管理能用（对应桌面端群管 checkBox_5、WebUI 的 cmdlist_all）。
+    bool cmdlist_all=false;
     bool autoht=true;
     bool pbbot=true;
     bool autoConnect = false;

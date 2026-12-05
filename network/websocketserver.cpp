@@ -110,8 +110,14 @@ void WebSocketServer::onNewConnection()
     QWebSocket *socket = m_server->nextPendingConnection();
     if (!socket) return;
 
-    // 1. 检查是否处于封禁状态（10 秒内）
-    if (m_tokenErrorBlocked) {
+    // 0. 本机（127.0.0.1 / ::1）**免 token**：
+    //    本机上跑的脚本 / python 客户端 / 调试工具直接放行，连 10 秒冷却也一并跳过 ——
+    //    否则外部一条错误 token 触发全局封禁时，本机会被连坐挡住。
+    //    ⚠ isLoopback() 只认环回地址：局域网 IP（192.168.x.x 等）照旧要 token。
+    const bool isLocal = socket->peerAddress().isLoopback();
+
+    // 1. 检查是否处于封禁状态（10 秒内）—— 只针对远程
+    if (!isLocal && m_tokenErrorBlocked) {
         if (m_tokenErrorTimer.elapsed() < 10000) {
             qDebug() << "webui 登录冷却中";
             socket->close(QWebSocketProtocol::CloseCodePolicyViolated, "Server busy, please retry later");
@@ -127,7 +133,10 @@ void WebSocketServer::onNewConnection()
     QUrlQuery query(url);
     QString token = query.queryItemValue("token");
 
-    if (token != ws_token) {
+    // 本机不校验 token：统一换成真实 token 再往下传，ClientConnection 里存的始终是有效值
+    if (isLocal) token = ws_token;
+
+    if (!isLocal && token != ws_token) {
 
         AppendEventLog("IP:"+ socket->peerAddress().toString()+" 尝试登录 webui token错误 有10秒全局冷却" ,0xff);
         // 2. 触发封禁（记录当前时间）
@@ -145,7 +154,7 @@ void WebSocketServer::onNewConnection()
 
     connect(client, &ClientConnection::disconnected, this, &WebSocketServer::onClientDisconnected);
     connect(client, &ClientConnection::messageReceived, this, &WebSocketServer::onClientMessageReceived);
-    AppendEventLog("IP:"+client->getPeerAddress().toString()+"登录聊天室 当前聊天室成员："+QString::number(m_clients.size())+" 注意 当你高频链接时 可能人员会不是1 因为你之前的链接可能没释放",0xff);
+    AppendEventLog("IP:"+client->getPeerAddress().toString()+"登录聊天室"+(isLocal?"（本机免 token）":"")+" 当前聊天室成员："+QString::number(m_clients.size())+" 注意 当你高频链接时 可能人员会不是1 因为你之前的链接可能没释放",0xff);
 
     broadcastOnlineCount();
 }

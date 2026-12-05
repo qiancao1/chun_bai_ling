@@ -1613,6 +1613,9 @@ const AcctField kBasicFields[] = {
     { "action_button", "私聊附加小按钮", "bool", "switch", "私聊回复时附带快捷按钮（对应桌面端 checkBox_4）", nullptr,
       [](const AccountInfo &a) { return QJsonValue(a.action_button); },
       [](AccountInfo &a, const QJsonValue &v) { a.action_button = jsonToBool(v); } },
+    { "cmdlist_all", "指令列表公开", "bool", "switch", "勾选后群里所有人都能发「指令列表 / AA插件名」查指令（默认只有超管和机器人管理可用，对应桌面端 checkBox_5）", nullptr,
+      [](const AccountInfo &a) { return QJsonValue(a.cmdlist_all); },
+      [](AccountInfo &a, const QJsonValue &v) { a.cmdlist_all = jsonToBool(v); } },
 
     // 各类回复文本
     { "admin", "机器人管理", "string", "text", "群管理指令的回复", nullptr,

@@ -442,6 +442,8 @@ static void webui(QTcpSocket *socket, const QByteArray &pathQuery)
         relativePath = pathOnly.mid(6);           // 去掉 "/webui/"
         while (relativePath.startsWith('/'))      // 移除所有前导斜杠
             relativePath = relativePath.mid(1);
+        if (relativePath.isEmpty())               // "/webui/" 本身 → 首页
+            relativePath = "index.html";
     } else if (pathOnly == "/webui" || pathOnly == "/webui/") {
         relativePath = "index.html";
     } else {
@@ -514,7 +516,9 @@ static void handleGet(QTcpSocket *socket, const QByteArray &pathQuery)
 {
     QUrl url(QString::fromUtf8(pathQuery));
     QUrlQuery query(url);
-    QString filePath = query.queryItemValue("path");
+    // FullyDecoded：默认的 PrettyDecoded 不会还原 %2F（保留字符 '/'），
+    // 导致 upload() 用 toPercentEncoding 拼出来的 C%3A%2FUsers%2F... 一律 404。
+    QString filePath = query.queryItemValue("path", QUrl::FullyDecoded);
     filePath.replace("%3A",":");
     Message msg;
 

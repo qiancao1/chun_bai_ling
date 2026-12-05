@@ -451,6 +451,15 @@ public:
     // ⚠ 读 m_pluginList 是「工作线程只读、GUI 线程改」那套口径（与 dispatch_message 一致）。
     QStringList pluginCommandWords(int appid) const;
 
+    // ==================== 指令整理（管理员发「指令列表」/「插件名」） ====================
+    // 返回这台机器人下**可用**的插件名（插件已启用、且没有对当前 appid 禁用）。
+    // 只看名字，不关心插件里有没有指令；空名跳过。顺序 = m_pluginList 顺序。
+    QStringList enabledPluginNames(int appid) const;
+
+    // 返回某个插件在这台机器人下可用的指令词（**生效命令词**：改过名就是新名）。
+    // 口径与 pluginCommandWords 一致：停用（role = -1）跳过、正则 / 事件跳过、忽略大小写去重。
+    QStringList pluginCommandWordsOf(const PluginInfo &p, int appid) const;
+
     // 规则配置版本号：**任何**会改变「生效命令词 / 启用类型」的保存动作都会让 rebuildBotRuleRoles() ++。
     // 只给兜底提示（global.cpp）做缓存失效用 —— 它把候选指令词表按 appid 缓存，靠这个数判断要不要重建。
     quint64 ruleVersion() const { return m_ruleVersion.load(std::memory_order_relaxed); }
