@@ -83,17 +83,18 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.4.223"
-#define APP_BUILD_NUMBER 223
+#define APP_VERSION_STR "v1.6.4.226"
+#define APP_BUILD_NUMBER 226
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.4.223  (2026-12-04)
+## v1.6.4.226  (2026-12-04)
 - 优化 生成二维码 使用本地纯算
 - 增加 插件组件增加图片框
 - 增加 内置指令 指令列表 可以方便查有什么指令
 - 优化 踢 禁言 撤回 等指令
 - 优化 webui 在127.0.0.1 不再需要token
+- 优化 插件get_config_list  set_config_value 允许按钮携带组 点击按钮会 传递 对应组内容
 
 ## v1.6.3.220  (2026-12-01)
 - 优化 签到延迟耗时

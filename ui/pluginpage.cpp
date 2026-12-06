@@ -4233,11 +4233,18 @@ static QLayout *createConfigLayout(QWidget *parent)
 //   type 2 32 位 DLL -> 共享内存桥发给 miaomiao32.exe（sendData32 12/13）
 //   type 3 JS        -> 请 node 宿主转发给对应 Worker（NodePluginManager::callXxx，跨进程阻塞等待）
 //   get_config_list()            -> JSON 文本：
-//        [{"desc":"配置说明","type":"input|checkbox|button|image","id":"cookie","default":"xxx"}]
+//        [{"desc":"配置说明","type":"input|checkbox|button|image","id":"cookie",
+//          "default":"xxx","group":"A"}]
+//        可选字段 group = 分组标识（任意字符串，纯逻辑，不影响渲染）：input / checkbox
+//        把自己归到某个组；button 用同一个 group 就只收这一组，没写 group 就收整个面板（见下）。
 //   set_config_value(id, value)  -> 文本；空串 = 成功，非空 = 失败原因
 //        input    -> value 是输入框内容（回车才写回）
 //        checkbox -> value 是 "1" / "0"
-//        button   -> value 是空串
+//        button   -> value 永远是「面板内容」的 JSON 文本，形如
+//                    {"白天发言时长":"45","猎人":"1"}（键 = 配置项 id，值统一是字符串；
+//                    checkbox 是 "1"/"0"；image 项不参与，它只是展示物）：
+//                      · 按钮写了 "group":"A" → 只收 **group 同为 "A"** 的 input / checkbox
+//                      · 按钮没写 group      → 收**整个面板**
 //        image    -> **没有确认按钮、也不会回调 set_config_value**；
 //                    default 是本地图片路径或 http(s) 链接，显示成 32×32 缩略图，
 //                    点击弹独立窗口看原图（详见下面「配置区图片项」）
@@ -4566,6 +4573,36 @@ static void showConfigImageDialog(QWidget *parent, const QString &title,
     dlg->show();
 }
 
+// 按钮项「带上内容」用：把面板上**当前** input / checkbox 的值打成 JSON 对象。
+//   · 键 = 配置项的 id，值统一是字符串（checkbox 给 "1" / "0"，和单点 checkbox 时的值一致）；
+//   · onlyGroup 非空 = 只要**同组**的项（项上的 "group" 和按钮的 "group" 相等）；
+//     空 = 整个面板都收（按钮没写 group 时的行为）；
+//   · 顺序跟着 JSON 里的书写顺序走（items 已经过分拣排序，这里按创建顺序记一份 order）；
+//   · 存的是 QPointer：点击时面板若已经被重建过，旧控件自动变空 → 跳过，不会野指针。
+static QString collectConfigValues(const QStringList &order,
+                                  const QHash<QString, QPointer<QLineEdit>> &inputs,
+                                  const QHash<QString, QPointer<QCheckBox>> &checks,
+                                  const QHash<QString, QString> &groups,
+                                  const QString &onlyGroup)
+{
+    QJsonObject obj;
+    for (const QString &id : order) {
+        // 分组过滤：按钮写了 group 就只收同一组的项（组 = 纯字符串标识，不影响渲染）
+        if (!onlyGroup.isEmpty() && groups.value(id) != onlyGroup) continue;
+        QHash<QString, QPointer<QLineEdit>>::const_iterator ii = inputs.constFind(id);
+        if (ii != inputs.constEnd()) {
+            if (QLineEdit *e = ii.value()) obj.insert(id, e->text());
+            continue;
+        }
+        QHash<QString, QPointer<QCheckBox>>::const_iterator ci = checks.constFind(id);
+        if (ci != checks.constEnd()) {
+            if (QCheckBox *c = ci.value())
+                obj.insert(id, c->isChecked() ? QStringLiteral("1") : QStringLiteral("0"));
+        }
+    }
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
 // 按当前选中的插件重建配置区
 void PluginPage::rebuildConfigPanel(int index)
 {
@@ -4617,12 +4654,22 @@ void PluginPage::rebuildConfigPanel(int index)
 
     QList<QLabel *> rowLabels;   // 整行项的标签，构建完后统一宽度 → 输入框左边缘才会在一条竖线上
 
+    // 按钮项写 collect:true / group 时要「携带面板上的内容」：把本次建出来的输入控件登记下来，
+    // 按钮的 lambda 一起捕获。用 shared_ptr 是因为多层 lambda 要共用；控件一旦被
+    // rebuildConfigPanel 删掉，QPointer 自动变空，取值时跳过即可，不会碰野指针。
+    // collectGroups = 每个 input / checkbox 属于哪个「组」（项的 "group" 字段，没写就是空组）。
+    auto collectInputs = std::make_shared<QHash<QString, QPointer<QLineEdit>>>();
+    auto collectChecks = std::make_shared<QHash<QString, QPointer<QCheckBox>>>();
+    auto collectGroups = std::make_shared<QHash<QString, QString>>();
+    auto collectOrder  = std::make_shared<QStringList>();
+
     for (const QJsonObject &obj : items) {
         const QString id = obj["id"].toString();
         if (id.isEmpty()) continue;                       // 没有 id 就没法写回，直接跳过
         const QString desc = obj["desc"].toString(id);
         const QString itemType = obj["type"].toString().trimmed().toLower();
         const QString def = obj["default"].toString();
+        const QString group = obj["group"].toString();     // 分组标识（纯逻辑，不影响渲染）
 
         if (itemType == "checkbox") {
             // 紧凑项：直接丢进 ConfigFlowLayout，和别的 compact 项并排 / 自动换行
@@ -4635,6 +4682,9 @@ void PluginPage::rebuildConfigPanel(int index)
             connect(box, &QCheckBox::toggled, this, [this, index, id](bool checked) {
                 applyPluginConfig(index, id, checked ? QStringLiteral("1") : QStringLiteral("0"));
             });
+            collectChecks->insert(id, box);      // 按钮 collect / 同组收集时取值用
+            collectGroups->insert(id, group);
+            collectOrder->append(id);
             ++rows;
             continue;
         }
@@ -4643,10 +4693,18 @@ void PluginPage::rebuildConfigPanel(int index)
             QPushButton *btn = new QPushButton(desc, configContainer);
             btn->setFixedHeight(kConfigRowHeight);
             configLayout->addWidget(btn);
-            connect(btn, &QPushButton::clicked, this, [this, index, id]() {
-                // 按钮不带值，传空串；成功后重建面板 —— 插件常常是「刚生成了一张图」
-                // 或「刚改了别的配置」，不重建的话图片框 / 输入框还停在旧值上。
-                applyPluginConfig(index, id, QString(), true);
+            // 点按钮就带上 UI 上的数据：value 永远是「面板内容」的 JSON 对象。
+            //   · 按钮写了 "group"  → 只收**同组**的 input / checkbox
+            //   · 按钮没写 group    → 收**整个面板**（和最早的行为一致）
+            connect(btn, &QPushButton::clicked, this,
+                    [this, index, id, group,
+                     collectInputs, collectChecks, collectGroups, collectOrder]() {
+                // 成功后重建面板 —— 插件常常是「刚生成了一张图」或「刚改了别的配置」，
+                // 不重建的话图片框 / 输入框还停在旧值上。
+                // ⚠ 取值必须在 applyPluginConfig 之前：它成功后会重建面板，把输入框全删掉。
+                const QString value = collectConfigValues(*collectOrder, *collectInputs,
+                                                          *collectChecks, *collectGroups, group);
+                applyPluginConfig(index, id, value, true);
             });
             ++rows;
             continue;
@@ -4738,6 +4796,9 @@ void PluginPage::rebuildConfigPanel(int index)
         connect(edit, &QLineEdit::returnPressed, this, [this, index, id, edit]() {
             applyPluginConfig(index, id, edit->text());
         });
+        collectInputs->insert(id, edit);          // 按钮 collect / 同组收集时取值用
+        collectGroups->insert(id, group);
+        collectOrder->append(id);
 
         configLayout->addWidget(row);
         ++rows;
