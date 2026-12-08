@@ -23,6 +23,7 @@
 - [从源码构建](#从源码构建)
 - [项目结构](#项目结构)
 - [相关链接](#相关链接)
+- [第三方组件](#第三方组件)
 - [许可证](#许可证)
 
 ---
@@ -185,7 +186,28 @@ libs/        第三方源码（LMDB、hnswlib）
 
 - 项目主页：[GitHub](https://github.com/qiancao1/chun_bai_ling) ｜ [Gitee 镜像](https://gitee.com/linglan2/chun-bai-ling-dang)
 - 下载与更新：[Releases](https://github.com/qiancao1/chun_bai_ling/releases)
-- 致谢：[Qt](https://www.qt.io/) · [pybind11](https://github.com/pybind/pybind11) · [LMDB](https://www.symas.com/lmdb) · [hnswlib](https://github.com/nmslib/hnswlib)
+
+## 第三方组件
+
+框架本身是 **LGPL-3.0**，依赖的第三方组件及许可如下（与程序内「关于 → 第三方组件许可」一致）：
+
+| 组件 | 版本 | 许可 | 使用方式 |
+| --- | --- | --- | --- |
+| Qt | 5.15.3 | LGPL-3.0 | 动态链接（Widgets / Network / WebSockets） |
+| OpenSSL | Windows 1.1.1 · Linux 3.0.2 | OpenSSL + SSLeay / Apache-2.0 | 动态链接 |
+| Python | free-threaded，Win 3.14.6 · Linux 3.14.0（官方源码自编） | PSF-2.0（非 copyleft） | 运行库随包分发 |
+| pybind11 | — | BSD-3-Clause | 头文件，随源码 |
+| SQLite | 3.54.1 | Public Domain | 源码 `libs/sqlite/`，静态编译 |
+| LMDB | — | OpenLDAP Public License 2.8 | 源码 `libs/`，随主工程编译 |
+| hnswlib | — | Apache-2.0 | 源码 `libs/`，随主工程编译 |
+| FFmpeg | 基于官方源码裁剪 | LGPL-2.1（非 GPL 构建） | 动态加载，可自行替换 |
+
+几点说明：
+
+- **Qt 与 FFmpeg 走 LGPL**：Qt 为动态链接，FFmpeg 用动态加载（`ffmpeg.dll` 只在需要转码时打开，删掉不影响启动），两者都允许替换库文件后重新使用，源码地址见程序内的许可说明。
+- **Python 运行库随包分发**只是免去用户自行下载编译，未修改 CPython 源码；PSF 许可要求保留的许可全文在发布包 `licenses/LICENSE-Python.txt`。
+- **许可证全文**：发布包 `licenses/` 目录，程序内「关于 → 第三方组件许可」列出同一份内容，含各组件源码地址。
+- 插件作者自带依赖（如自定义 Python 包、Node 模块）由插件自行负责，不属于本框架的许可义务。
 
 ## 许可证
 
@@ -194,4 +216,4 @@ libs/        第三方源码（LMDB、hnswlib）
 
 ---
 
-*最后更新：2026-11*
+*最后更新：2026-12*
