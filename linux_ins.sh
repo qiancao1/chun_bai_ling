@@ -137,8 +137,11 @@ elif [ -x "$APP_DIR/svc/qiancao" ]; then
     info "停止正在运行的后台实例..."
     "$APP_DIR/svc/qiancao" stop > /dev/null 2>&1 || true
 fi
+# ⚠ 别用 `pkill -x qiancao`：管理命令 `svc/qiancao` 的进程名也叫 qiancao，
+# 会连"正在执行 stop 的那个子进程"一起杀掉（用户日志里那句莫名其妙的
+# "Terminated" 就是这么来的）。只按主程序可执行文件的绝对路径匹配。
 if command -v pkill > /dev/null 2>&1; then
-    pkill -x qiancao 2> /dev/null || true
+    pkill -f "^$APP_DIR/qiancao( |\$)" 2> /dev/null || true
     sleep 1
 fi
 [ -f "$APP_DIR/data/config.json" ] && warn "检测到已有配置和数据库，安装只覆盖程序文件，data/ 不受影响"
@@ -278,8 +281,8 @@ if [ -n "$MISSING" ]; then
     fi
 fi
 
-# 上一轮没死干净会占着端口/屏幕，先清
-pkill -x qiancao 2> /dev/null
+# 上一轮没死干净会占着端口/屏幕，先清（按路径匹配，别 pkill -x：管理脚本也叫 qiancao）
+pkill -f "^$HERE/qiancao( |\$)" 2> /dev/null
 pkill -f 'x11vnc' 2> /dev/null
 pkill -f "Xvfb $DISPLAY" 2> /dev/null
 sleep 1
@@ -378,6 +381,13 @@ if [ -d /run/systemd/system ] && command -v systemctl > /dev/null 2>&1; then
     HAS_SYSTEMD=1
 fi
 
+# ⚠ 进程名坑（踩过）：本管理脚本叫 qiancao，主程序也叫 qiancao，/usr/local/bin/qiancao
+# 还就是它的副本 —— `pgrep -x qiancao` 会把脚本自己算成「程序已在运行」（于是 start
+# 直接跳过、永远没有日志），`pkill -x qiancao` 更会把正在执行 stop 的脚本自己杀掉。
+# 一律按主程序的绝对路径匹配。
+APP_BIN="$APP_DIR/qiancao"
+app_pids() { pgrep -f "^$APP_BIN( |\$)" 2> /dev/null || true; }
+
 urls() {
     {
         if [ "$HAS_SYSTEMD" -eq 1 ]; then
@@ -388,13 +398,11 @@ urls() {
     } | grep -oE 'https?://[^ ]*token=[A-Za-z0-9_-]+' | awk '!seen[$0]++' || true
 }
 
-bg_running() {
-    pgrep -x qiancao > /dev/null 2>&1
-}
+bg_running() { [ -n "$(app_pids)" ]; }
 
 bg_start() {
     if bg_running; then
-        echo "已经在运行（pid $(pgrep -x qiancao | tr '\n' ' ')）"
+        echo "已经在运行（pid $(app_pids | tr '\n' ' ')）"
         return 0
     fi
     mkdir -p "$APP_DIR/svc"
@@ -413,18 +421,25 @@ bg_start() {
 
 bg_stop() {
     if [ -f "$PIDFILE" ]; then
-        kill "$(cat "$PIDFILE")" 2> /dev/null || true
+        local p
+        p=$(cat "$PIDFILE" 2> /dev/null || echo "")
+        # 守护是 setsid 起的 → 它的 pid 就是进程组号；对整组发信号才能把
+        # AppRun 后台那个 curl（76MB ffmpeg）一起收掉，否则主程序死了它还在偷跑流量
+        if [ -n "$p" ]; then
+            kill -TERM "-$p" 2> /dev/null || kill -TERM "$p" 2> /dev/null || true
+        fi
         rm -f "$PIDFILE"
     fi
-    pkill -x qiancao 2> /dev/null || true
+    pkill -f "^$APP_BIN( |\$)" 2> /dev/null || true
     pkill -f 'x11vnc' 2> /dev/null || true
     pkill -f 'Xvfb :' 2> /dev/null || true
+    pkill -f 'ffmpeg-linux-x64' 2> /dev/null || true # 后台下载 ffmpeg 的 curl
     # 等它真死透再返回，否则 restart 时新实例会被"已经在运行"挡回去
     local n=0
-    while pgrep -x qiancao > /dev/null 2>&1 && [ "$n" -lt 10 ]; do
+    while [ -n "$(app_pids)" ] && [ "$n" -lt 10 ]; do
         sleep 1
         n=$((n + 1))
-        if [ "$n" -eq 4 ]; then pkill -9 -x qiancao 2> /dev/null || true; fi
+        if [ "$n" -eq 4 ]; then pkill -9 -f "^$APP_BIN( |\$)" 2> /dev/null || true; fi
     done
     echo "已停止"
 }
@@ -434,7 +449,7 @@ case "${1:-status}" in
         if [ "$HAS_SYSTEMD" -eq 1 ]; then
             $SUDO systemctl status "$UNIT" --no-pager -l || true
         elif bg_running; then
-            echo "运行中：pid $(pgrep -x qiancao | tr '\n' ' ')"
+            echo "运行中：pid $(app_pids | tr '\n' ' ')"
         else
             echo "未运行（启动：qiancao start）"
         fi
@@ -511,7 +526,7 @@ case "${1:-status}" in
                 printf '%s\n' "$OUT"
                 exit 0
             fi
-            if pgrep -x qiancao > /dev/null 2>&1; then
+            if [ -n "$(app_pids)" ]; then
                 ALIVE=$((ALIVE + 1))
                 if [ "$ALIVE" -ge 2 ]; then
                     MODE=$(cat "$MODE_FILE" 2> /dev/null || echo "?")
