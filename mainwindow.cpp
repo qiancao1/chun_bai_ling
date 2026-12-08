@@ -83,13 +83,13 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.5.227"
-#define APP_BUILD_NUMBER 227
+#define APP_VERSION_STR "v1.6.5.240"
+#define APP_BUILD_NUMBER 240
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.5.227  (2026-12-08)
-- 其他 更新了关于 以及 版本号
+## v1.6.5.237  (2026-12-08)
+- 其他 更新了关于 以及 版本号 以及linux的 更新按钮
 
 ## v1.6.4.226  (2026-12-04)
 - 优化 生成二维码 使用本地纯算
@@ -2159,17 +2159,36 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet qiancao >
     fi
 fi
 
+# ---------- 0.5 先停守护 ----------
+# 无 systemd 的机器上主程序由 svc/qiancao-supervise.sh 看着（等价 Restart=always）。
+# 只杀主程序的话，它 5 秒后立刻拿「还没被覆盖的旧二进制」再拉一份；等第 6 步覆盖完，
+# 本脚本又起一份 → 最后同时跑着两个进程（旧 inode 的旧版本 + 新版本，还抢同一个端口）。
+# ⚠ 不能 kill 整个进程组：本脚本是主程序 detach 出来的，很可能就在那个组里，会被
+#   一起 SIGTERM（更新半截断掉）。只按守护脚本的路径杀它本身。
+if [ "$SERVICE" = "0" ]; then
+    SPIDFILE="$APP_DIR/svc/supervise.pid"
+    sp=""
+    [ -f "$SPIDFILE" ] && sp=$(cat "$SPIDFILE" 2> /dev/null || echo "")
+    if [ -n "$sp" ] || pgrep -f "$APP_DIR/svc/qiancao-supervise.sh" > /dev/null 2>&1; then
+        log "停掉后台守护（pid ${sp:-未知}）：更新期间不允许自动重启旧版本"
+        [ -n "$sp" ] && kill -TERM "$sp" 2> /dev/null
+        pkill -f "$APP_DIR/svc/qiancao-supervise.sh" 2> /dev/null
+        rm -f "$SPIDFILE"
+        sleep 1
+    fi
+fi
+
 # ---------- 1. 等主程序退出 ----------
 log "等待主程序退出..."
 i=0
 while [ "$i" -lt 40 ]; do
-    pgrep -x "$NAME" >/dev/null 2>&1 || break
+    pgrep -f "^$APP_DIR/$NAME( |\$)" > /dev/null 2>&1 || break
     i=$((i + 1))
     sleep 0.5
 done
-if pgrep -x "$NAME" >/dev/null 2>&1; then
+if pgrep -f "^$APP_DIR/$NAME( |\$)" > /dev/null 2>&1; then
     log "20 秒还没退出，强制结束"
-    pkill -x "$NAME" >/dev/null 2>&1
+    pkill -9 -f "^$APP_DIR/$NAME( |\$)" > /dev/null 2>&1
     sleep 2
 fi
 
@@ -2242,6 +2261,14 @@ if [ ! -f "$SRC/$NAME" ] && [ ! -d "$SRC/webui" ]; then
     rm -rf "$STAGE" "$PKG"
     exit 1
 fi
+# 历史上踩过：1.6.5.229 的「linux」资产其实是 Windows 包，名字带 linux、解压也有 webui，
+# 上面那条校验放过去了，装完主程序压根没换。ELF 头才是真的判据。
+if [ -f "$SRC/$NAME" ] && ! head -c 4 "$SRC/$NAME" | grep -q ELF; then
+    log "包里的 $NAME 不是 Linux 可执行文件（ELF 头）—— 大概是 Windows 包套了 linux 的名字"
+    log "已放弃本次更新，请检查 release 里的 linux 资产"
+    rm -rf "$STAGE" "$PKG"
+    exit 1
+fi
 
 # ---------- 6. 备份 + 用 mv 覆盖 ----------
 [ -f "$APP_DIR/$NAME" ] && cp -f "$APP_DIR/$NAME" "$APP_DIR/$NAME.old" 2>/dev/null
@@ -2268,8 +2295,10 @@ shopt -u dotglob nullglob
 log "覆盖完成，共 $cnt 项"
 
 # ---------- 7. 收尾 ----------
-if [ -f "$APP_DIR/usr/bin/qiancao" ]; then
-    log "把 usr/bin/qiancao 挪到根目录（老包结构）"
+# ⚠ 只有根目录根本没有主程序时才从 usr/bin 挪。包里的 usr/ 属于补全包、第 6 步是
+#   显式跳过的（不覆盖），所以那份是旧版本 —— 无条件 mv 会把刚换上的新版又踩回旧的。
+if [ ! -s "$APP_DIR/$NAME" ] && [ -f "$APP_DIR/usr/bin/qiancao" ]; then
+    log "根目录没有主程序，把 usr/bin/qiancao 挪上来（老包结构）"
     mv -f "$APP_DIR/usr/bin/qiancao" "$APP_DIR/$NAME"
 fi
 chmod +x "$APP_DIR/$NAME" 2>/dev/null
@@ -2292,12 +2321,24 @@ if [ ! -s "$APP_DIR/$NAME" ]; then
 fi
 
 # ---------- 8. 重启 ----------
+# ⚠ 不能在这里直接 systemctl restart：
+#   本脚本是 qiancao 主进程 QProcess::startDetached 出来的，仍然活在 qiancao.service 的
+#   cgroup 里；unit 用 KillMode=control-group，stop 阶段会把本脚本一起 SIGTERM 掉，
+#   restart 的 start 半截就永远执行不到，服务停在 inactive（日志只剩 Stopping/Terminated）。
+#   nohup / setsid 都没用 —— systemd 按 cgroup 杀，不看会话。
+#   所以改成「排队给独立的 transient unit 延迟执行」，本脚本立刻退出，不参与 stop。
 cd "$APP_DIR" 2>/dev/null || true
 if [ "$SERVICE" = "1" ]; then
     if [ "$(id -u)" = "0" ] || [ -n "$SUDO" ]; then
-        log "systemctl restart qiancao"
-        $SUDO systemctl restart qiancao
-        log "systemctl restart 返回码 $?"
+        if command -v systemd-run > /dev/null 2>&1 \
+            && systemd-run --on-active=3 --collect --unit="qiancao-restart-$$" \
+                /bin/systemctl restart qiancao > /dev/null 2>&1; then
+            log "已排队：3 秒后由独立 unit 执行 systemctl restart qiancao"
+        else
+            log "systemd-run 排队失败，退回同步重启"
+            $SUDO systemctl restart qiancao
+            log "systemctl restart 返回码 $?"
+        fi
     else
         log "没有免密 sudo，请手动执行：sudo systemctl restart qiancao"
     fi
@@ -2312,7 +2353,14 @@ start_bg() {
     fi
 }
 
-if [ -x "$APP_DIR/svc/qiancao-run.sh" ]; then
+# 启动前再清一次残留（第 1 步之后若又被谁拉起一个，这里收掉，保证只跑一份）
+pkill -9 -f "^$APP_DIR/$NAME( |\$)" 2> /dev/null || true
+sleep 1
+
+if [ -x "$APP_DIR/svc/qiancao-supervise.sh" ]; then
+    log "重启后台守护（svc/qiancao-supervise.sh，带 5 秒自动重拉）"
+    start_bg "$APP_DIR/svc/qiancao-supervise.sh"
+elif [ -x "$APP_DIR/svc/qiancao-run.sh" ]; then
     log "按 svc/mode 重启（svc/qiancao-run.sh）"
     start_bg "$APP_DIR/svc/qiancao-run.sh"
 elif [ -x "$APP_DIR/AppRun-nogui" ]; then
@@ -2350,6 +2398,27 @@ exit 0
                               QFile::ReadOther | QFile::ExeOther);
 
     // URL 走参数传，不拼进脚本，省得引号/百分号转义踩坑
+    //
+    // ⚠ 关键：脚本必须跑在「不属于 qiancao.service」的 cgroup 里。
+    //   脚本第 0 步就要 `systemctl stop qiancao`，而 unit 是 KillMode=control-group，
+    //   若脚本仍留在服务 cgroup 内（startDetached 只断父子关系、不断 cgroup），
+    //   stop 会把它自己一起 SIGTERM 掉 —— update.log 正好断在
+    //   「检测到 systemd 服务 qiancao」，后面一个字都写不出来，服务停在 inactive。
+    //   systemd-run 起一个 transient unit（落在 system.slice 下），stop 就杀不到它了。
+    //   失败（非 root / 无 polkit / 无 systemd）时退回普通 detach。
+    if (QFile::exists(QStringLiteral("/run/systemd/system"))) {
+        const QString unitName = QStringLiteral("qiancao-updater-%1")
+                                     .arg(QCoreApplication::applicationPid());
+        QStringList srArgs;
+        srArgs << QStringLiteral("--unit=") + unitName
+               << QStringLiteral("--collect")
+               << QStringLiteral("--description=qiancao auto update")
+               << QStringLiteral("/bin/bash")
+               << scriptPath << downloadUrl;
+        if (QProcess::startDetached(QStringLiteral("systemd-run"), srArgs))
+            return QString();
+    }
+
     if (!QProcess::startDetached(QStringLiteral("/bin/bash"), QStringList() << scriptPath << downloadUrl)) {
         QFile::remove(scriptPath);
         return QStringLiteral("无法启动更新脚本（/bin/bash）");

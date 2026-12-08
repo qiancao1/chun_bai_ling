@@ -146,6 +146,17 @@ if command -v pkill > /dev/null 2>&1; then
 fi
 [ -f "$APP_DIR/data/config.json" ] && warn "检测到已有配置和数据库，安装只覆盖程序文件，data/ 不受影响"
 
+# ⚠ 源码目录踩坑（踩过）：APP_DIR 默认 $HOME/qiancao，很多人也把源码 rsync 到同一个
+# 目录编译（$HOME/qiancao/build）。源码树的同步/清理会把 svc/、AppRun、qiancao 删掉，
+# 之后 start 只报 `setsid: failed to execute .../svc/qiancao-supervise.sh: No such file`。
+# 这里只提示，不阻止（有人就愿意原地装）。
+if [ -f "$APP_DIR/build/CMakeCache.txt" ] || [ -f "$APP_DIR/CMakeLists.txt" ]; then
+    warn "注意：$APP_DIR 看起来同时是源码编译目录（有 CMakeLists.txt / build/CMakeCache.txt）"
+    warn "  安装会重新生成 svc/ 并覆盖 AppRun、qiancao；build/ 与源码会保留但混在一起"
+    warn "  以后编译完只替换二进制：cp -f $APP_DIR/build/qiancao $APP_DIR/qiancao && qiancao restart"
+    warn "  想彻底分开：QIANCAO_DIR=$HOME/qiancao-app bash install.sh（装到另一个目录）"
+fi
+
 # ---------- 解压 + 整理 ----------
 info "解压到 $APP_DIR ..."
 mkdir -p "$APP_DIR"
@@ -404,6 +415,16 @@ bg_start() {
     if bg_running; then
         echo "已经在运行（pid $(app_pids | tr '\n' ' ')）"
         return 0
+    fi
+    # 安装目录被源码树盖掉过（典型：rsync 源码到 ~/qiancao，把 svc/ 一起删了）。
+    # 不先判断的话 setsid 只甩一句 "No such file or directory"，看不出是脚本丢了。
+    if [ ! -x "$APP_DIR/svc/qiancao-supervise.sh" ] || [ ! -x "$APP_DIR/svc/qiancao-run.sh" ]; then
+        echo "启动器缺失：$APP_DIR/svc/ 里没有 qiancao-supervise.sh / qiancao-run.sh" >&2
+        echo "  这个目录大概被源码树覆盖了（rsync 把 svc/ 删掉了）。重跑安装脚本即可重建：" >&2
+        echo "    bash /tmp/linux_ins.sh          # 只覆盖程序文件，data/ 不动" >&2
+        echo "  编译新版本后只替换二进制，别用 rsync 覆盖安装目录：" >&2
+        echo "    cp -f $APP_DIR/build/qiancao $APP_DIR/qiancao && qiancao restart" >&2
+        return 1
     fi
     mkdir -p "$APP_DIR/svc"
     : >> "$LOG"

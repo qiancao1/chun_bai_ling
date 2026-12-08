@@ -81,9 +81,34 @@
 
 ### Linux
 
-发布包内附带一个 `.sh` 脚本，复制到服务器上直接执行即可完成部署。
-注意群里面提供 纯白铃-linux-远程桌面.exe 下载 他的专用是 在win显示 linux 窗口 如果你使用webui 可以不下载这个 webui可能不好使 但是基础都有
-群就不放这里了 框架里面的关于有
+一行命令安装，脚本会问你要哪种模式（`1` 有本地桌面 / `2` 无桌面用远程桌面 / `3` 只跑后台用 WebUI）：
+
+```bash
+curl -fsSL https://gitee.com/linglan2/chun-bai-ling-dang/raw/master/linux_ins.sh \
+  | sed 's/\r$//' > linux_ins.sh && bash linux_ins.sh
+```
+
+两个细节都不能省：
+
+- **先落盘再执行，不要写成 `curl ... | bash`**：管道接上后脚本的 stdin 不是终端，`1/2/3` 的询问会被跳过（脚本按非交互处理，直接 auto）。落盘执行才有终端可以选。
+- **`sed 's/\r$//'`**：浏览器另存或某些代理会把换行改成 CRLF，脚本会直接报 `set: pipefail: invalid option`。
+- 非 root 用户会用 `sudo`（提示一次密码）；管理命令装到 `/usr/local/bin/qiancao`，拿不到权限时退到 `~/.local/bin/qiancao`。
+- 回滚 / 指定版本：`SPECIFIC_VERSION=1.6.5.237 bash linux_ins.sh`（数字换成你要的版本）。
+- 只装不启动：`bash linux_ins.sh --no-start`。换目录：`QIANCAO_DIR=/opt/qiancao bash linux_ins.sh`。
+
+装完就能管：
+
+```bash
+qiancao status     # 状态 + 运行模式 + 日志路径
+qiancao log -f     # 实时日志（Ctrl+C 只退出查看，不关程序）
+qiancao url        # WebUI 地址
+qiancao mode vnc   # 切模式：gui / vnc / headless
+```
+
+有 systemd 的机器会注册成服务（开机自启、崩了 5 秒自动重拉）；WSL、容器这类没有 systemd 的环境会自动退化成自带守护进程，区别只是**不随开机启动**，重启机器后手动 `qiancao start`。
+
+> 想在 Windows 上看 Linux 的图形界面：群里的 `纯白铃-linux-远程桌面.exe` 可以直连；只用 WebUI 则不需要它。群号在框架「关于」里。
+
 
 ---
 
