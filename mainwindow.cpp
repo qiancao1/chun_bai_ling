@@ -83,11 +83,14 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.4.226"
-#define APP_BUILD_NUMBER 226
+#define APP_VERSION_STR "v1.6.5.227"
+#define APP_BUILD_NUMBER 227
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.6.5.227  (2026-12-08)
+- 其他 更新了关于 以及 版本号
+
 ## v1.6.4.226  (2026-12-04)
 - 优化 生成二维码 使用本地纯算
 - 增加 插件组件增加图片框
@@ -628,9 +631,30 @@ static QString thirdPartyLicenseHtml()
         "Copyright (c) 2016–2023 The pybind11 authors.<br>"
         "采用 <a href=\"https://opensource.org/licenses/BSD-3-Clause\">BSD 3-Clause License</a><br><br>"
 
+        "<b>Python 3.14（free-threaded 构建，即 3.14t）</b>（动态链接，运行库随包分发："
+        "Windows 为 python.org 官方 <b>3.14.6</b> 原版 <code>python314t.dll</code> 与标准库 "
+        "<code>Lib/</code>；Linux 为用官方 <b>3.14.0</b> 源码自行编译的 "
+        "<code>libpython3.14t.so.1.0</code> 与标准库。"
+        "两者均未修改 Python 自身源码，随包提供只是免去用户自行下载编译）<br>"
+        "Copyright (c) 2001 Python Software Foundation; All Rights Reserved.<br>"
+        "采用 <a href=\"https://docs.python.org/3.14/license.html\">PSF License Agreement, "
+        "Version 2</a>（宽松许可，非 copyleft；与 GPL 兼容）<br>"
+        "• PSF 许可义务：以二进制形式分发时须完整保留 PSF 的版权声明与许可全文"
+        "（发布包内 <code>licenses/LICENSE-Python.txt</code>）。<br>"
+        "• 该运行库自身还内含 OpenSSL 3、zlib、libffi、SQLite、Tcl/Tk 等组件，"
+        "各自的许可证同样收录在上述 LICENSE 文件中。<br>"
+        "Python 源代码：<a href=\"https://www.python.org/downloads/source/\">"
+        "https://www.python.org/downloads/source/</a><br><br>"
+
         "<b>LMDB (Lightning Memory-Mapped Database)</b><br>"
         "Copyright (c) 2011–2021, Howard Chu, Symas Corp.<br>"
         "采用 <a href=\"https://www.openldap.org/software/release/license.html\">OpenLDAP Public License</a>（Version 2.8）<br><br>"
+
+        "<b>SQLite 3.54.1</b>（静态编译，源码位于 <code>libs/sqlite/</code>）<br>"
+        "作者 D. Richard Hipp 及 SQLite 贡献者，已捐赠至公有领域（Public Domain）。<br>"
+        "采用 <a href=\"https://www.sqlite.org/copyright.html\">Public Domain</a>"
+        "（无任何使用限制，可自由复制、修改、分发，无需保留版权声明）<br>"
+        "SQLite 源代码：<a href=\"https://www.sqlite.org/download.html\">https://www.sqlite.org/download.html</a><br><br>"
 
         "<b>hnswlib</b><br>"
         "Copyright (c) 2016 Yury Malkov and contributors.<br>"
