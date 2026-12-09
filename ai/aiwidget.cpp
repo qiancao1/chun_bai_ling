@@ -2789,16 +2789,33 @@ QString AiWidget::ptJoinArgs(const QString &argsJson)
 
 // flushPendingMessages 拼的 ev 里 user 可能等于 groupId（群不开「群个人」时 openid 就是群号），
 // 插件要的是真正的发送人 → 按 msgid 里的日志下标把那条入站消息读回来补上。
+// ⚠ user_int（帧里给插件的 user_id）也得补：那种空 ev 从来没给它赋过值，恒为 0，
+//    插件按 user_id 认人时会把所有人都当成同一个「0 号用户」。
 void AiWidget::ptFillSender(MessageEvent &ev)
 {
+    // ---- 1) 日志回读真实发送人（读不到不算失败，下面照样补 user_int）----
     const int baseSeq = splitWrappedMsgId(ev.msgId, ev.type).first;
-    if (baseSeq <= 0) return;
-    LogDB *ldb = g_logdb[mapTypeToTabIndex(ev.type)].get();
-    if (!ldb) return;
-    Message m;
-    if (ldb->readLog(QString::number(ev.appid), ev.groupId, static_cast<uint64_t>(baseSeq), m)) {
-        if (!m.user.isEmpty()) ev.user = m.user;
-        if (!m.name.isEmpty()) ev.nickname = m.name;
+    if (baseSeq > 0) {
+        if (LogDB *ldb = g_logdb[mapTypeToTabIndex(ev.type)].get()) {
+            Message m;
+            if (ldb->readLog(QString::number(ev.appid), ev.groupId,
+                             static_cast<uint64_t>(baseSeq), m)) {
+                if (!m.user.isEmpty()) ev.user = m.user;
+                if (!m.name.isEmpty()) ev.nickname = m.name;
+            }
+        }
+    }
+
+    // ---- 2) openid → 框架内部数字 id ----
+    //   用 value() 而不是 operator[]：后者查不到会往 g_botdb 里插一个 nullptr。
+    //   name 传空串 → getOrUpdateUser 走「缓存/库里回填昵称」分支，纯读不写（也不发网络请求）；
+    //   传非空反而会被当成「新昵称」去更新库，这里不要。
+    if (ev.user_int <= 0 && !ev.user.isEmpty()) {
+        if (BotDB *bdb = g_botdb.value(ev.appid, nullptr)) {
+            QString nick;
+            const uint32_t sid = bdb->getOrUpdateUser(ev.user, nick);
+            if (sid > 0) ev.user_int = static_cast<int>(sid);
+        }
     }
 }
 

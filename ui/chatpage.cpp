@@ -34,6 +34,9 @@
 #include <QMetaObject>
 #include <QDateTime>
 #include <QInputDialog>
+#include <QDialog>
+#include <QFormLayout>
+#include <QLineEdit>
 #include <QDesktopServices>
 #include <QUrl>
 #include <QThreadPool>
@@ -48,7 +51,7 @@
 #include <QSignalBlocker>
 
 // ---------- 会话列表左侧那排模式按钮的图标（纯代码画，不依赖图片资源） ----------
-// kind: 0 全量 / 1 群聊 / 2 私聊 / 3 频道 / 4 频道私聊 / 5 最近
+// kind: 0 全量 / 1 群聊 / 2 私聊 / 3 频道 / 4 频道私聊 / 5 最近 / 6 新建聊天
 static QPixmap chatModePixmap(int kind, const QColor &color)
 {
     QPixmap pm(40, 40);
@@ -104,6 +107,12 @@ static QPixmap chatModePixmap(int kind, const QColor &color)
         horn.closeSubpath();
         p.drawPath(horn);
         p.drawEllipse(QPointF(14.6, 12.6), 2.0, 2.0);
+        break;
+    }
+    case 6: {                          // 新建聊天：圈 + 加号
+        p.drawEllipse(QPointF(10.0, 10.0), 6.6, 6.6);
+        p.drawLine(QPointF(6.8, 10.0), QPointF(13.2, 10.0));
+        p.drawLine(QPointF(10.0, 6.8), QPointF(10.0, 13.2));
         break;
     }
     default:                           // 最近：时钟
@@ -1520,6 +1529,16 @@ void ChatPage::initUI()
     modeColLayout->addWidget(btnChannelChat);
     modeColLayout->addWidget(btnChannelPrivate);
     modeColLayout->addWidget(btnRecentChat);
+    // 「最近」下面的加号 → 新建聊天（非 checkable，不参与模式切换）
+    btnNewChat = new QPushButton;
+    btnNewChat->setCursor(Qt::PointingHandCursor);
+    btnNewChat->setFixedSize(34, 34);
+    btnNewChat->setIconSize(QSize(18, 18));
+    btnNewChat->setObjectName("modeIconButton");
+    btnNewChat->setFocusPolicy(Qt::NoFocus);
+    btnNewChat->setToolTip("新建聊天");
+    btnNewChat->setIcon(chatModeIcon(6, QColor("#8A94A6")));
+    modeColLayout->addWidget(btnNewChat);
     modeColLayout->addStretch();                // 底部留白，图标贴着顶部
 
     leftLayout->addWidget(modeColumn);
@@ -1679,6 +1698,7 @@ void ChatPage::initUI()
         btnsetChecked();
         btnRecentChat->setChecked(true);
     });
+    connect(btnNewChat, &QPushButton::clicked, this, &ChatPage::showNewChatDialog);
 
     // 将原来的 &QListWidget::itemClicked 改为 QAbstractItemView::clicked
     connect(contactList, &QAbstractItemView::clicked, this, &ChatPage::onContactItemClicked);
@@ -2645,6 +2665,214 @@ void ChatPage::onChannelPrivateClicked()
     isGroupMode = 4;
     btnsetChecked();
     btnChannelPrivate->setChecked(true);
+}
+
+// ===================== 新建聊天 =====================
+// 左边那列「最近」下面的加号：手填 机器人 / 类型 / id，
+// 创建后写进 data/最近对话.hash → 切到「最近」→ 列表里选中并打开这个会话。
+// 类型编号 == 发送接口 get_url() 的 type（也是最近列表里存的那份）：
+//   0 群聊 / 1 频道 / 2 私聊 / 3 频道私聊
+void ChatPage::showNewChatDialog()
+{
+    if (m_accounts.isEmpty()) {
+        QMessageBox::information(this, "新建聊天", "还没有可用的机器人账号，请先登录一个机器人。");
+        return;
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("新建聊天");
+    dlg.setModal(true);
+    dlg.setMinimumWidth(400);
+
+    ThemeColors::applyTo(&dlg, QString::fromUtf8(R"(
+        QDialog {
+            background: #F7EFE5;
+        }
+        QLabel {
+            background: transparent;
+            color: #344054;
+            font-size: 13px;
+        }
+        QLabel#newChatHint {
+            color: #8A94A6;
+            font-size: 12px;
+        }
+        QComboBox, QLineEdit {
+            background: #FFFCF8;
+            border: 1px solid #E6D4C0;
+            border-radius: 8px;
+            padding: 6px 9px;
+            min-height: 20px;
+            color: #17202A;
+        }
+        QComboBox:focus, QLineEdit:focus {
+            border: 1px solid #FFB066;
+            background: #FFFFFF;
+        }
+        QComboBox::drop-down {
+            border: none;
+            width: 18px;
+        }
+        QComboBox QAbstractItemView {
+            background: #FFFFFF;
+            border: 1px solid #E6D4C0;
+            outline: none;
+            selection-background-color: #FFF0DE;
+            selection-color: #17202A;
+        }
+        QPushButton#newChatOk {
+            background: #FF7F32;
+            color: #FFFFFF;
+            border: none;
+            border-radius: 8px;
+            padding: 7px 20px;
+            font-weight: 700;
+        }
+        QPushButton#newChatOk:hover {
+            background: #FF9552;
+        }
+        QPushButton#newChatCancel {
+            background: #FFF9F2;
+            color: #344054;
+            border: 1px solid #E6D4C0;
+            border-radius: 8px;
+            padding: 7px 20px;
+        }
+        QPushButton#newChatCancel:hover {
+            background: #FFF0DE;
+        }
+    )"));
+
+    QVBoxLayout *lay = new QVBoxLayout(&dlg);
+    lay->setContentsMargins(18, 16, 18, 14);
+    lay->setSpacing(12);
+
+    QFormLayout *form = new QFormLayout;
+    form->setContentsMargins(0, 0, 0, 0);
+    form->setHorizontalSpacing(10);
+    form->setVerticalSpacing(10);
+    form->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
+
+    // 机器人：把已登录的账号都列出来；当前若按某个机器人筛选，默认就选它
+    QComboBox *comboBot = new QComboBox(&dlg);
+    for (const auto &acc : std::as_const(m_accounts)) {
+        if (!acc) continue;
+        const QString nick = acc->nickname.isEmpty() ? acc->appid : acc->nickname;
+        comboBot->addItem(QString("%1 (%2)").arg(nick).arg(acc->appid_int), acc->appid_int);
+        if (m_currentBotIndex >= 0 && m_currentBotIndex < m_accounts.size()
+            && m_accounts[m_currentBotIndex] == acc) {
+            comboBot->setCurrentIndex(comboBot->count() - 1);
+        }
+    }
+
+    QComboBox *comboType = new QComboBox(&dlg);
+    comboType->addItem("群聊", 0);
+    comboType->addItem("频道", 1);
+    comboType->addItem("私聊", 2);
+    comboType->addItem("频道私聊", 3);
+
+    QLabel *labelId = new QLabel("群 id", &dlg);
+    QLineEdit *editId = new QLineEdit(&dlg);
+
+    form->addRow("机器人", comboBot);
+    form->addRow("类型", comboType);
+    form->addRow(labelId, editId);
+    lay->addLayout(form);
+
+    // id 的提示跟着类型走
+    auto syncIdHint = [editId, labelId](int idx) {
+        switch (idx) {
+        case 0:  labelId->setText("群 id");        editId->setPlaceholderText("群 openid");        break;
+        case 1:  labelId->setText("频道 id");      editId->setPlaceholderText("频道 id");          break;
+        case 2:  labelId->setText("好友 id");      editId->setPlaceholderText("好友 openid");      break;
+        default: labelId->setText("频道私聊 id");  editId->setPlaceholderText("频道私聊 openid");  break;
+        }
+    };
+    connect(comboType, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, syncIdHint);
+    syncIdHint(comboType->currentIndex());
+
+    QLabel *hint = new QLabel("创建后会自动跳到「最近」并打开这个会话。", &dlg);
+    hint->setObjectName("newChatHint");
+    lay->addWidget(hint);
+
+    QPushButton *btnCancel = new QPushButton("取消", &dlg);
+    btnCancel->setObjectName("newChatCancel");
+    QPushButton *btnOk = new QPushButton("创建", &dlg);
+    btnOk->setObjectName("newChatOk");
+    btnOk->setDefault(true);
+
+    QHBoxLayout *btnRow = new QHBoxLayout;
+    btnRow->addStretch();
+    btnRow->addWidget(btnCancel);
+    btnRow->addWidget(btnOk);
+    lay->addLayout(btnRow);
+
+    int pickedAppid = 0;
+    int pickedType  = 0;
+    QString pickedId;
+    bool created = false;
+
+    connect(btnCancel, &QPushButton::clicked, &dlg, &QDialog::reject);
+    connect(btnOk, &QPushButton::clicked, &dlg, [&]() {
+        const QString id = editId->text().trimmed();
+        if (id.isEmpty()) {
+            QMessageBox::warning(&dlg, "新建聊天", "请填写会话 id");
+            editId->setFocus();
+            return;
+        }
+        if (comboBot->currentIndex() < 0) {
+            QMessageBox::warning(&dlg, "新建聊天", "请选择机器人");
+            return;
+        }
+        pickedAppid = comboBot->currentData().toInt();
+        pickedType  = comboType->currentData().toInt();
+        pickedId    = id;
+        created     = true;
+        dlg.accept();
+    });
+
+    if (dlg.exec() != QDialog::Accepted || !created) return;
+
+    // 1) 写进「最近」（值 = appid << 32 | 类型，和列表/发送用的是同一份编码）
+    {
+        最近对话.insert(pickedId, mergeToId(pickedAppid, pickedType));
+        QFile file("data/最近对话.hash");
+        if (file.open(QIODevice::WriteOnly)) {
+            QDataStream out(&file);
+            out.setVersion(QDataStream::Qt_5_15);
+            out << 最近对话;
+            file.close();
+        }
+    }
+
+    // 2) 跳到「最近」并重建列表
+    isGroupMode = 5;
+    btnsetChecked();
+    btnRecentChat->setChecked(true);
+
+    // 3) 在列表里把这条选中（列表按 appid 分组排过序，所以按 appid + id 找）
+    for (int r = 0; r < m_model->rowCount(); ++r) {
+        const QModelIndex idx = m_model->index(r, 0);
+        if (idx.data(Qt::UserRole).toInt() == pickedAppid
+            && idx.data(Qt::UserRole + 1).toString() == pickedId) {
+            contactList->setCurrentIndex(idx);
+            contactList->scrollTo(idx);
+            break;
+        }
+    }
+
+    // 4) 打开这个会话（「最近」模式下 loadChatHistory 用 type+1 当下标，和点击列表项一致）
+    //    m_msgid 交给 loadChatHistory 自己从历史里取（最近一条收到的消息），不要手填 ——
+    //    新会话根本没有可被动回复的消息，填错反而让整条发送被平台判为非法 msg_id
+    onContactItemClicked2(pickedAppid, pickedId, pickedType);
+
+    // 5) 当前按别的机器人筛选时，这条会被列表过滤掉 → 提一句，免得以为没创建成功
+    if (m_currentBotIndex >= 0 && m_currentBotIndex < m_accounts.size()
+        && m_accounts[m_currentBotIndex]
+        && m_accounts[m_currentBotIndex]->appid_int != pickedAppid) {
+        QMessageBox::information(this, "新建聊天",
+            "会话已加入「最近」，但当前列表按机器人筛选，切换到对应机器人才能看到它。");
+    }
 }
 
 

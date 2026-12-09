@@ -479,14 +479,30 @@ public:
     //      1  = 已投递，但这个插件/这条入口**没有返回值**（JS / 32 位易语言 / 老式原生库）
     //           → 调用方应等「发送拦截」（global.h 的 toolGateWait）
     //     -1  = 失败（err 已填）
+    //   wholeText = true 时把 argsText 当**用户会打的整句**，原样塞进 ev.msg（不剥命令词、
+    //              也不在前面补命令词）—— 给「测一下这句」用；默认 false 是 AI 传「参数」的老口径。
     int invokeToolCommand(const QString &pluginId, const QString &pluginName,
                           int matchType, const QString &key, const QString &argsText,
-                          MessageEvent &ev, QString &outText, QString &err);
+                          MessageEvent &ev, QString &outText, QString &err,
+                          bool wholeText = false);
 
     // 该指令在某机器人下**实际生效**的命令词（界面上改过名 = 新名，没改 = 注册原名）。
     // 插件不存在 / 找不到这条规则时原样返回 key。
     QString effectiveCommandWord(const QString &pluginId, const QString &pluginName,
                                  int matchType, const QString &key, int appid) const;
+
+    // ==================== AI 工具：「测一下这句指令」====================
+    // 只把一条**用户会打的正文**派发给**一个**插件（不动别的插件、不碰商店这类框架指令），
+    // 供 AI 生成插件页的 testplugin 工具用。
+    // 内部先按该插件的规则表匹配一次（与 dispatch_message 同一套 matchRule / matchRule2 / matchRule3，
+    // 含「按机器人」的改名与禁用覆盖），命中后转调 invokeToolCommand 真跑那一条 ——
+    // 所以 Python / 原生库 / 32 位 / JS 四种类型都能测，返回值语义与 invokeToolCommand 完全一致。
+    //   index  已载入插件的下标（findPluginIndex / findPluginIndexByIdentity 的返回值）
+    //   ev     调用方持有的事件副本；ev.msg = 用户会打的整句，ev.msgId 由调用方包好（供发送拦截）
+    //   outText 同步返回值（语义同 invokeToolCommand）
+    // 返回 0 = outText 可用；1 = 已投递但没有同步返回值（应等发送拦截）；
+    //     -1 = 失败（err 已填，含「这段正文没命中任何指令」）
+    int invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err);
 
     bool handleAdRewardEvent(MessageEvent &msg);
 

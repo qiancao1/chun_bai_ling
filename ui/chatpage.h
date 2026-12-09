@@ -215,6 +215,8 @@ private slots:
     void onSendFile();
     void showMessageContextMenu(const QPoint &pos);
     void showContactListContextMenu(const QPoint &pos);
+    // 「最近」下面的加号 → 弹窗手填 机器人 / 类型 / id / msgid，创建后写进「最近」并打开
+    void showNewChatDialog();
     // 消息列表滚到顶 → 往上加载更早的聊天记录
     void onMessageScrollChanged(int value);
 
@@ -239,6 +241,7 @@ private:
     int getmsgtype();
     void onSendmsg(QString &text);
     QPushButton *btnGroupChat, *btnPrivateChat , *btnChat,*btnChannelChat,*btnChannelPrivate,*btnRecentChat;
+    QPushButton *btnNewChat = nullptr;   // 「最近」下面那个加号：新建聊天
 
     QListView *msgListView;
     MessageListModel *msgModel;

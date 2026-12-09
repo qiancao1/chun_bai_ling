@@ -1,10 +1,13 @@
 #ifndef APPWINDOW_H
 #define APPWINDOW_H
 
-#include <QMainWindow>
+#include <QWidget>
 #include <QLabel>
-#include <QTreeView>          // 改用 QTreeView
-#include <QFileSystemModel>   // 新增文件系统模型
+#include <QListWidget>
+#include <QTreeWidget>
+#include <QSet>
+#include <QScrollArea>
+#include <QVBoxLayout>
 #include <QPushButton>
 #include <qcheckbox.h>
 #include <qjsonarray.h>
@@ -15,6 +18,9 @@
 #include <QSyntaxHighlighter>
 #include <qplaintextedit.h>
 #include <QThread>            // m_execThread 需要完整类型（QThread::create/start）
+
+class FlowLayout;
+class QSplitter;
 
 
 class PythonHighlighter : public QSyntaxHighlighter
@@ -119,7 +125,7 @@ protected:
 private:
     CodeEditor *codeEditor;
 };
-class AppWindow : public QMainWindow
+class AppWindow : public QWidget
 {
     Q_OBJECT
 public:
@@ -130,18 +136,19 @@ public:
 
     void setModels();
 
-    QTextEdit *chatTextEdit;   // 替代原 chatListView
-    //QListWidget *chatList;
-
 signals:
 
     void modelChanged(const QString &modelName);    // 模型选择改变时触发
 
+protected:
+    void resizeEvent(QResizeEvent *e) override;    // 路径太长时按宽度省略中间
+
 private slots:
     void openFolder();
-    void onFileClicked(const QModelIndex &index);  // 参数改成 QModelIndex
     void onSendMessage(const QString &text);
-    void saveCurrentFile();
+    void onNewSession();                                    // 左栏「＋ 新建」（输文件夹名建插件）
+    void newChat();                                         // 左栏「＋ 新对话」：同插件目录开一条新会话，旧记录留着
+    void onHistoryClicked(QTreeWidgetItem *item, int column);  // 左栏「历史」：目录行=展开/收起，会话行=打开
 
 private:
     enum class MessageType {
@@ -159,27 +166,103 @@ private:
     void removeimg();
     QJsonObject climg(const QString &text);
     QString tools_fun(const QString &tool_name, const QString &args, const QString &model);
+    // p3 = 尺寸，可空；接受 1024x1024 / 16:9 / 竖图 这类写法
+    // p4 = 参考图，可空；逗号分隔多张（相对插件目录 / 绝对路径 / http 链接），给了就是图生图改图
+    QString drawImageTool(const QString &prompt, const QString &fileName,
+                          const QString &size = QString(),
+                          const QString &refImage = QString());   // draw_image 工具实现
+    // 工作笔记（AI笔记.md）：清空上下文后靠它接上进度
+    QString readNoteForPrompt(int maxChars) const;   // 系统提示里带的那段（太长只带尾部）
+    QString buildSystemPrompt();                     // g_system + 文件目录 + 笔记
     QJsonArray m_fun;
-    QLabel *pathLabel;
+    QLabel *pathLabel = nullptr;
     QString m_dir;
-    QTreeView *fileTree;          // 换成树形视图
-    QFileSystemModel *fileModel;  // 文件系统模型
-    CodeEditor *codeEditor;
-    QCheckBox *nosh;
-    QString lastSelectedFile;
+    QCheckBox *nosh = nullptr;
     QJsonObject sxw;
     int model_index=0;
     bool m_run=false;
     bool qxzd=false;
+    bool m_drawing = false;        // 正在等画图接口：此时「发送」按钮临时当「中断」用
+    bool m_drawCancel = false;     // 用户取消画图（只影响这一次等待，不动 qxzd）
     void clearChat();
     QThread* m_execThread = nullptr;
-    QTextEdit *messageInput;
-    QPushButton *sendimg,*sendBtn,*sendBtn2;
-    QPushButton *clearBtn;
-    QComboBox *modelCombo;   // 新增模型下拉框
-    QString currentFilePath;
+    QTextEdit *messageInput = nullptr;
+    bool       m_inputHasImage = false;      // 输入框里插过图片：没有就不用 toHtml() 序列化整篇
+
+    // 流式节流：深度思考一次能吐几万字，每个 chunk 都 setText 会让 QLabel 整段重排
+    QString  m_liveText;                     // 这个块已收到的完整文本
+    QString  m_livePending;                  // 还没刷到界面的增量
+    QTimer  *m_liveTimer = nullptr;
+    void appendLiveChunk(const QString &chunk);
+    void flushLiveChunk();
+    QPushButton *sendimg = nullptr, *sendBtn = nullptr;
+    QPushButton *clearBtn = nullptr;
+    QComboBox *modelCombo = nullptr;   // 对话模型（左栏底部）
+    QComboBox *drawModelCombo = nullptr;   // 画图模型（左栏底部，draw_image 工具用）
     QString addmsg;
     QString liu_text;
+
+    // ── 新版界面（左：模板+历史；右：动作标签流） ──
+    QScrollArea *m_scroll = nullptr;        // 右栏滚动区
+    QWidget     *m_streamHost = nullptr;    // 事件流宿主（放在 m_scroll 里）
+    QVBoxLayout *m_streamLayout = nullptr;  // 事件流的垂直布局
+    QWidget     *m_chipRow = nullptr;       // 当前这一行 chip 容器（自动换行）
+    FlowLayout  *m_chipFlow = nullptr;      // 上面那行的流式布局
+    QLabel      *m_liveLabel = nullptr;     // 流式输出时正在增长的正文标签
+    QString      m_liveKind;                // "reason" / "content" / "tool"
+    QTreeWidget *m_histList = nullptr;      // 左栏「历史」：按插件目录分组的会话树
+    QSet<QString> m_histExpanded;           // 用户手动展开的目录组（重建树时保持，不然一点就收缩）
+    bool          m_histInited = false;     // 展开状态是否已有用户意图（false = 还没建过，用默认策略）
+    QLabel      *m_statusLabel = nullptr;   // 底部状态（tokens）
+    QString      m_sessionId;               // 当前会话 id（历史文件名，不含扩展名）
+    QString      m_sessionTitle;
+    void buildLeftPanel(QSplitter *splitter);
+    void buildRightPanel(QSplitter *splitter);
+    void applyStyle();
+    void updatePathLabel();                                      // 路径按可用宽度省略中间
+    void updateTokenStatus();                                    // 底部「输入/补全/缓存」常显（启动、切会话、跑完都刷）
+    void updateSendBtn();                                        // 发送按钮文字随状态变：跑着且输入框空 = 中断
+    void renderMessages();                                       // sxw["messages"] → 动作流
+
+    void clearStream();                                          // 清空右栏
+    QWidget *newEventBox(const QString &headText);               // 起一个「标题+正文」块，m_liveLabel 指向正文
+    void addTextEvent(MessageType type, const QString &text);     // 正文/思考/用户
+    void beginChipRow();                                         // 起一行新的 chip
+    void addToolChip(const QString &name, const QString &args, const QString &result);
+    static QString chipTextFor(const QString &name, const QString &args);   // 工具名+参数 → chip 文案
+    void showDetailDialog(const QString &title, const QString &html);
+
+    // 这一轮工具调用产生的行级改动：tools_fun 里填好，addToolChip 取走后清空
+    QString m_diffHtml;
+    QString m_diffStat;
+    static void buildLineDiff(const QString &oldText, const QString &newText,
+                              QString *html, QString *stat);
+    void scrollToBottom();
+
+    void reloadHistory();                                        // 重新扫历史会话列表
+    void selectSessionInTree(const QString &id);                 // 只改选中项，不重建树（点会话不闪）
+    void onHistContextMenu(const QPoint &pos);                   // 左栏会话树右键菜单
+    void deleteSessionFiles(const QStringList &files);           // 会话移到 _trash（不物理删，可回退）
+    void renameSessionFile(const QString &file);                 // 改会话标题
+    void saveSession();                                          // 把 sxw 落到 data/ai_sessions/<id>.json
+    void openSession(const QString &file);                       // 载入某个历史会话
+    static QString sessionsDir();
+    void rememberSessionId(const QString &dir, const QString &id);   // 记住「这个插件上次写到哪个会话文件」
+    QString sessionIdForDir(const QString &dir);                     // 取回来（重启后接着写同一份，别新建副本）
+
+    QString mdToHtml(const QString &md) const;                   // 极简 markdown → 富文本
+    QString inlineImages(const QString &html) const;             // ![alt](路径) → 真的 <img>
+    QString inlineChips(const QString &html) const;              // [文字]() → 可点的指令芯片
+    void insertToChatInput(const QString &text);                 // 把文字填进底部输入框
+    // 图片交互：双击放大、点图放大、右键菜单（打开图片目录 / 插件目录）
+    void attachRichLabel(QLabel *l);                             // 给消息标签挂链接/双击/右键
+    void showImagePreview(const QString &src);                   // 弹窗看大图（可切适应/实际大小）
+    static QStringList imgHrefsIn(const QString &html);          // 从富文本里抠出 img: 链接
+    // 在 GUI 线程里做同步 POST，但**不冻结界面**（后台线程 + 局部事件循环）。
+    // 用户中断时立刻返回空，请求丢到后台跑完，不卡着窗口。
+    QByteArray postWaitUi(const QString &url, const QString &key,
+                          const QJsonObject &body, int timeoutMs);
+
     struct StreamSession {
         QString model;
         std::function<void(const QString&)> callback;
@@ -214,7 +297,7 @@ private:
     int m_completion_tokens3=0; //补全
     int m_prompt_tokens3=0; //提示词
     int m_prompt_tokens_details3=0; //命中缓存
-    void scrollToBottom();
+    QString m_lastUsageRaw;      // 接口最近一次原样返回的 usage（状态条 tooltip 用，排查缓存字段名）
     void onScrollChanged(int value);
     bool m_programScroll= false;
     bool zdgd=true;
@@ -233,13 +316,12 @@ private:
     void appendReasoningChunk(StreamSession *s, const QString &chunk);
     void appendContentChunk(StreamSession *s, const QString &chunk);
     void appendToolCallChunk(StreamSession *s, const QString &info);
+    void finalizeLiveBlock();                                    // 流式块收尾转富文本
+    void collapseReasonBlock(QLabel *body, const QString &full);  // 思考收尾：折叠成一行标题条，点开再看
 
     void finishStreamSession(StreamSession *s, bool success);
-    void finalizeStreamCard(StreamSession *s);
     void Ai_posts_stream(const QString &model,std::function<void(const QString&)> callback);
     void onSendMessage_stream(const QString &text);
-    QString buildMessageHtml(const QString &text, MessageType type);
-    QString buildMessageHtml2(const QString &text, MessageType type, const QString &toolname);
 };
 
 #endif // APPWINDOW_H

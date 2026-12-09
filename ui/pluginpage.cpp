@@ -980,6 +980,7 @@ void PluginPage::setupUi()
 
     connect(ai_c_j, &QPushButton::clicked,this, [this]() {
         auto *w = new AppWindow();
+        w->setWindowFlag(Qt::Window);       // AppWindow 现在是普通 QWidget 页面，单独开的时候要显式当窗口
         w->setAttribute(Qt::WA_DeleteOnClose);
         w->show();
     });
@@ -1020,6 +1021,7 @@ void PluginPage::setupUi()
             return;
         }
         auto *w = new AppWindow(m_pluginList[currentSelected_index].path);
+        w->setWindowFlag(Qt::Window);
         w->setAttribute(Qt::WA_DeleteOnClose);
         w->show();
     });
@@ -3215,7 +3217,8 @@ QString PluginPage::effectiveCommandWord(const QString &pluginId, const QString 
 
 int PluginPage::invokeToolCommand(const QString &pluginId, const QString &pluginName,
                                   int matchType, const QString &key, const QString &argsText,
-                                  MessageEvent &ev, QString &outText, QString &err)
+                                  MessageEvent &ev, QString &outText, QString &err,
+                                  bool wholeText)
 {
     outText.clear();
     err.clear();
@@ -3239,28 +3242,34 @@ int PluginPage::invokeToolCommand(const QString &pluginId, const QString &plugin
                                || matchType == static_cast<int>(MatchType::event));
 
     QString body = argsText.trimmed();
-    if (!keyIsPattern) {
-        auto stripCmd = [&body](const QString &w) -> bool {
-            if (w.isEmpty()) return false;
-            if (body.compare(w, Qt::CaseInsensitive) == 0) { body.clear(); return true; }
-            if (body.startsWith(w + QLatin1Char(' '), Qt::CaseInsensitive)) {
-                body = body.mid(w.size() + 1).trimmed();
-                return true;
-            }
-            // 中文常不打空格（「唱歌晴天」）：只有命令词 >= 2 字才这么剥，
-            // 免得单字命令词（如「点」）把「点歌 晴天」吃成「歌 晴天」。
-            if (w.size() >= 2 && body.startsWith(w, Qt::CaseInsensitive)) {
-                body = body.mid(w.size()).trimmed();
-                return true;
-            }
-            return false;
-        };
-        if (!stripCmd(effCmd) && effCmd != key.trimmed())
-            stripCmd(key.trimmed());        // 插件改过名时，AI 也可能用原始指令名
-    }
+    if (wholeText) {
+        // 调用方给的就是「用户会打的整句」：一个字都别动。
+        // 否则「包含 / 结尾是」这类指令会被拼成「指令 指令+正文」（命令词压根不在开头，剥不掉）。
+        ev.msg = argsText;
+    } else {
+        if (!keyIsPattern) {
+            auto stripCmd = [&body](const QString &w) -> bool {
+                if (w.isEmpty()) return false;
+                if (body.compare(w, Qt::CaseInsensitive) == 0) { body.clear(); return true; }
+                if (body.startsWith(w + QLatin1Char(' '), Qt::CaseInsensitive)) {
+                    body = body.mid(w.size() + 1).trimmed();
+                    return true;
+                }
+                // 中文常不打空格（「唱歌晴天」）：只有命令词 >= 2 字才这么剥，
+                // 免得单字命令词（如「点」）把「点歌 晴天」吃成「歌 晴天」。
+                if (w.size() >= 2 && body.startsWith(w, Qt::CaseInsensitive)) {
+                    body = body.mid(w.size()).trimmed();
+                    return true;
+                }
+                return false;
+            };
+            if (!stripCmd(effCmd) && effCmd != key.trimmed())
+                stripCmd(key.trimmed());        // 插件改过名时，AI 也可能用原始指令名
+        }
 
-    ev.msg = keyIsPattern ? body
-                          : (body.isEmpty() ? effCmd : (effCmd + QLatin1Char(' ') + body));
+        ev.msg = keyIsPattern ? body
+                              : (body.isEmpty() ? effCmd : (effCmd + QLatin1Char(' ') + body));
+    }
 
     // ---------- Python ----------
     if (p.type == 0) {
@@ -3374,6 +3383,79 @@ int PluginPage::invokeToolCommand(const QString &pluginId, const QString &plugin
 
     err = QString("不支持的插件类型：%1").arg(p.type);
     return -1;
+}
+
+// ==================== AI 工具：「测一下这句指令」====================
+// 和上面的 invokeToolCommand 是一对：那个是「我知道要调哪一条」，这个是「我只会说一句话」。
+// 先用插件自己的规则把这句正文匹配成一条指令（matchRule 系列与 dispatch_message 完全一致，
+// 含「按机器人」的改名 / 禁用 / 权限覆盖），再把 (匹配方式 + 注册原指令 + 整句正文) 交给
+// invokeToolCommand 真跑 —— 两条路径的返回值口径因此完全一样。
+int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err)
+{
+    outText.clear();
+    err.clear();
+
+    if (index < 0 || index >= m_pluginList.size()) { err = "插件未加载（可能已卸载或被重载）"; return -1; }
+    PluginInfo &p = m_pluginList[index];
+    if (!p.enabled)                 { err = "插件已停用"; return -1; }
+    if (p.appid.contains(ev.appid)) { err = "当前机器人在该插件里被禁用"; return -1; }
+
+    const QString &cfgKey = p.id.isEmpty() ? p.name : p.id;
+
+    int     hitType = -1;      // 命中的 MatchType 整数值
+    QString hitKey;            // 命中的**注册原指令**（invokeToolCommand 要的就是原名）
+
+    auto tryRule = [&](const auto &rule, auto matchFn) -> bool {
+        int role = rule.role;
+        QString nk = rule.newKey;
+        botRuleOverrideOf(ev.appid, cfgKey, static_cast<int>(rule.type), rule.key, role, nk);
+        if (!matchFn(rule, ev, role, nk)) return false;   // 停用 / 权限不够 / 没命中，都在里面判掉了
+        hitType = static_cast<int>(rule.type);
+        hitKey  = rule.key;
+        return true;
+    };
+
+    if (p.type == 0) {
+        for (const Rule &r : std::as_const(p.python.rules)) if (tryRule(r, matchRule)) break;
+    } else if (p.type == 3) {
+        for (const Rule_js &r : std::as_const(p.js.rules)) if (tryRule(r, matchRule3)) break;
+    } else {
+        for (const Rule_Dll &r : std::as_const(p.DLL.rules)) if (tryRule(r, matchRule2)) break;
+    }
+
+    // 老式插件（规则表是空的）：JS 自己分派、原生库只有 on_message 一个入口 → 整条正文喂给它。
+    const bool noRules = (p.type == 0 ? p.python.rules.isEmpty()
+                        : p.type == 3 ? p.js.rules.isEmpty()
+                                      : p.DLL.rules.isEmpty());
+
+    if (hitType < 0) {
+        if (!noRules) {
+            err = "插件里没有任何指令匹配这段正文（指令词 / 匹配方式对不上，"
+                  "也可能这条指令在框架里被设成了「禁用」或权限不够）";
+            return -1;
+        }
+        if (p.type == 3)      // JS：不带 funs 投过去，插件自己判断
+            return invokeToolCommand(p.id, p.name, 0, QString(), ev.msg, ev, outText, err, true);
+        if (p.type == 1) {    // 原生库：老式入口，没有 fun 可给
+            const QByteArray frameUtf8 = buildToolFrame(ev).toUtf8();
+            if (p.DLL.onMessage3) {
+                const QByteArray eff = ev.msg.toUtf8();
+                const char *ret = p.DLL.onMessage3(frameUtf8.constData(), 0, eff.constData());
+                if (ret && *ret) outText = QString::fromUtf8(ret);
+                return outText.isEmpty() ? 1 : 0;
+            }
+            if (p.DLL.onMessage2) { p.DLL.onMessage2(frameUtf8.constData(), 0); return 1; }
+            if (p.DLL.onMessage)  { p.DLL.onMessage(frameUtf8.data());        return 1; }
+            err = "插件没有可调用的消息入口";
+            return -1;
+        }
+        err = "这个插件没有注册任何指令，测不了（先用插件页的「测试插件」看它本身是否正常）";
+        return -1;
+    }
+
+    // 正文一律按「用户会打的整句」原样交下去（wholeText=true）：
+    //   正则规则要的就是能被模式匹配的整句话；事件规则的 key 是消息类型，正文照旧放着也不碍事。
+    return invokeToolCommand(p.id, p.name, hitType, hitKey, ev.msg, ev, outText, err, true);
 }
 
 // ==================== 测试插件：查每条指令会不会复读用户输入 ====================

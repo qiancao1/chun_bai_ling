@@ -301,7 +301,15 @@ endif()
 if(MSVC)
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Zi")
     set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /DEBUG")
-    target_compile_options(qiancao PRIVATE /utf-8)
+    # /MP：多进程并行编译。core/global.h 是公共头（直接 include 34 个头，被 49 个 .cpp 引用），
+    # 动任何一个业务头都会触发这 49 个 TU 重编。串行跑一遍要几分钟，开 /MP 后按逻辑核数并行，
+    # 全量重编的墙钟时间基本被核数除掉。注意它**不减少**重编的文件数，只是并行化。
+    #
+    # ⚠ /MP 与 /Zi 同用时，所有 cl.exe 共享同一个 .pdb，由 mspdbsrv.exe 串行写，正常没问题；
+    #   万一出现 "C1041: cannot open program database"，把对应配置的 /Zi 换成 /Z7
+    #   （调试信息写进 .obj，不走共享 .pdb）即可。
+    # ⚠ 与 /Gm（已废弃）不兼容，本项目未使用。
+    target_compile_options(qiancao PRIVATE /utf-8 /MP)
     target_compile_definitions(qiancao PRIVATE
         QT_NO_ACCESSIBILITY
         _SCL_SECURE_NO_WARNINGS

@@ -31,6 +31,7 @@
 #include "nickreviewwidget.h"
 #include "lotterypage.h"
 #include "pluginpage.h"
+#include "appwindow.h"
 #include <QGraphicsOpacityEffect>
 #include "logpage.h"
 #include "qq_bind_login.h"
@@ -83,13 +84,15 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.5.240"
-#define APP_BUILD_NUMBER 240
+#define APP_VERSION_STR "v1.6.6.242"
+#define APP_BUILD_NUMBER 242
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.5.237  (2026-12-08)
+## v1.6.6.242  (2026-12-08)
 - 其他 更新了关于 以及 版本号 以及linux的 更新按钮
+- 重写 AI生成插件部分
+- 增加 新建发送消息
 
 ## v1.6.4.226  (2026-12-04)
 - 优化 生成二维码 使用本地纯算
@@ -205,7 +208,7 @@ KeywordMatchConfigWidget *keyword=nullptr;
 KeywordPunishConfigWidget *keyword_Punish=nullptr;
 BlacklistPage *Black=nullptr;
 ForbiddenWordPage *forbidden=nullptr;
-HelpPage *helpPage=nullptr;          // 顶部导航「帮助」：一段可编辑的引导文本
+AppWindow *aiPluginPage=nullptr;      // 顶部导航「AI插件」：左选动作/历史，右看 AI 干了什么
 ScheduleConfigWidget *schedule=nullptr;
 ScreenshotSyncClient *ScreenA=nullptr;
 AiWidget *ai_ui = nullptr;
@@ -776,8 +779,8 @@ MainWindow::~MainWindow()
     schedule = nullptr;
     delete forbidden;
     forbidden = nullptr;
-    delete helpPage;
-    helpPage = nullptr;
+    delete aiPluginPage;
+    aiPluginPage = nullptr;
     delete Black;
     Black = nullptr;
 
@@ -846,7 +849,6 @@ void MainWindow::setupUi()
     keyword_Punish = new KeywordPunishConfigWidget;
     Black = new BlacklistPage;
     forbidden = new ForbiddenWordPage;
-    helpPage = new HelpPage;
     schedule =new ScheduleConfigWidget;
     // HTML制图页已下线，不再创建 HtmlToImageWidget
 
@@ -858,6 +860,8 @@ void MainWindow::setupUi()
 
 
     ai_ui = new AiWidget;//要慢于其他使用ai的功能创建
+    // AI 写插件页依赖 ai_ui（要读模型列表），所以必须排在它后面
+    aiPluginPage = new AppWindow(QString(), nullptr);
     ui_qunguan = new qunguan;
     ui_MenuPanel = new MenuPanelWidget;
 
@@ -1049,7 +1053,7 @@ void MainWindow::setupUi()
     stackedWidget->addWidget(buttonEditorPage);  // 6 按钮
     stackedWidget->addWidget(nwid);              // 7 内置（黑名单已并入其中的左侧导航）
     stackedWidget->addWidget(forbidden);         // 8 违禁词
-    stackedWidget->addWidget(helpPage);          // 9 帮助（可编辑的引导文本）
+    stackedWidget->addWidget(aiPluginPage);      // 9 AI 写插件（左：动作/历史；右：动作标签流）
 
     stackedWidget->setObjectName("contentStack");
 
@@ -1090,7 +1094,7 @@ void MainWindow::setupUi()
     QPushButton *btnCfgButton  = createNavButton("按钮",   QIcon());
     QPushButton *btnCfgBuiltin = createNavButton("内置",   QIcon());
     QPushButton *btnCfgForbid  = createNavButton("违禁词", QIcon());
-    QPushButton *btnCfgHelp    = createNavButton("帮助",   QIcon());
+    QPushButton *btnCfgHelp    = createNavButton("AI插件", QIcon());
 
     btnGroup = new QButtonGroup(this);
     btnGroup->setExclusive(true);
