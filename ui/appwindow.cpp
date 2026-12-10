@@ -43,12 +43,14 @@
 
 #include <QDialog>
 #include <QInputDialog>
+#include <functional>          // AiInputEdit 的 onImage / onLocalFile 回调
 #include <QLineEdit>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QApplication>
 #include <QClipboard>
+#include <QMimeData>
 #include <QUrl>
 #include <QVector>
 #include <QHash>
@@ -1070,6 +1072,25 @@ void AppWindow::buildLineDiff(const QString &oldText, const QString &newText,
     }
 }
 
+// 把图片**本体**复制进剪贴板（不是复制路径）。聊天框里右键 → 复制图片就走这里。
+// 同时塞 image + 本地文件 url：QQ/微信按位图收，资源管理器/Word 按文件收，两边都能粘。
+// 只给 image 的话资源管理器粘不出来；只给 url 的话聊天软件又不认。
+static bool copyImageToClipboard(const QString &pathIn)
+{
+    QString path = pathIn;
+    if (path.startsWith(QLatin1String("img:"), Qt::CaseInsensitive)) path = path.mid(4);
+    if (path.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) path = QUrl(path).toLocalFile();
+
+    const QImage img(path);
+    if (img.isNull()) return false;
+
+    QMimeData *md = new QMimeData;            // 所有权交给剪贴板，自己别 delete
+    md->setImageData(img);
+    md->setUrls({ QUrl::fromLocalFile(QFileInfo(path).absoluteFilePath()) });
+    QApplication::clipboard()->setMimeData(md);
+    return true;
+}
+
 void AppWindow::showDetailDialog(const QString &title, const QString &html, const QStringList &images)
 {
     QDialog dlg(this);
@@ -1109,6 +1130,16 @@ void AppWindow::showDetailDialog(const QString &title, const QString &html, cons
             lb->setPixmap(px);
             lb->setAlignment(Qt::AlignCenter);
             lb->setToolTip(QStringLiteral("原图：%1\n%2×%3").arg(p).arg(im.width()).arg(im.height()));
+            lb->setCursor(Qt::PointingHandCursor);
+            lb->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(lb, &QWidget::customContextMenuRequested, &dlg, [&dlg, lb, p](const QPoint &pos) {
+                QMenu m(&dlg);
+                m.addAction(QStringLiteral("📋 复制图片"), [p]() { copyImageToClipboard(p); });
+                m.addAction(QStringLiteral("📂 打开所在文件夹"), [p]() {
+                    QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(p).absolutePath()));
+                });
+                m.exec(lb->mapToGlobal(pos));
+            });
             bv->addWidget(cap);
             bv->addWidget(lb);
         }
@@ -2014,6 +2045,23 @@ void AppWindow::attachRichLabel(QLabel *l)
                                     : QStringLiteral("🔍 放大第 %1 张").arg(i + 1);
             menu.addAction(txt, this, [this, p = imgs.at(i)]() { showImagePreview(p); });
         }
+        // 复制图片本体（不是路径）：贴到 QQ / 微信 / 文档里都用这条。
+        // 以前只有「复制这段文字」，拿到的是一堆 HTML，图本身复制不出来。
+        if (!imgs.isEmpty()) {
+            const auto doCopy = [this](const QString &p) {
+                if (!copyImageToClipboard(p))
+                    addTextEvent(MessageType::AI, QStringLiteral(
+                        "这张图复制不了（文件可能被删了）：%1").arg(QDir::toNativeSeparators(p)));
+            };
+            if (imgs.size() == 1) {
+                menu.addAction(QStringLiteral("📋 复制图片"), this, [doCopy, p = imgs.first()]() { doCopy(p); });
+            } else {
+                QMenu *sub = menu.addMenu(QStringLiteral("📋 复制图片"));
+                for (int i = 0; i < imgs.size() && i < 8; ++i)
+                    sub->addAction(QStringLiteral("第 %1 张").arg(i + 1), this,
+                                   [doCopy, p = imgs.at(i)]() { doCopy(p); });
+            }
+        }
         if (!imgs.isEmpty()) {
             menu.addAction(QStringLiteral("📂 打开图片所在文件夹"), this, [imgs]() {
                 QString p = imgs.first();
@@ -2083,9 +2131,10 @@ void AppWindow::showImagePreview(const QString &srcIn)
     QPushButton *fitBtn  = new QPushButton(QStringLiteral("适应窗口"), &dlg);
     QPushButton *oneBtn  = new QPushButton(QStringLiteral("实际大小"), &dlg);
     QPushButton *dirBtn  = new QPushButton(QStringLiteral("打开所在文件夹"), &dlg);
+    QPushButton *cpImgBtn = new QPushButton(QStringLiteral("复制图片"), &dlg);
     QPushButton *copyBtn = new QPushButton(QStringLiteral("复制路径"), &dlg);
     QPushButton *clsBtn  = new QPushButton(QStringLiteral("关闭"), &dlg);
-    for (QPushButton *b : { fitBtn, oneBtn, dirBtn, copyBtn, clsBtn }) {
+    for (QPushButton *b : { fitBtn, oneBtn, cpImgBtn, dirBtn, copyBtn, clsBtn }) {
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
         bar->addWidget(b);
@@ -2121,6 +2170,11 @@ void AppWindow::showImagePreview(const QString &srcIn)
     connect(oneBtn, &QPushButton::clicked, &dlg, showFull);
     connect(dirBtn, &QPushButton::clicked, &dlg, [path]() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    });
+    connect(cpImgBtn, &QPushButton::clicked, &dlg, [path]() {
+        if (!copyImageToClipboard(path))
+            QMessageBox::information(nullptr, QStringLiteral("复制失败"),
+                                     QStringLiteral("读不到这张图：\n%1").arg(path));
     });
     connect(copyBtn, &QPushButton::clicked, &dlg, [path]() {
         QApplication::clipboard()->setText(QDir::toNativeSeparators(path));
@@ -2597,6 +2651,207 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     splitter->addWidget(left);
 }
 
+// ── 输入框：直接 Ctrl+V 粘图片 ──────────────────────────────────
+// QTextEdit 自己也能「粘」图，但它插的是文档内嵌资源（名字是 pasted.png 这类假路径）：
+// 我们发消息时是从 toHtml() 里抠 <img src="真实路径"> 再交给 climg，假路径既发不出去，
+// 重启后会话里那句 ![img](...) 也还原不了。所以在源头截下来 —— 先落成真文件，再按
+// 「加图片」按钮那套标记插进去。这样粘贴、拖拽、加图片三条路出来的东西完全一致。
+class AiInputEdit : public QTextEdit
+{
+public:
+    using QTextEdit::QTextEdit;
+
+    std::function<void(const QImage &)> onImage;        // 剪贴板里的位图（截图）
+    std::function<void(const QString &)> onLocalFile;   // 拖进来的图片文件（有真实路径）
+
+protected:
+    bool canInsertFromMimeData(const QMimeData *src) const override
+    {
+        if (src && (src->hasImage() || hasLocalImage(src))) return true;
+        return QTextEdit::canInsertFromMimeData(src);
+    }
+
+    void insertFromMimeData(const QMimeData *src) override
+    {
+        if (!src) { QTextEdit::insertFromMimeData(src); return; }
+
+        // ① 本地图片文件（资源管理器拖进来 / 复制文件再粘）：直接用真实路径，不落盘
+        if (hasLocalImage(src)) {
+            const QList<QUrl> urls = src->urls();
+            for (const QUrl &u : urls) {
+                if (!u.isLocalFile()) continue;
+                const QString p = u.toLocalFile();
+                if (isImagePath(p) && onLocalFile) onLocalFile(p);
+            }
+            return;
+        }
+
+        // ② 剪贴板位图（QQ/微信截图、系统截图）。只在「没同时带文本」时接管，
+        //    免得把一段带图的富文本整个变成一张图。
+        if (src->hasImage() && (!src->hasText() || src->text().trimmed().isEmpty())) {
+            const QImage img = qvariant_cast<QImage>(src->imageData());
+            if (!img.isNull() && onImage) { onImage(img); return; }
+        }
+
+        QTextEdit::insertFromMimeData(src);
+    }
+
+    // 选中/点中图之后 Ctrl+C：默认只会给出一个 ￼(U+FFFC) 占位字符，粘到别处什么都没有，
+    // 用户看到的就是「输入框里的图复制不了」。这里把图片本体塞进剪贴板。
+    QMimeData *createMimeDataFromSelection() const override
+    {
+        QMimeData *md = QTextEdit::createMimeDataFromSelection();
+        const QStringList paths = imagePathsInSelection();
+        if (paths.isEmpty()) return md;
+        if (!md) md = new QMimeData;
+
+        const QImage img(paths.first());
+        if (img.isNull()) return md;
+        md->setImageData(img);
+        QList<QUrl> urls;
+        for (const QString &p : paths) urls << QUrl::fromLocalFile(QFileInfo(p).absoluteFilePath());
+        md->setUrls(urls);
+        return md;
+    }
+
+    void keyPressEvent(QKeyEvent *e) override
+    {
+        // 点一下图（没框选）就按 Ctrl+C —— 这种情况 QTextEdit 认为「没选中东西」，
+        // 什么都不复制。光标前后的字符是图就把它整个复制走。
+        if (e->matches(QKeySequence::Copy) && !textCursor().hasSelection()) {
+            const QString p = imagePathAtCursor();
+            if (!p.isEmpty() && copyImageToClipboard(p)) return;
+        }
+        QTextEdit::keyPressEvent(e);
+    }
+
+    void contextMenuEvent(QContextMenuEvent *e) override
+    {
+        // 右键菜单也补一条「复制图片」：右键点图时「复制」是灰的（没有选区），
+        // 光靠 Ctrl+C 不够直观。
+        QMenu *m = createStandardContextMenu();
+        const QString p = imagePathAtCursor();
+        if (!p.isEmpty()) {
+            QAction *act = new QAction(QStringLiteral("📋 复制图片"), m);
+            connect(act, &QAction::triggered, m, [p]() { copyImageToClipboard(p); });
+            const QList<QAction *> acts = m->actions();
+            m->insertAction(acts.isEmpty() ? nullptr : acts.first(), act);
+            if (!acts.isEmpty()) m->insertSeparator(acts.first());
+        }
+        m->exec(e->globalPos());
+        delete m;
+    }
+
+private:
+    // 选区里包的图（按文档顺序）。
+    QStringList imagePathsInSelection() const
+    {
+        QStringList out;
+        const QTextCursor c = textCursor();
+        if (!c.hasSelection()) return out;
+
+        const int from = c.selectionStart(), to = c.selectionEnd();
+        for (QTextBlock b = document()->findBlock(from); b.isValid() && b.position() < to; b = b.next()) {
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment f = it.fragment();
+                if (!f.isValid() || !f.charFormat().isImageFormat()) continue;
+                if (f.position() < from || f.position() >= to) continue;   // 图不在选区内
+                const QString n = f.charFormat().toImageFormat().name();
+                if (!n.isEmpty() && !out.contains(n)) out << n;
+            }
+        }
+        return out;
+    }
+
+    // 光标紧挨着的图（前一个字符优先，其次后一个）。
+    QString imagePathAtCursor() const
+    {
+        const QStringList sel = imagePathsInSelection();
+        if (!sel.isEmpty()) return sel.first();
+
+        QTextCursor probe = textCursor();
+        if (probe.movePosition(QTextCursor::PreviousCharacter, QTextCursor::KeepAnchor, 1)
+            && probe.charFormat().isImageFormat())
+            return probe.charFormat().toImageFormat().name();
+
+        probe = textCursor();
+        if (probe.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor, 1)
+            && probe.charFormat().isImageFormat())
+            return probe.charFormat().toImageFormat().name();
+        return QString();
+    }
+
+    static bool isImagePath(const QString &p)
+    {
+        static const QStringList exts = {
+            QStringLiteral("png"),  QStringLiteral("jpg"),  QStringLiteral("jpeg"),
+            QStringLiteral("bmp"),  QStringLiteral("webp"), QStringLiteral("gif"),
+            QStringLiteral("tif"),  QStringLiteral("tiff")
+        };
+        return exts.contains(QFileInfo(p).suffix().toLower());
+    }
+    static bool hasLocalImage(const QMimeData *src)
+    {
+        if (!src || !src->hasUrls()) return false;
+        const QList<QUrl> urls = src->urls();
+        for (const QUrl &u : urls)
+            if (u.isLocalFile() && isImagePath(u.toLocalFile())) return true;
+        return false;
+    }
+};
+
+// 从 QTextEdit::toHtml() 里按文档顺序抠出所有 <img src="真实路径">。
+// 老写法把属性顺序和尺寸写死了（..." alt="本地图片" width="64" />），只要插入方式
+// 一换（粘贴、拖拽、以后改宽度）就一张都抠不到 → 图静默丢失，只剩个 ￼。
+static QStringList imgSrcsFromHtml(const QString &html)
+{
+    static const QRegularExpression re(QStringLiteral("<img[^>]*\\ssrc=\"([^\"]*)\""));
+    QStringList out;
+    auto it = re.globalMatch(html);
+    while (it.hasNext()) {
+        QString s = it.next().captured(1);
+        s.replace(QStringLiteral("&quot;"), QStringLiteral("\""));
+        s.replace(QStringLiteral("&amp;"),  QStringLiteral("&"));
+        s.replace(QStringLiteral("&lt;"),   QStringLiteral("<"));
+        s.replace(QStringLiteral("&gt;"),   QStringLiteral(">"));
+        out << s;
+    }
+    return out;
+}
+
+void AppWindow::insertImageIntoInput(const QString &path)
+{
+    if (!messageInput || path.isEmpty()) return;
+
+    // 文档资源里放 128px 缩略图：否则每次重绘都要从磁盘重新解码原图，图一多就卡
+    QImage img(path);
+    if (!img.isNull()) {
+        if (img.width() > 128) img = img.scaledToWidth(128, Qt::SmoothTransformation);
+        messageInput->document()->addResource(QTextDocument::ImageResource, QUrl(path), img);
+    }
+    QTextCursor cursor = messageInput->textCursor();
+    cursor.insertHtml(QStringLiteral("<img src=\"%1\" width=\"64\" alt=\"本地图片\" />")
+                          .arg(path.toHtmlEscaped()));
+    m_inputHasImage = true;
+    // insertHtml 的 textChanged 在 m_inputHasImage 置位之前就发了，
+    // 那时按钮会按「空输入框」判断成「中断」；这里补一次，让忙碌时正确显示「发送（排队）」。
+    updateSendBtn();
+}
+
+QString AppWindow::savePastedImage(const QImage &img)
+{
+    // 位图没有路径，但消息里存的是 ![img](路径) —— 必须落盘，不然会话一重开图就没了。
+    // 放 <exe>/tmp/ai_paste/：不脏插件目录（插件目录发出去是要给别人装的）。
+    const QString dir = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(QStringLiteral("tmp/ai_paste"));
+    if (!QDir().mkpath(dir)) return QString();
+
+    const QString path = QDir(dir).filePath(
+        QStringLiteral("paste_%1.png")
+            .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"))));
+    return img.save(path, "PNG") ? path : QString();
+}
+
 // ─────────────────────────────────────────────────────────────
 //  右栏：动作流 + 输入框 + 底部一行（路径 / 状态 / 开关 / 发送）
 // ─────────────────────────────────────────────────────────────
@@ -2653,15 +2908,30 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
             this, &AppWindow::onScrollChanged);
 
     // ── 输入区 ──
-    messageInput = new QTextEdit(right);
+    AiInputEdit *edit = new AiInputEdit(right);
+    messageInput = edit;
     messageInput->setObjectName(QStringLiteral("aiInput"));
-    messageInput->setPlaceholderText(QStringLiteral("说说要做什么（Ctrl+Enter 发送）…"));
+    messageInput->setPlaceholderText(QStringLiteral(
+        "说说要做什么（Ctrl+Enter 发送；截图可以直接 Ctrl+V 粘进来）…"));
     messageInput->setFixedHeight(92);
     messageInput->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     messageInput->setLineWrapMode(QTextEdit::WidgetWidth);
     messageInput->setAcceptRichText(false);
     // 长文本性能：别为每个块做精确的设计度量计算，几万字时打字也不拖
     messageInput->document()->setUseDesignMetrics(true);
+    // 粘贴/拖拽进来的图：位图先落盘再插，有真实路径的直接插（都走「加图片」同一套标记）
+    edit->onImage = [this](const QImage &img) {
+        const QString p = savePastedImage(img);
+        if (p.isEmpty()) {
+            addTextEvent(MessageType::AI, QStringLiteral(
+                "这张粘贴的图片存不下来（%1 建不了）。可以先用「加图片」选文件。")
+                .arg(QDir::toNativeSeparators(
+                     QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("tmp/ai_paste")))));
+            return;
+        }
+        insertImageIntoInput(p);
+    };
+    edit->onLocalFile = [this](const QString &p) { insertImageIntoInput(p); };
     v->addWidget(messageInput);
 
     sendimg = new QPushButton(QStringLiteral("加图片"), right);
@@ -2673,17 +2943,7 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
         QString path = QFileDialog::getOpenFileName(this, QStringLiteral("选择图片"), QString(),
                                                     QStringLiteral("图片 (*.png *.jpg *.jpeg *.bmp *.webp *.gif);;所有文件 (*.*)"));
         if (path.isEmpty()) return;
-        // 图片先缩到 128px 塞进文档资源表：否则每次重绘都要从磁盘重新解码原图，
-        // 输入框里图片一多就会明显卡
-        QImage img(path);
-        if (!img.isNull()) {
-            if (img.width() > 128)
-                img = img.scaledToWidth(128, Qt::SmoothTransformation);
-            messageInput->document()->addResource(QTextDocument::ImageResource, QUrl(path), img);
-        }
-        QTextCursor cursor = messageInput->textCursor();
-        cursor.insertHtml(QString("<img src=\"%1\" width=\"64\" alt=\"本地图片\" />").arg(path));
-        m_inputHasImage = true;
+        insertImageIntoInput(path);
     });
 
     sendBtn = new QPushButton(QStringLiteral("发送"), right);
@@ -2702,10 +2962,12 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
         // 先把输入框内容取出来（带图片时把 64px 的占位换成 ![img](路径)）
         QString text = messageInput->toPlainText().trimmed();
         if (m_inputHasImage) {          // 没插过图片就不做整篇 toHtml，长文时省一大截
-            const QString t2 = messageInput->toHtml();
-            const QStringList list = takeAllTextMiddle(t2, "<img src=\"", "\" alt=\"本地图片\" width=\"64\" />", false);
+            // 按文档顺序抠出 <img src="真实路径">：纯文本里每个图就是一个 ￼ 占位符，
+            // 逐个换成 ![img](路径)。老写法把属性顺序写死了，粘贴/拖拽进来的图会漏。
+            const QStringList list = imgSrcsFromHtml(messageInput->toHtml());
             for (const auto &t : list)
-                text = subTextReplace(text, "￼", "![img](" + t + ")", 1);
+                text = subTextReplace(text, QString(QChar(0xFFFC)), "![img](" + t + ")", 1);
+            text.remove(QChar(0xFFFC));     // 占位符比图多（极少见）：别把它当正文发出去
         }
 
         // 忙不忙看状态，不看按钮文字 —— 文字会跟着输入框有没有字变

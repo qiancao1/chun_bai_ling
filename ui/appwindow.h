@@ -2,6 +2,7 @@
 #define APPWINDOW_H
 
 #include <QWidget>
+#include <QImage>          // savePastedImage(const QImage&) 要完整类型
 #include <QLabel>
 #include <QListWidget>
 #include <QTreeWidget>
@@ -166,6 +167,10 @@ private:
     // 图片滑动窗口：默认只在超过 kImgKeep 张时剥最老的；forceAll=true 全剥（请求因图失败的兜底）
     void removeimg(bool forceAll = false);
     QJsonObject climg(const QString &text);
+    // 输入框插图：insertImageIntoInput 只认本地真实路径（要写进会话的 ![img](路径)）；
+    // 剪贴板里的位图没有路径 → savePastedImage 先落成 tmp/ai_paste/*.png 再插。
+    void insertImageIntoInput(const QString &path);
+    QString savePastedImage(const QImage &img);
     QString tools_fun(const QString &tool_name, const QString &args, const QString &model);
     // p3 = 尺寸，可空；接受 1024x1024 / 16:9 / 竖图 这类写法
     // p4 = 参考图，可空；逗号分隔多张（相对插件目录 / 绝对路径 / http 链接），给了就是图生图改图
