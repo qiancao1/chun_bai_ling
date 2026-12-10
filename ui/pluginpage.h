@@ -374,6 +374,10 @@ struct PluginInfo {
     int version_int=0; //版本
     int SendQuantity=0;
     bool enabled;
+    // 载入时「被静默跳过」的东西：fun 名字写错、正则写错、商品缺 fun、规则缺 key…
+    // 这些以前只 qWarning 一句就过去了，AI 完全看不见 → LoadPlugin 工具会把它整份回报出来。
+    // 每次载入/重载开始时清空。
+    QStringList loadNotes;
 };
 // 自定义列表小部件
 
@@ -502,7 +506,11 @@ public:
     //   outText 同步返回值（语义同 invokeToolCommand）
     // 返回 0 = outText 可用；1 = 已投递但没有同步返回值（应等发送拦截）；
     //     -1 = 失败（err 已填，含「这段正文没命中任何指令」）
-    int invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err);
+    //   hitType/hitKey/hitFun 可选回填「命中了哪条规则」：AI 的 testplugin 要靠它区分
+    //   「一条都没命中」和「命中了但 handler 返回空」——这两种情况返回值本来就都是空的。
+    int invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err,
+                         int *hitType = nullptr, QString *hitKey = nullptr,
+                         QString *hitFun = nullptr);
 
     bool handleAdRewardEvent(MessageEvent &msg);
 

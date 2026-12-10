@@ -1026,6 +1026,23 @@ void PluginPage::setupUi()
         w->show();
     });
 }
+// 在 GUI 线程上等一个「短命」子进程（pip 探测 / ensurepip 修复）—— 转事件循环轮询，不死等。
+// 以前这里是 waitForFinished(3000) + waitForFinished(10000)：
+// 机器上 pip 一坏，载入插件就要干卡 13 秒，Windows 直接把窗口标成「未响应」。
+// 注意：这个写法只对 GUI 线程成立；工作线程上没有 eventDispatcher，processEvents 是空操作，
+//       那边只能用 QProcess 自带的 waitForStarted / waitForReadyRead / waitForFinished。
+static bool waitProcUi(QProcess &p, int timeoutMs)
+{
+    QElapsedTimer t;
+    t.start();
+    while (p.state() != QProcess::NotRunning) {
+        if (t.elapsed() > timeoutMs) return false;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        QThread::msleep(5);
+    }
+    return true;
+}
+
 // 安装 Python 引用库。
 // 入参是**用户直接输入的文本**（一行一个 / 空格分隔、支持 `#` 注释），不再是 requirements.txt 的路径 ——
 // py引用库 的「导入txt」只是把文件内容读进输入框，最后统一走这里，所以这里按文本解析一遍。
@@ -1056,11 +1073,13 @@ QString PluginPage::anzpip(const QString &pkgsText)
 
     QProcess checkPip;
     checkPip.start(pythonExe, QStringList() << "-c" << "import pip");
-    if (!checkPip.waitForFinished(3000) || checkPip.exitCode() != 0) {
+    if (!waitProcUi(checkPip, 3000) || checkPip.exitCode() != 0) {
+        checkPip.kill();
         QMessageBox::information(this, "提示", "pip 未就绪，正在尝试修复...");
         QProcess fixPip;
         fixPip.start(pythonExe, QStringList() << "-m" << "ensurepip" << "--upgrade");
-        if (!fixPip.waitForFinished(10000) || fixPip.exitCode() != 0) {
+        if (!waitProcUi(fixPip, 20000) || fixPip.exitCode() != 0) {
+            fixPip.kill();
             return "修复 pip 失败，请手动检查环境。";
         }
         QMessageBox::information(this, "提示", "pip 修复成功。");
@@ -1697,6 +1716,10 @@ bool PluginPage::onMessageReceived(MessageEvent &msg,const PluginInfo &p,std::op
             if (matchRule(rule, msg, role, newKey)) {
                 hit = true;
                 if (!gil) gil.emplace();   // 第一次命中才获取，循环内复用
+                // 标记「当前插件」：插件里 api.add_timer 会把它记成定时任务的 owner（run_timer 才认领得到）
+                // owner 用**插件名**（不是 uuid）：uuid 每次加载都是新 QUuid，重启就换，
+            // 拿它当归属标记老任务永远认不回来
+            AiPluginScope pluginScope(p.name.isEmpty() ? p.uuid : p.name);
 
                 // 正文一个字不动（用户实输就在 msg.msg 里）。这条指令的「生效命令词」
                 // （改名=新名、没改=原名）作为**第 2 个参数**交给插件，让它去切正文取参数 ——
@@ -3285,6 +3308,10 @@ int PluginPage::invokeToolCommand(const QString &pluginId, const QString &plugin
 
         try {
             py::gil_scoped_acquire gil;
+            // 标记「当前插件」（api.add_timer 记 owner 用）
+            // owner 用**插件名**（不是 uuid）：uuid 每次加载都是新 QUuid，重启就换，
+            // 拿它当归属标记老任务永远认不回来
+            AiPluginScope pluginScope(p.name.isEmpty() ? p.uuid : p.name);
             py::object ret = rule.wantsCmd ? rule.function(ev, effCmd.toStdString())
                                            : rule.function(ev);
             // 协程：异步的自己跑，没有同步返回值 → 交给回包捕获
@@ -3390,10 +3417,30 @@ int PluginPage::invokeToolCommand(const QString &pluginId, const QString &plugin
 // 先用插件自己的规则把这句正文匹配成一条指令（matchRule 系列与 dispatch_message 完全一致，
 // 含「按机器人」的改名 / 禁用 / 权限覆盖），再把 (匹配方式 + 注册原指令 + 整句正文) 交给
 // invokeToolCommand 真跑 —— 两条路径的返回值口径因此完全一样。
-int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err)
+// 规则处理函数叫什么（AI 的 testplugin 要回报「命中了哪条、调的是哪个函数」）。
+// Python 没有函数名可查 —— 只能从可调用对象上取 __name__（包装过的也保留了这个属性）。
+static QString ruleFunLabel(const Rule &r)
+{
+    py::gil_scoped_acquire gil;      // 碰 py::object 必须在持 GIL 时（重入安全）
+    try {
+        if (r.function && py::hasattr(r.function, "__name__"))
+            return QString::fromStdString(py::str(r.function.attr("__name__")).cast<std::string>());
+    } catch (const std::exception &) {
+        PyErr_Clear();
+    }
+    return QStringLiteral("(匿名函数)");
+}
+static QString ruleFunLabel(const Rule_js &r)  { return r.fun; }
+static QString ruleFunLabel(const Rule_Dll &r) { return QString::number(r.fun); }
+
+int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, QString &err,
+                                 int *hitTypeOut, QString *hitKeyOut, QString *hitFunOut)
 {
     outText.clear();
     err.clear();
+    if (hitTypeOut) *hitTypeOut = -1;
+    if (hitKeyOut)  hitKeyOut->clear();
+    if (hitFunOut)  hitFunOut->clear();
 
     if (index < 0 || index >= m_pluginList.size()) { err = "插件未加载（可能已卸载或被重载）"; return -1; }
     PluginInfo &p = m_pluginList[index];
@@ -3404,6 +3451,7 @@ int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, 
 
     int     hitType = -1;      // 命中的 MatchType 整数值
     QString hitKey;            // 命中的**注册原指令**（invokeToolCommand 要的就是原名）
+    QString hitFun;            // 命中的那条规则处理函数（名字 / 地址）
 
     auto tryRule = [&](const auto &rule, auto matchFn) -> bool {
         int role = rule.role;
@@ -3412,6 +3460,7 @@ int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, 
         if (!matchFn(rule, ev, role, nk)) return false;   // 停用 / 权限不够 / 没命中，都在里面判掉了
         hitType = static_cast<int>(rule.type);
         hitKey  = rule.key;
+        hitFun  = ruleFunLabel(rule);
         return true;
     };
 
@@ -3435,8 +3484,12 @@ int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, 
             return -1;
         }
         if (p.type == 3)      // JS：不带 funs 投过去，插件自己判断
+        {
+            if (hitFunOut) *hitFunOut = QStringLiteral("老式入口（JS 自己分派）");
             return invokeToolCommand(p.id, p.name, 0, QString(), ev.msg, ev, outText, err, true);
+        }
         if (p.type == 1) {    // 原生库：老式入口，没有 fun 可给
+            if (hitFunOut) *hitFunOut = QStringLiteral("老式入口 on_message");
             const QByteArray frameUtf8 = buildToolFrame(ev).toUtf8();
             if (p.DLL.onMessage3) {
                 const QByteArray eff = ev.msg.toUtf8();
@@ -3455,6 +3508,9 @@ int PluginPage::invokePluginText(int index, MessageEvent &ev, QString &outText, 
 
     // 正文一律按「用户会打的整句」原样交下去（wholeText=true）：
     //   正则规则要的就是能被模式匹配的整句话；事件规则的 key 是消息类型，正文照旧放着也不碍事。
+    if (hitTypeOut) *hitTypeOut = hitType;
+    if (hitKeyOut)  *hitKeyOut  = hitKey;
+    if (hitFunOut)  *hitFunOut  = hitFun;
     return invokeToolCommand(p.id, p.name, hitType, hitKey, ev.msg, ev, outText, err, true);
 }
 
@@ -3825,6 +3881,10 @@ void PluginPage::runPluginTest(int index, const QString &onlyKey, int onlyType, 
         if (!rule.function) { row.note = QStringLiteral("插件函数未就绪"); return; }
         try {
             py::gil_scoped_acquire gil;
+            // 标记「当前插件」（api.add_timer 记 owner 用）
+            // owner 用**插件名**（不是 uuid）：uuid 每次加载都是新 QUuid，重启就换，
+            // 拿它当归属标记老任务永远认不回来
+            AiPluginScope pluginScope(p.name.isEmpty() ? p.uuid : p.name);
             py::object ret = rule.wantsCmd ? rule.function(one, row.cmd.toStdString())
                                            : rule.function(one);
             if (!ret.is_none() && !m_asyncio_mod.is_none() &&
@@ -5128,6 +5188,9 @@ bool PluginPage::Enabled_Plugin(int index)
 
     // 根据类型调用对应的启用函数
     if (info.type == 0) {
+        // 标记「当前插件」：on_enable 里 api.add_timer(...) 要把它记成定时任务的 owner
+        // owner 用插件名（uuid 每次加载都会变，不能当归属标记）
+        AiPluginScope pluginScope(info.name.isEmpty() ? info.uuid : info.name);
         safeCall(info.python.onEnable);
     } else if (info.type == 1) {
         if (info.DLL.onEnable) info.DLL.onEnable();
@@ -5146,6 +5209,9 @@ bool PluginPage::Enabled_Plugin(PluginInfo &info)
 {
 
     if (info.type == 0) {
+        // 标记「当前插件」（api.add_timer 记 owner 用）
+        // owner 用插件名（uuid 每次加载都会变，不能当归属标记）
+        AiPluginScope pluginScope(info.name.isEmpty() ? info.uuid : info.name);
         safeCall(info.python.onEnable);
     } else if (info.type == 1) {
         if (info.DLL.onEnable) info.DLL.onEnable();
@@ -5223,6 +5289,18 @@ bool PluginPage::uninstall_Plugin(PluginInfo &info)
 {
     if (info.enabled) {
         disable_Plugin(info);
+    }
+
+    // 停掉之后清它登记过的定时任务（放 disable 后面：先让插件停跑，再删库，免得删到一半它还在跑）。
+    // 任务存在 dsdb 的 kv 表（key = task_{appid}_{mark}），框架原来完全不管 ——
+    // 插件漏写 on_unload 就永远残留，重载几次就是一堆孤儿任务还在按点发消息。
+    // 归属按 owner=插件名 精确匹配（add_byAi 里打的标记），老任务（owner 空）不动。
+    {
+        const QString ownerTag = info.name.isEmpty() ? info.uuid : info.name;
+        const int n = removeScheduleTasksByOwner(ownerTag);
+        if (n > 0)
+            AppendEventLog(QStringLiteral("[卸载插件]%1 附带清理了 %2 条定时任务")
+                               .arg(info.name.isEmpty() ? QStringLiteral("(未命名)") : info.name).arg(n));
     }
 
     if (info.type == 0) {
@@ -5656,11 +5734,13 @@ void PluginPage::LoadPlugin_Python_pip(const QString &dir, InstallLogFn onLog)
     // ==================== 检查 pip ====================
     QProcess checkPip;
     checkPip.start(pythonExe, QStringList() << "-c" << "import pip");
-    if (!checkPip.waitForFinished(3000) || checkPip.exitCode() != 0) {
+    if (!waitProcUi(checkPip, 3000) || checkPip.exitCode() != 0) {
+        checkPip.kill();
         QMessageBox::information(this, "提示", "pip 未就绪，正在尝试修复...");
         QProcess fixPip;
         fixPip.start(pythonExe, QStringList() << "-m" << "ensurepip" << "--upgrade");
-        if (!fixPip.waitForFinished(10000) || fixPip.exitCode() != 0) {
+        if (!waitProcUi(fixPip, 20000) || fixPip.exitCode() != 0) {
+            fixPip.kill();
             QMessageBox::information(this, "提示", "修复 pip 失败，请手动检查环境。");
             return;
         }
@@ -6801,8 +6881,106 @@ void PluginPage::syncPluginsTo32()
     #endif
 }
 
+// ================= AI 工作台：插件运行时日志 / 规则异常捕获 =================
+// 一次装好，之后所有插件共享（插件加载前调一次就够）：
+//   1) sys.stdout / sys.stderr 外面套一层 Tee：原样透传 + 抄一份进 aiLogPush()
+//      —— GUI 进程没有控制台，插件 print 出来的东西本来全掉进虚空，AI 的 read_log 只能瞎猜；
+//   2) _qiancao_wrap_rule()：给规则处理函数套一层薄包装，出异常先把完整 traceback
+//      （带文件行号）抄进同一份日志，再原样抛回去 —— 框架各处的 catch 会吞异常，至少「哪一行」能留下来。
+static void ensurePluginAiHooks()
+{
+    static bool installed = false;
+    if (installed) return;
+    installed = true;
+
+    try {
+        py::gil_scoped_acquire gil;
+        py::module_ main = py::module_::import("__main__");
+        py::dict g = main.attr("__dict__");
+        g["_qiancao_ai_log"] = py::cpp_function([](const std::string &s) {
+            aiLogPush(QString::fromStdString(s));
+        });
+        py::exec(R"PY(
+import sys
+
+_log = globals().get("_qiancao_ai_log")
+
+class _QiancaoTee:
+    # 透传 stdout/stderr，同时把内容抄一份给 AI 工作台的 read_log。
+    # __slots__ 是为了插件做 gc 时少一点噪声；不要去改 raw 的编码。
+    __slots__ = ("_raw",)
+    def __init__(self, raw):
+        self._raw = raw
+    def write(self, s):
+        try:
+            self._raw.write(s)
+        except Exception:
+            pass
+        if s:
+            try:
+                _log(s)
+            except Exception:
+                pass
+        return len(s) if s else 0
+    def flush(self):
+        try:
+            self._raw.flush()
+        except Exception:
+            pass
+    def isatty(self):
+        return False
+    def fileno(self):
+        return self._raw.fileno()
+
+if not isinstance(sys.stdout, _QiancaoTee):
+    sys.stdout = _QiancaoTee(sys.stdout)
+    sys.stderr = _QiancaoTee(sys.stderr)
+
+def _qiancao_wrap_rule(fn, label):
+    # 规则处理函数：异常先记一份 traceback（带文件行号），再原样抛回去。
+    if getattr(fn, "__qiancao_wrapped__", False):
+        return fn
+    def _wrapped(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except BaseException:
+            try:
+                import traceback
+                _log("[插件异常] %s\n%s" % (label, traceback.format_exc()))
+            except Exception:
+                pass
+            raise
+    try:
+        _wrapped.__name__ = getattr(fn, "__name__", "rule")
+        _wrapped.__qiancao_wrapped__ = True
+    except Exception:
+        pass
+    return _wrapped
+)PY", g);
+    } catch (const std::exception &e) {
+        qWarning() << "AI 日志钩子安装失败:" << e.what();
+        PyErr_Clear();
+    }
+}
+
+// 包一层（拿不到包装器就原样返回，绝不因为记录日志把插件拦住）
+static py::object wrapRuleFunction(const py::object &fn, const QString &label)
+{
+    if (!fn) return fn;
+    try {
+        py::object wrap = py::module_::import("__main__").attr("_qiancao_wrap_rule");
+        return wrap(fn, py::str(label.toStdString()));
+    } catch (const std::exception &) {
+        PyErr_Clear();
+        return fn;
+    }
+}
+
 QString PluginPage::LoadPlugin_py(PluginInfo &info)
 {
+    info.loadNotes.clear();          // 每次载入/重载都重新收：别把上次的告警挂在这次头上
+    ensurePluginAiHooks();           // 必须在 import 插件模块之前装，才能收到载入期的 print
+
     bool isReload = !info.python.rules.isEmpty();
     if (isReload) {
         qDebug() << "热重载插件:" << info.path << "，执行清理旧缓存";
@@ -6976,6 +7154,9 @@ event = _register_rule("event")
 
                    if (!funcObj){
                         qWarning() << "指令/事件函数" << funName << "不存在或不可调用，跳过";
+                        info.loadNotes << QStringLiteral("指令 [%1] %2 的 fun=%3 在 main.py 里找不到，这条已被跳过")
+                                              .arg(pluginTestMatchTypeName(static_cast<int>(matchType)),
+                                                   keyStr, funName);
                         continue;
                     }
 
@@ -7011,11 +7192,16 @@ event = _register_rule("event")
                         rule.regex = QRegularExpression(keyStr, options);
                         if (!rule.regex.isValid()) {
                             qWarning() << "正则表达式无效:" << keyStr << rule.regex.errorString();
+                            info.loadNotes << QStringLiteral("指令 [正则] %1 的正则写法不对（%2），这条运行时会永远不命中")
+                                                  .arg(keyStr, rule.regex.errorString());
                         }
                     } else {
                         rule.regex = QRegularExpression(); // 显式置空
                     }
 
+                    // 记录异常用：包装后原函数照样被调用，只是多一层「出事先抄 traceback」
+                    rule.function = wrapRuleFunction(rule.function,
+                                                     QStringLiteral("%1 %2").arg(pluginTestMatchTypeName(static_cast<int>(matchType)), keyStr));
                     info.python.rules.append(rule);
                 }
             };
@@ -7066,6 +7252,7 @@ event = _register_rule("event")
                         for (py::handle item : ruleList) {
                             if (!py::isinstance<py::dict>(item)) {
                                 qWarning() << typeKey << "规则项不是字典，跳过";
+                                info.loadNotes << QStringLiteral("%1 列表里有一项不是字典（写成字符串了？），已跳过").arg(typeKey);
                                 continue;
                             }
                             py::dict ruleDict = item.cast<py::dict>();
@@ -7075,6 +7262,7 @@ event = _register_rule("event")
                                 key = QString::fromStdString(ruleDict["key"].cast<std::string>());
                             } else {
                                 qWarning() << typeKey << "规则缺少 key，跳过";
+                                info.loadNotes << QStringLiteral("%1 列表里有一条缺 key，已跳过").arg(typeKey);
                                 continue;
                             }
 
@@ -7083,6 +7271,8 @@ event = _register_rule("event")
                                 funName = QString::fromStdString(ruleDict["fun"].cast<std::string>());
                             } else {
                                 qWarning() << typeKey << "规则缺少 fun，跳过";
+                                info.loadNotes << QStringLiteral("指令 [%1] %2 缺 fun 字段，已跳过")
+                                                      .arg(typeKey, key);
                                 continue;
                             }
 
@@ -7099,6 +7289,9 @@ event = _register_rule("event")
 
                             if (!funcObj) {
                                 qWarning() << "函数" << funName << "不存在或不可调用，跳过该规则";
+                                info.loadNotes << QStringLiteral("指令 [%1] %2 的 fun=%3 在 main.py 里找不到，这条已被跳过")
+                                                      .arg(pluginTestMatchTypeName(static_cast<int>(matchType)),
+                                                           key, funName);
                                 continue;
                             }
 
@@ -7135,12 +7328,16 @@ event = _register_rule("event")
                                 rule.regex = QRegularExpression(key, options);
                                 if (!rule.regex.isValid()) {
                                     qWarning() << "正则表达式无效:" << key << rule.regex.errorString();
+                                    info.loadNotes << QStringLiteral("指令 [正则] %1 的正则写法不对（%2），这条运行时会永远不命中")
+                                                          .arg(key, rule.regex.errorString());
                                 }
                             } else {
                                 // 其他类型保持默认构造（无效），不会使用
                                 rule.regex = QRegularExpression();
                             }
 
+                            rule.function = wrapRuleFunction(rule.function,
+                                                             QStringLiteral("%1 %2").arg(pluginTestMatchTypeName(static_cast<int>(matchType)), key));
                             info.python.rules.append(rule);
                         }
                     }
@@ -7177,6 +7374,7 @@ event = _register_rule("event")
 
                         if (goods.key.isEmpty() || funName.isEmpty()) {
                             qWarning() << "shop 商品缺少 key / fun，跳过:" << goods.key;
+                            info.loadNotes << QStringLiteral("商店商品「%1」缺 key 或 fun，已跳过").arg(goods.key);
                             continue;
                         }
                         py::object funcObj;
@@ -7187,6 +7385,8 @@ event = _register_rule("event")
                         }
                         if (!funcObj) {
                             qWarning() << "shop 商品函数" << funName << "不存在或不可调用，跳过";
+                            info.loadNotes << QStringLiteral("商店商品「%1」的 fun=%2 在 main.py 里找不到，已跳过")
+                                                  .arg(goods.key, funName);
                             continue;
                         }
                         goods.function = funcObj;

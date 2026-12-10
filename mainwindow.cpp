@@ -84,15 +84,16 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.6.242"
-#define APP_BUILD_NUMBER 242
+#define APP_VERSION_STR "v1.6.6.244"
+#define APP_BUILD_NUMBER 244
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.6.242  (2026-12-08)
+## v1.6.6.244  (2026-12-08)
 - 其他 更新了关于 以及 版本号 以及linux的 更新按钮
 - 重写 AI生成插件部分
 - 增加 新建发送消息
+
 
 ## v1.6.4.226  (2026-12-04)
 - 优化 生成二维码 使用本地纯算

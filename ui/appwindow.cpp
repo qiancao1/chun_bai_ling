@@ -12,6 +12,8 @@
 #include <QComboBox>
 #include <QSignalBlocker>
 #include <QDateTime>
+#include <QCryptographicHash>
+#include <QMutex>
 #include <QEventLoop>
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -28,6 +30,8 @@
 #include <QMenu>
 #include <QAction>
 #include <QHeaderView>
+#include <QDirIterator>
+#include <QCheckBox>
 #include <QDesktopServices>
 #include <QPixmap>
 #include <QScreen>
@@ -52,6 +56,12 @@
 #include "netmanager.h"
 #if QT_VERSION < QT_VERSION_CHECK(6,0,0)
 #include <QTextCodec>          // GBK 老站点解码（Qt6 里要额外装 Qt5Compat，这里不做了）
+#endif
+#ifdef Q_OS_WIN
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>          // 覆盖文件时降级用 CopyFileW（见 replaceFileByTemp）
 #endif
 bool g_不审核=false;
 
@@ -82,7 +92,9 @@ QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表�
 10.使用下面ButtonGroup 类创建按钮 api.send_msgEx(msg,回复内容+ButtonGroup.to_json()) 发送按钮
 11.艾特语法是 <@id> 如 "<@"+msg.user+">
 12.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
-13.你可以用run_python来 检查py文件语法
+13.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
+13.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
+13.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
 14.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
 15.制图请使用 PIL 制图库
 16.由于是QQ环境 请注意发送[]() 按钮时注意排版 由于这种按钮 腾讯会添加 一个箭头符号 相当于占两个中文长度 排版 是 [6字]() [6字]() 相当于 6+2(腾讯针对这类按钮 自动加的箭头)+6+2(腾讯针对这类按钮 自动加的箭头)=16 字符
@@ -98,7 +110,7 @@ QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表�
 要图片（插件图标、插图、帮助图）就调 draw_image，它会存进插件目录并给回相对路径；别自己编 base64，也别假设文件已经存在。
 图要指定比例就给 p3（16:9、9:16、1:1、横图、竖图）；这个绘图模型只认比例，像素只是参考。
 要改图/图生图（去背景、换风格、照着这张改）就把原图路径放 p4（相对插件目录、可多张、也可 http），提示词写清楚改成什么样。
-要看图片（用户给的截图、报错图、设计稿、UI 参考）就调 loadimg 把本地图片载入上下文，载入后你能直接看到画面，一次最多 4 张；别只凭文件名猜图里是什么。
+要看图片（用户给的截图、报错图、设计稿、UI 参考）就调 loadimg 把本地图片载入上下文，载入后你能直接看到画面，一次最多 4 张。图多、或只想看个大概/找元素时用 p2=low（约 85 token/张）；要读报错文字、读代码、比对细节用 p2=high（约 1000+ token/张）。别只凭文件名猜图里是什么。⚠ 图只保留最近一批，更早的会滑出上下文：历史里那句「以下是 loadimg 载入的图片」若看不到图，就是已被移出，要再看就重新 loadimg，别凭记忆硬描述。
 ========
 消息结构体
 当接收到消息事件时，event 对象包含以下字段（均为可读写属性）：
@@ -665,13 +677,44 @@ void CodeEditor::lineNumberAreaPaintEvent(QPaintEvent *event)
 //    · AI 思考  → 灰色小字
 //    · 工具调用 → 圆角小标签，一行放不下自动换行（上百个也只占几行）
 // ─────────────────────────────────────────────────────────────
+// 真正把滚动条推到底。m_programScroll 挡住 onScrollChanged，免得程序滚动被当成
+// 「用户自己往上翻」而把 zdgd 关掉。
+void AppWindow::snapToBottom()
+{
+    if (!m_scroll) return;
+    QScrollBar *bar = m_scroll->verticalScrollBar();
+    const bool was = m_programScroll;
+    m_programScroll = true;
+    bar->setValue(bar->maximum());
+    m_programScroll = was;
+}
+
+// 贴底。⚠ 立刻 setValue(maximum()) 常常滚不到底：
+//   ① 刚 insertWidget 的块还没参与布局，maximum() 还是旧值（加载会话最明显 —
+//      几十条消息一次性铺进去，还可能有一堆 deleteLater 的旧块等着回收）；
+//   ② 自动换行的长文本 / 图片标签，高度要到下一趟布局才定下来。
+// 所以立刻滚一次（流式追加时够用），再排一个 0ms 的 timer 在事件循环里滚一次，
+// 那次里面再补一个 60ms 的（等高度稳定）。timer 可重启 → 加载会话时几十次调用
+// 只排最后一次，不会堆一串回调把界面拖着来回跳。
 void AppWindow::scrollToBottom()
 {
     if (!m_scroll) return;
-    m_programScroll = true;
-    QScrollBar *bar = m_scroll->verticalScrollBar();
-    bar->setValue(bar->maximum());
-    m_programScroll = false;
+
+    snapToBottom();
+
+    if (!m_scrollTimer) {
+        m_scrollTimer = new QTimer(this);
+        m_scrollTimer->setSingleShot(true);
+        connect(m_scrollTimer, &QTimer::timeout, this, [this]() {
+            if (!m_scroll || !zdgd) return;          // 这期间用户自己往上翻了就别拽回来
+            snapToBottom();
+            QTimer::singleShot(60, this, [this]() {
+                if (!m_scroll || !zdgd) return;
+                snapToBottom();
+            });
+        });
+    }
+    m_scrollTimer->start(0);
 }
 
 void AppWindow::clearStream()
@@ -679,13 +722,19 @@ void AppWindow::clearStream()
     if (!m_streamLayout) return;
     while (m_streamLayout->count() > 1) {          // 末尾那个 stretch 要留着
         QLayoutItem *it = m_streamLayout->takeAt(0);
-        if (it->widget()) it->widget()->deleteLater();
+        if (it->widget()) {
+            // 先从布局摘下来还不够：widget 仍是 m_streamHost 的可见子控件，
+            // 停在旧几何位置上，会把宿主撑得比实际高 → 贴底时滚到「假底部」。
+            it->widget()->hide();
+            it->widget()->deleteLater();
+        }
         delete it;
     }
     m_chipRow = nullptr;
     m_chipFlow = nullptr;
     m_liveLabel = nullptr;
     m_liveKind.clear();
+    m_shownImgPaths.clear();                       // 新一轮/清空：图可以重新贴
     if (m_liveTimer && m_liveTimer->isActive()) m_liveTimer->stop();
     m_liveText.clear();
     m_livePending.clear();
@@ -814,6 +863,14 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("getFunctionCode"))  return QStringLiteral("🔎 看 ") + file(p1) + QLatin1Char('/') + p2;
     if (name == QLatin1String("replaceFunction"))  return QStringLiteral("✏ 改 ") + file(p1) + QLatin1Char('/') + p2;
     if (name == QLatin1String("run_python"))       return QStringLiteral("▶ 试跑一段");
+    if (name == QLatin1String("read_log"))         return QStringLiteral("📜 看日志") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 14));
+    if (name == QLatin1String("sqlite"))           return QStringLiteral("🗃 查库 ") + file(p1);
+    if (name == QLatin1String("w_files"))          return QStringLiteral("📄 批量写文件");
+    if (name == QLatin1String("pycheck"))          return QStringLiteral("🧾 全目录语法检查");
+    if (name == QLatin1String("cmd_conflicts"))    return QStringLiteral("🕸 查指令占用") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
+    if (name == QLatin1String("snapshot"))         return QStringLiteral("📸 快照") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
+    if (name == QLatin1String("text_width"))       return QStringLiteral("📐 算排版");
+    if (name == QLatin1String("run_timer"))        return QStringLiteral("⏱ 定时任务") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
     if (name == QLatin1String("exec_cmd"))         return QStringLiteral("⌨ ") + clip(p1, 26);
     if (name == QLatin1String("LoadPlugin"))       return QStringLiteral("🔄 重载插件");
     if (name == QLatin1String("uninstall_Plugin")) return QStringLiteral("⏏ 卸载插件");
@@ -830,10 +887,29 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     return QStringLiteral("🔧 ") + (name.isEmpty() ? QStringLiteral("工具") : name);
 }
 
+// 定义在本文件下面（loadimg 用）：从参数里解出本地图片绝对路径。
+// addToolChip 要拿它给弹窗取图，所以先声明（static 内部链接，声明/定义都在本文件）。
+static QStringList imgPathsFromArg(const QString &arg, const QString &baseDir);
+
 void AppWindow::addToolChip(const QString &name, const QString &args, const QString &result)
 {
     if (!m_streamLayout) return;
     if (!m_chipRow || !m_chipFlow) beginChipRow();
+
+    // 图片类工具：点开弹窗时顺带把图显示出来（loadimg 载入的、draw_image 刚生成的）
+    QStringList chipImages;
+    if (name == QLatin1String("loadimg")) {
+        chipImages = imgPathsFromArg(args, m_dir);
+    } else if (name == QLatin1String("draw_image")) {
+        // 返回形如「已生成图片：assets/xxx.png（...）」，路径相对插件目录
+        static const QRegularExpression reDrawn(QStringLiteral("已生成图片：([^（\\n\\r]+)"));
+        const auto md = reDrawn.match(result);
+        if (md.hasMatch()) {
+            const QString full = QFileInfo(QDir(m_dir).filePath(md.captured(1).trimmed())).absoluteFilePath();
+            if (QFileInfo::exists(full)) chipImages << full;
+        }
+    }
+    if (chipImages.size() > 4) chipImages = chipImages.mid(0, 4);
 
     const bool bad = result.contains(QStringLiteral("错误"))
                   || result.contains(QStringLiteral("失败"))
@@ -878,10 +954,71 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
                            " white-space:pre-wrap; font-size:12px;'>%1</pre>")
                 .arg(result.toHtmlEscaped());
 
-    connect(chip, &QPushButton::clicked, this, [this, name, html]() {
-        showDetailDialog(name, html);
+    connect(chip, &QPushButton::clicked, this, [this, name, html, chipImages]() {
+        showDetailDialog(name, html, chipImages);
     });
     m_chipFlow->addWidget(chip);
+    // 画完/看完的图直接贴进对话流（不用点开弹窗才看得到）
+    if (!chipImages.isEmpty()) addToolImage(chipImages);
+    if (zdgd) scrollToBottom();
+}
+
+// 图片类工具的结果（draw_image 画的、loadimg 看的）直接贴进对话流：
+// 以前只有一个「🖼 看 xxx.png」标签，画完想看一眼效果还得点开弹窗。
+// 出图走和正文同一条路（<a href="img:.."><img></a> + attachRichLabel），
+// 单击图 = 大图预览；尺度 360 和正文一致，最多 4 张，别把右栏撑成瀑布。
+void AppWindow::addToolImage(const QStringList &images)
+{
+    if (!m_streamLayout || images.isEmpty()) return;
+
+    QWidget *row = new QWidget(m_streamHost);
+    QVBoxLayout *v = new QVBoxLayout(row);
+    v->setContentsMargins(0, 2, 0, 6);
+    v->setSpacing(4);
+
+    int shown = 0;
+    for (const QString &p : images) {
+        if (shown >= 4) break;
+        if (m_shownImgPaths.contains(p)) continue;     // draw_image 画完贴过，loadimg 再看就别重复
+
+        QImageReader r(p);                       // 只读文件头拿尺寸，不解码整张图
+        const QSize sz = r.size();
+        if (!sz.isValid() || sz.width() <= 0 || sz.height() <= 0) continue;
+
+        int w = sz.width(), h = sz.height();
+        const int kMax = 360;
+        if (w > kMax || h > kMax) {
+            const double k = qMin(double(kMax) / w, double(kMax) / h);
+            w = qMax(1, qRound(w * k));
+            h = qMax(1, qRound(h * k));
+        }
+
+        const QString url = QUrl::fromLocalFile(p).toString();
+        QLabel *img = new QLabel(row);
+        img->setTextFormat(Qt::RichText);
+        img->setText(QStringLiteral("<a href=\"img:%1\" style=\"text-decoration:none;\">"
+                                    "<img src=\"%1\" width=\"%2\" height=\"%3\"></a>")
+                         .arg(url.toHtmlEscaped()).arg(w).arg(h));
+        img->setStyleSheet(QStringLiteral("background:#FFFFFF; border:1px solid #EFE2D2;"
+                                          " border-radius:8px; padding:4px;"));
+        img->setCursor(Qt::PointingHandCursor);
+        attachRichLabel(img);
+
+        QLabel *cap = new QLabel(QStringLiteral("<span style='color:#9A9384; font-size:12px;'>%1　%2×%3</span>")
+                                     .arg(QFileInfo(p).fileName().toHtmlEscaped())
+                                     .arg(sz.width()).arg(sz.height()), row);
+        v->addWidget(img);
+        v->addWidget(cap);
+        m_shownImgPaths.insert(p);
+        ++shown;
+    }
+
+    if (shown == 0) { row->deleteLater(); return; }
+
+    m_streamLayout->insertWidget(m_streamLayout->count() - 1, row);
+    m_chipRow = nullptr;                         // 图之后再来标签就另起一行
+    m_chipFlow = nullptr;
+    m_liveLabel = nullptr;
     if (zdgd) scrollToBottom();
 }
 
@@ -933,13 +1070,53 @@ void AppWindow::buildLineDiff(const QString &oldText, const QString &newText,
     }
 }
 
-void AppWindow::showDetailDialog(const QString &title, const QString &html)
+void AppWindow::showDetailDialog(const QString &title, const QString &html, const QStringList &images)
 {
     QDialog dlg(this);
     dlg.setWindowTitle(title);
     dlg.resize(800, 560);
 
     QVBoxLayout *v = new QVBoxLayout(&dlg);
+
+    // 图片类工具（loadimg / draw_image）：先把图亮出来。
+    // 以前点开只有一段「已把 N 张图片载入上下文」的文字，想确认到底载的是哪张图
+    // 还得自己去目录里翻 —— 这里直接把图贴在弹窗顶上（最多 4 张，缩略显示，原图不放大）。
+    QStringList shownImgs;
+    for (const QString &p : images) {
+        if (shownImgs.size() >= 4) break;
+        if (QImage(p).isNull()) continue;          // 路径没了/格式不支持就跳过，别弹个破图
+        shownImgs << p;
+    }
+    if (!shownImgs.isEmpty()) {
+        QScrollArea *sc = new QScrollArea(&dlg);
+        sc->setWidgetResizable(true);
+        sc->setFrameShape(QFrame::NoFrame);
+        sc->setMaximumHeight(shownImgs.size() > 1 ? 380 : 420);   // 多张时窗口别长成一根竹竿
+        QWidget *box = new QWidget;
+        QVBoxLayout *bv = new QVBoxLayout(box);
+        bv->setContentsMargins(0, 0, 0, 0);
+        bv->setSpacing(8);
+        for (const QString &p : shownImgs) {
+            const QImage im(p);
+            const QPixmap px = QPixmap::fromImage(
+                (im.width() > 760 || im.height() > 360)
+                    ? im.scaled(760, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+                    : im);
+            QLabel *cap = new QLabel(QStringLiteral("<span style='color:#8A8172; font-size:12px;'>%1　%2×%3</span>")
+                                         .arg(QFileInfo(p).fileName().toHtmlEscaped())
+                                         .arg(im.width()).arg(im.height()), box);
+            QLabel *lb = new QLabel(box);
+            lb->setPixmap(px);
+            lb->setAlignment(Qt::AlignCenter);
+            lb->setToolTip(QStringLiteral("原图：%1\n%2×%3").arg(p).arg(im.width()).arg(im.height()));
+            bv->addWidget(cap);
+            bv->addWidget(lb);
+        }
+        bv->addStretch(1);
+        sc->setWidget(box);
+        v->addWidget(sc);
+    }
+
     QTextBrowser *tb = new QTextBrowser(&dlg);
     tb->setHtml(html);
     tb->setOpenExternalLinks(true);
@@ -962,6 +1139,584 @@ void AppWindow::showDetailDialog(const QString &title, const QString &html)
 
     dlg.exec();
 }
+
+// ══════════════════ 代码备份（内置快照，像 git 但不用装 git）══════════════════
+// 存放：<exe>/data/ai_backups/<插件名>_<路径哈希>/
+//   ├ objects/<sha1前2位>/<sha1>      ← 文件内容只存一份（按内容寻址）
+//   └ <yyyyMMdd-HHmmss>/manifest.json ← 每版只有清单：p=相对路径 s=大小 h=内容哈希
+// 以前每版都把整个目录复制一份，20 版 = 20 份完全相同的图片/字体；
+// 现在同一份内容只落一次盘，没改过的文件新版本只是清单里多一行。
+// 老版本目录（整份拷贝、manifest 里没有 h）仍然能读/对比/回滚。
+// 插件目录里**不加任何文件**（发布包干净）。
+// 跳过：__pycache__ / .git / node_modules / *.pyc / *.log / ai对话.json / >32MB 的大文件。
+static bool backupSkipName(const QString &name)
+{
+    const QString l = name.toLower();
+    return l == QLatin1String("__pycache__") || l == QLatin1String(".git")
+        || l == QLatin1String("node_modules")   || l == QLatin1String(".idea")
+        || l == QLatin1String(".vscode")        || l == QLatin1String(".ai_backup");
+}
+
+static bool backupSkipRel(const QString &rel, qint64 size)
+{
+    const QString l = rel.toLower();
+    const QStringList segs = l.split(QLatin1Char('/'));
+    for (const QString &s : segs)
+        if (backupSkipName(s)) return true;
+    if (l.endsWith(QStringLiteral(".pyc")) || l.endsWith(QStringLiteral(".log"))
+        || l.endsWith(QStringLiteral(".tmp")) || l.endsWith(QStringLiteral(".bak")))
+        return true;
+    if (l.endsWith(QStringLiteral("ai对话.json"))) return true;
+    if (size > 32LL * 1024 * 1024) return true;
+    return false;
+}
+
+// 扫一遍插件目录：返回相对路径（正斜杠）+ 大小
+static void backupScan(const QString &dir, QStringList *rels, QVector<qint64> *sizes)
+{
+    if (rels) rels->clear();
+    if (sizes) sizes->clear();
+    QDir root(dir);
+    QDirIterator it(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString p = it.next();
+        const QFileInfo fi = it.fileInfo();
+        const QString rel = root.relativeFilePath(p).replace(QLatin1Char('\\'), QLatin1Char('/'));
+        if (backupSkipRel(rel, fi.size())) continue;
+        if (rels)  rels->append(rel);
+        if (sizes) sizes->append(fi.size());
+    }
+}
+
+static QJsonObject backupReadManifest(const QString &verDir)
+{
+    QFile f(verDir + QStringLiteral("/manifest.json"));
+    if (!f.open(QIODevice::ReadOnly)) return QJsonObject();
+    const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    return o;
+}
+
+// 文件内容 SHA1（分块读：单个文件最大 32MB，别一口气塞内存）
+static QString backupHashFile(const QString &path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return QString();
+    QCryptographicHash h(QCryptographicHash::Sha1);
+    while (!f.atEnd()) {
+        const QByteArray chunk = f.read(1 << 20);
+        if (chunk.isEmpty()) break;
+        h.addData(chunk);
+    }
+    f.close();
+    return QString::fromLatin1(h.result().toHex());
+}
+
+// 对象池里某个内容哈希的落盘位置
+static QString backupObjPath(const QString &root, const QString &hash)
+{
+    return root + QStringLiteral("/objects/") + hash.left(2) + QLatin1Char('/') + hash;
+}
+
+// 这一版里某个文件的实际来源：新格式去对象池取，老格式（无 h）还在版本目录里
+static QString backupFileSrc(const QString &verDir, const QString &hash, const QString &rel)
+{
+    if (hash.isEmpty()) return verDir + QLatin1Char('/') + rel;
+    return backupObjPath(QFileInfo(verDir).absolutePath(), hash);
+}
+
+// 版本目录列表（目录名就是时间戳）—— 必须把对象池 objects 排掉，
+// 否则它会被当成"最新一版"，自动备份的「内容没变就不存」永远判不中。
+static QStringList backupVersionDirs(const QString &root)
+{
+    QStringList out;
+    const QStringList ds = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QString &d : ds)
+        if (d != QLatin1String("objects")) out << d;
+    return out;
+}
+
+static QString backupSizeText(qint64 n)
+{
+    if (n < 1024) return QStringLiteral("%1 B").arg(n);
+    if (n < 1024 * 1024) return QStringLiteral("%1 KB").arg(n / 1024.0, 0, 'f', 1);
+    return QStringLiteral("%1 MB").arg(n / 1048576.0, 0, 'f', 1);
+}
+
+QString AppWindow::backupsRoot(const QString &dir)
+{
+    QString key = QDir::cleanPath(dir);
+    key.replace(QLatin1Char('\\'), QLatin1Char('/'));
+
+    QString name = QFileInfo(QDir::cleanPath(dir)).fileName();
+    if (name.isEmpty()) name = QStringLiteral("plugin");
+    name.replace(QRegularExpression(QStringLiteral("[\\\\/:*?\"<>|]")), QStringLiteral("_"));
+
+    return QCoreApplication::applicationDirPath()
+         + QStringLiteral("/data/ai_backups/") + name
+         + QLatin1Char('_') + QString::number(qHash(key.toLower()), 16);
+}
+
+QString AppWindow::backupSigOf(const QString &dir)
+{
+    QStringList rels;
+    QVector<qint64> sizes;
+    backupScan(dir, &rels, &sizes);
+
+    const QDir root(dir);
+    QStringList parts;
+    parts.reserve(rels.size());
+    for (int i = 0; i < rels.size(); ++i) {
+        const QFileInfo fi(root.filePath(rels[i]));
+        parts << QStringLiteral("%1|%2|%3").arg(rels[i]).arg(sizes[i])
+                                                   .arg(fi.lastModified().toMSecsSinceEpoch());
+    }
+    parts.sort();
+    return QString::number(qHash(parts.join(QLatin1Char('\n'))), 16);
+}
+
+void AppWindow::makeBackup(const QString &reason, bool autoSnap)
+{
+    if (m_dir.isEmpty() || !QDir(m_dir).exists()) return;
+
+    const QString root = backupsRoot(m_dir);
+    if (!QDir().mkpath(root)) return;
+
+    const QString sig = backupSigOf(m_dir);
+
+    // 已有版本（目录名就是时间戳，字典序 = 时间序；objects 不算版本）
+    QStringList vers = backupVersionDirs(root);
+    if (!vers.isEmpty()) {
+        // 自动备份：和最新一版内容一模一样就不建，免得每轮闲聊都刷一条
+        const QJsonObject last = backupReadManifest(root + QLatin1Char('/') + vers.last());
+        if (autoSnap && last.value(QStringLiteral("sig")).toString() == sig) return;
+    }
+
+    const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+    QString verDir = root + QLatin1Char('/') + stamp;
+    for (int n = 2; QDir(verDir).exists(); ++n)            // 同一秒存两次
+        verDir = root + QLatin1Char('/') + stamp + QStringLiteral("-%1").arg(n);
+    if (!QDir().mkpath(verDir)) return;
+
+    QStringList rels;
+    QVector<qint64> sizes;
+    backupScan(m_dir, &rels, &sizes);
+
+    const QDir src(m_dir);
+    QJsonArray files, failed;
+    qint64 total = 0;
+
+    // 上一版清单：size + 修改时间都没变的文件直接复用哈希，
+    // 免得每轮对话结束都把几十 MB 的图片从头读一遍算 SHA1。
+    QHash<QString, QPair<qint64, QString>> prevH;      // rel -> (mtimeMs, hash)
+    if (!vers.isEmpty()) {
+        const QJsonArray pfs = backupReadManifest(root + QLatin1Char('/') + vers.last())
+                                   .value(QStringLiteral("files")).toArray();
+        for (const QJsonValue &fv : pfs) {
+            const QJsonObject fo = fv.toObject();
+            const QString h = fo.value(QStringLiteral("h")).toString();
+            if (h.isEmpty()) continue;
+            prevH.insert(fo.value(QStringLiteral("p")).toString(),
+                         qMakePair(static_cast<qint64>(fo.value(QStringLiteral("t")).toDouble()), h));
+        }
+    }
+
+    for (int i = 0; i < rels.size(); ++i) {
+        const QString rel = rels[i];
+        const QString srcPath = src.filePath(rel);
+        const QFileInfo sfi(srcPath);
+        const qint64 mt = sfi.lastModified().toMSecsSinceEpoch();
+
+        // 按内容寻址：同样的文件（图片/字体/资源）整棵历史里只落一次盘
+        QString hash;
+        const auto pi = prevH.constFind(rel);
+        if (pi != prevH.constEnd() && pi->first == mt && sfi.size() == sizes[i])
+            hash = pi->second;                          // 上一版算过，内容没动
+        else
+            hash = backupHashFile(srcPath);
+        if (hash.isEmpty()) { failed.append(rel); continue; }
+
+        const QString objPath = backupObjPath(root, hash);
+        if (!QFileInfo::exists(objPath)) {
+            QDir().mkpath(QFileInfo(objPath).absolutePath());
+            // 先写 .part 再改名：中途失败不会留下半截对象被当成"已存好"
+            const QString tmp = objPath + QStringLiteral(".part");
+            QFile::remove(tmp);
+            if (!QFile::copy(srcPath, tmp) || (!QFile::rename(tmp, objPath) && !QFileInfo::exists(objPath))) {
+                QFile::remove(tmp);
+                failed.append(rel);
+                continue;
+            }
+            QFile::remove(tmp);
+        }
+
+        QJsonObject fo;
+        fo[QStringLiteral("p")] = rel;
+        fo[QStringLiteral("s")] = sizes[i];
+        fo[QStringLiteral("h")] = hash;
+        fo[QStringLiteral("t")] = static_cast<double>(mt);
+        files.append(fo);
+        total += sizes[i];
+    }
+
+    QJsonObject man;
+    man[QStringLiteral("time")]   = QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+    man[QStringLiteral("dir")]    = m_dir;
+    man[QStringLiteral("reason")] = reason;
+    man[QStringLiteral("auto")]   = autoSnap;
+    man[QStringLiteral("sig")]    = sig;
+    man[QStringLiteral("bytes")]  = total;
+    man[QStringLiteral("files")]  = files;
+    if (!failed.isEmpty()) man[QStringLiteral("failed")] = failed;
+    W_file(verDir + QStringLiteral("/manifest.json"),
+           QJsonDocument(man).toJson(QJsonDocument::Indented));
+
+    // 留最近 20 版，再多删最旧的（连目录一起）
+    const int kKeep = 20;
+    vers = backupVersionDirs(root);
+    while (vers.size() > kKeep) {
+        const QString old = vers.takeFirst();
+        QDir(root + QLatin1Char('/') + old).removeRecursively();
+    }
+
+    // 对象池 GC：删掉已经没有任何版本引用的对象（否则删旧版只删了清单，实体还占着盘）。
+    // 老格式版本（整份拷贝、无 h）不参与，它们的实体在版本目录里，跟着 removeRecursively 一起走。
+    {
+        QSet<QString> used;
+        const QStringList allVers = backupVersionDirs(root);
+        for (const QString &d : allVers) {
+            const QJsonArray fs = backupReadManifest(root + QLatin1Char('/') + d)
+                                      .value(QStringLiteral("files")).toArray();
+            for (const QJsonValue &fv : fs) {
+                const QString h = fv.toObject().value(QStringLiteral("h")).toString();
+                if (!h.isEmpty()) used.insert(h);
+            }
+        }
+        QDirIterator oi(root + QStringLiteral("/objects"), QDir::Files, QDirIterator::Subdirectories);
+        while (oi.hasNext()) {
+            const QString p = oi.next();
+            if (!used.contains(QFileInfo(p).fileName())) QFile::remove(p);
+        }
+    }
+}
+
+// 把某个版本覆盖回插件目录。deleteExtra=true 时，快照里没有的文件也删掉。
+static bool backupRestore(const QString &targetDir, const QString &verDir,
+                          bool deleteExtra, QString *err, int *restored)
+{
+    const QJsonObject m = backupReadManifest(verDir);
+    if (m.isEmpty()) {
+        if (err) *err = QStringLiteral("这一版的 manifest.json 读不了");
+        return false;
+    }
+
+    QStringList failed;
+    QSet<QString> wanted;
+    const QJsonArray files = m.value(QStringLiteral("files")).toArray();
+    int ok = 0;
+    for (const QJsonValue &v : files) {
+        const QJsonObject fo = v.toObject();
+        const QString rel = fo.value(QStringLiteral("p")).toString();
+        if (rel.isEmpty()) continue;
+        wanted.insert(rel);
+
+        // 新格式从对象池取内容（h = 内容哈希），老格式还在版本目录里
+        const QString src = backupFileSrc(verDir, fo.value(QStringLiteral("h")).toString(), rel);
+        const QString dst = QDir(targetDir).filePath(rel);
+        if (!QFileInfo::exists(src)) { failed << rel; continue; }
+
+        QDir().mkpath(QFileInfo(dst).absolutePath());
+        if (QFileInfo::exists(dst) && !QFile::remove(dst)) { failed << rel; continue; }
+        if (QFile::copy(src, dst)) ++ok;
+        else failed << rel;
+    }
+
+    if (deleteExtra) {
+        QStringList rels;
+        QVector<qint64> sizes;
+        backupScan(targetDir, &rels, &sizes);
+        for (const QString &rel : std::as_const(rels)) {
+            if (wanted.contains(rel)) continue;
+            QFile::remove(QDir(targetDir).filePath(rel));     // 快照里没有 = 后来新加的
+        }
+    }
+
+    if (restored) *restored = ok;
+    if (!failed.isEmpty()) {
+        if (err) *err = QStringLiteral("%1 个文件没写回去：%2")
+                            .arg(failed.size()).arg(failed.mid(0, 8).join(QStringLiteral("、")));
+        return false;
+    }
+    return true;
+}
+
+void AppWindow::showBackupDialog()
+{
+    if (m_dir.isEmpty() || !QDir(m_dir).exists()) {
+        QMessageBox::information(this, QStringLiteral("还没打开插件"),
+                                 QStringLiteral("先点「打开文件夹」选一个插件目录，再来看备份。"));
+        return;
+    }
+
+    const QString root = backupsRoot(m_dir);
+    QDir().mkpath(root);
+
+    QDialog dlg(this);
+    dlg.setWindowTitle(QStringLiteral("代码备份 · %1")
+                           .arg(QFileInfo(QDir::cleanPath(m_dir)).fileName()));
+    dlg.resize(900, 600);
+
+    QVBoxLayout *v = new QVBoxLayout(&dlg);
+    v->setContentsMargins(12, 12, 12, 12);
+    v->setSpacing(8);
+
+    QLabel *tip = new QLabel(QStringLiteral(
+        "每轮对话结束自动存一版（内容没变就不存）。备份放在 data/ai_backups，插件目录里不会多出文件。\n"
+        "同一份内容只存一次（按 SHA1 去重），所以图片/字体/资源不会每版重复拷贝，每版实际只多一个清单。\n"
+        "回滚前会先把当前状态再存一版，所以不会丢东西。"), &dlg);
+    tip->setStyleSheet(QStringLiteral("color:#8A8172;"));
+    v->addWidget(tip);
+
+    QHBoxLayout *body = new QHBoxLayout;
+    body->setSpacing(10);
+
+    QListWidget *list = new QListWidget(&dlg);
+    list->setMinimumWidth(240);
+    list->setMaximumWidth(300);
+    list->setFrameShape(QFrame::StyledPanel);
+
+    QTextBrowser *view = new QTextBrowser(&dlg);
+    view->setOpenExternalLinks(false);
+    QFont vf(QStringLiteral("Microsoft YaHei UI"));
+    vf.setPointSize(9);
+    view->setFont(vf);
+
+    body->addWidget(list);
+    body->addWidget(view, 1);
+    v->addLayout(body, 1);
+
+    QHBoxLayout *btns = new QHBoxLayout;
+    QPushButton *snapBtn    = new QPushButton(QStringLiteral("立即备份"), &dlg);
+    QPushButton *diffBtn    = new QPushButton(QStringLiteral("对比当前"), &dlg);
+    QPushButton *restoreBtn = new QPushButton(QStringLiteral("回滚到这一版"), &dlg);
+    QPushButton *openDirBtn = new QPushButton(QStringLiteral("打开备份文件夹"), &dlg);
+    QPushButton *closeBtn   = new QPushButton(QStringLiteral("关闭"), &dlg);
+    btns->addWidget(snapBtn);
+    btns->addWidget(diffBtn);
+    btns->addStretch(1);
+    btns->addWidget(restoreBtn);
+    btns->addWidget(openDirBtn);
+    btns->addWidget(closeBtn);
+    v->addLayout(btns);
+
+    // 选中版本的目录（空 = 没选）
+    auto curVer = [list]() -> QString {
+        auto *it = list->currentItem();
+        return it ? it->data(Qt::UserRole).toString() : QString();
+    };
+
+    // 右侧：这版的文件清单
+    auto showManifest = [view](const QString &verDir) {
+        const QJsonObject m = backupReadManifest(verDir);
+        if (m.isEmpty()) { view->setHtml(QStringLiteral("<p>这一版读不出来。</p>")); return; }
+
+        QString html = QStringLiteral("<div style='font-size:10pt;'>");
+        html += QStringLiteral("<p><b>%1</b><br>%2</p>")
+                    .arg(m.value(QStringLiteral("time")).toString().toHtmlEscaped(),
+                         m.value(QStringLiteral("reason")).toString().toHtmlEscaped());
+        html += QStringLiteral("<p style='color:#8A8172;'>目录：%1<br>共 %2 个文件 · %3</p>")
+                    .arg(QDir::toNativeSeparators(m.value(QStringLiteral("dir")).toString()).toHtmlEscaped(),
+                         QString::number(m.value(QStringLiteral("files")).toArray().size()),
+                         backupSizeText(static_cast<qint64>(m.value(QStringLiteral("bytes")).toDouble())));
+        html += QStringLiteral("<hr><table width='100%' cellspacing='0' cellpadding='3'>");
+        const QJsonArray files = m.value(QStringLiteral("files")).toArray();
+        int shown = 0;
+        for (const QJsonValue &fv : files) {
+            if (shown++ >= 300) { html += QStringLiteral("<tr><td>…还有 %1 个</td></tr>").arg(files.size() - 300); break; }
+            const QJsonObject fo = fv.toObject();
+            html += QStringLiteral("<tr><td>%1</td><td align='right' style='color:#8A8172;'>%2</td></tr>")
+                        .arg(fo.value(QStringLiteral("p")).toString().toHtmlEscaped(),
+                             backupSizeText(static_cast<qint64>(fo.value(QStringLiteral("s")).toDouble())));
+        }
+        html += QStringLiteral("</table></div>");
+        view->setHtml(html);
+    };
+
+    // 重建版本列表
+    auto reload = [&]() {
+        const QString keep = curVer();
+        list->clear();
+        QStringList vers = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot,
+                                                QDir::Name | QDir::Reversed);
+        vers.removeAll(QStringLiteral("objects"));          // 对象池不是版本
+        for (const QString &d : vers) {
+            const QString vd = root + QLatin1Char('/') + d;
+            const QJsonObject m = backupReadManifest(vd);
+            if (m.isEmpty()) continue;
+
+            const QString t = m.value(QStringLiteral("time")).toString();
+            const QString when = t.size() >= 16 ? t.mid(5, 11) : t;      // MM-dd HH:mm
+            const int n = m.value(QStringLiteral("files")).toArray().size();
+            auto *it = new QListWidgetItem(
+                QStringLiteral("%1  %2 · %3 文件")
+                    .arg(when,
+                         m.value(QStringLiteral("auto")).toBool() ? QStringLiteral("自动")
+                                                                  : QStringLiteral("手动"),
+                         QString::number(n)),
+                list);
+            it->setData(Qt::UserRole, vd);
+            it->setToolTip(QStringLiteral("%1\n%2")
+                               .arg(t, m.value(QStringLiteral("reason")).toString()));
+            if (vd == keep) list->setCurrentItem(it);
+        }
+        if (!list->currentItem() && list->count() > 0) list->setCurrentRow(0);
+        if (list->count() == 0) {
+            view->setHtml(QStringLiteral("<p style='color:#8A8172;'>还没有备份。点「立即备份」存一版，"
+                                         "以后每轮对话结束也会自动存。</p>"));
+        }
+    };
+
+    auto syncButtons = [&]() {
+        const bool has = !curVer().isEmpty();
+        diffBtn->setEnabled(has);
+        restoreBtn->setEnabled(has);
+    };
+
+    connect(list, &QListWidget::currentRowChanged, &dlg, [&](int) {
+        const QString vd = curVer();
+        if (vd.isEmpty()) view->clear();
+        else showManifest(vd);
+        syncButtons();
+    });
+
+    connect(snapBtn, &QPushButton::clicked, &dlg, [&]() {
+        makeBackup(QStringLiteral("手动备份（%1）")
+                       .arg(QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"))), false);
+        reload();
+    });
+
+    connect(diffBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString vd = curVer();
+        if (vd.isEmpty()) return;
+        const QJsonObject m = backupReadManifest(vd);
+        const QJsonArray files = m.value(QStringLiteral("files")).toArray();
+
+        // 快照里的文件集合（用来找出「当前目录新加的」）
+        QSet<QString> inSnap;
+        QString html;
+        int changed = 0;
+        int same = 0;
+
+        for (const QJsonValue &fv : files) {
+            const QJsonObject fo = fv.toObject();
+            const QString rel = fo.value(QStringLiteral("p")).toString();
+            if (rel.isEmpty()) continue;
+            inSnap.insert(rel);
+
+            // 内容在对象池里（新格式）或版本目录里（老格式）
+            const QString snap = backupFileSrc(vd, fo.value(QStringLiteral("h")).toString(), rel);
+            const QString cur  = QDir(m_dir).filePath(rel);
+
+            if (!QFileInfo::exists(cur)) {
+                html += QStringLiteral("<h4 style='color:#A33A3A;'>− 被删掉：%1</h4>")
+                            .arg(rel.toHtmlEscaped());
+                ++changed;
+                continue;
+            }
+
+            QFile fa(snap), fb(cur);
+            if (!fa.open(QIODevice::ReadOnly) || !fb.open(QIODevice::ReadOnly)) continue;
+            const QByteArray a = fa.readAll();
+            const QByteArray b = fb.readAll();
+            fa.close(); fb.close();
+            if (a == b) { ++same; continue; }
+
+            // 二进制（前 4KB 内有 \0）不做行级 diff，只提示变了
+            const auto isBin = [](const QByteArray &x) {
+                return x.left(4096).contains('\0');
+            };
+            if (isBin(a) || isBin(b)) {
+                html += QStringLiteral("<h4>⋯ 内容变了（二进制）：%1</h4>").arg(rel.toHtmlEscaped());
+                ++changed;
+                continue;
+            }
+
+            QString dh, ds;
+            buildLineDiff(QString::fromUtf8(a), QString::fromUtf8(b), &dh, &ds);
+            html += QStringLiteral("<h4>%1 <span style='color:#8A8172; font-weight:normal;'>%2</span></h4>%3")
+                        .arg(rel.toHtmlEscaped(), ds.toHtmlEscaped(), dh);
+            ++changed;
+        }
+
+        // 当前目录里有、快照里没有 = 后来新加的
+        QStringList rels;
+        QVector<qint64> sizes;
+        backupScan(m_dir, &rels, &sizes);
+        for (const QString &rel : std::as_const(rels)) {
+            if (inSnap.contains(rel)) continue;
+            html += QStringLiteral("<h4 style='color:#1F6B3B;'>+ 新增：%1</h4>").arg(rel.toHtmlEscaped());
+            ++changed;
+        }
+
+        if (changed == 0)
+            html = QStringLiteral("<p>和<strong>当前目录完全一样</strong>（%1 个文件都没变）。</p>").arg(same);
+        else
+            html = QStringLiteral("<p style='color:#8A8172;'>%1 处不同 · %2 个文件没变</p>")
+                       .arg(changed).arg(same) + html;
+
+        view->setHtml(html);
+    });
+
+    connect(restoreBtn, &QPushButton::clicked, &dlg, [&]() {
+        const QString vd = curVer();
+        if (vd.isEmpty()) return;
+        if (m_stream || m_drawing) {
+            QMessageBox::information(&dlg, QStringLiteral("正在忙"),
+                                     QStringLiteral("AI 还在跑（或正在画图），等这一轮结束再回滚，"
+                                                    "不然文件正被写，回滚结果不可靠。"));
+            return;
+        }
+
+        QMessageBox box(&dlg);
+        box.setIcon(QMessageBox::Warning);
+        box.setWindowTitle(QStringLiteral("回滚"));
+        box.setText(QStringLiteral("把这一版的文件覆盖回插件目录？\n\n%1\n\n"
+                                   "回滚前会先把当前状态自动存一版，所以现在的内容不会丢。")
+                        .arg(QDir::toNativeSeparators(m_dir)));
+        QCheckBox *delExtra = new QCheckBox(
+            QStringLiteral("同时删掉快照里没有的文件（后来新加的会被删）"), &dlg);
+        box.setCheckBox(delExtra);
+        QPushButton *okBtn = box.addButton(QStringLiteral("回滚"), QMessageBox::DestructiveRole);
+        box.addButton(QStringLiteral("取消"), QMessageBox::RejectRole);
+        box.exec();
+        if (box.clickedButton() != okBtn) return;
+
+        makeBackup(QStringLiteral("回滚前自动备份"), true);
+
+        QString err;
+        int restored = 0;
+        if (backupRestore(m_dir, vd, delExtra->isChecked(), &err, &restored)) {
+            reload();
+            QMessageBox::information(&dlg, QStringLiteral("回滚完成"),
+                                     QStringLiteral("已写回 %1 个文件。").arg(restored));
+            addTextEvent(MessageType::AI,
+                         QStringLiteral("代码已回滚到 %1（写回 %2 个文件）")
+                             .arg(QFileInfo(vd).fileName()).arg(restored));
+        } else {
+            QMessageBox::warning(&dlg, QStringLiteral("回滚没完全成功"), err);
+        }
+    });
+
+    connect(openDirBtn, &QPushButton::clicked, &dlg, [root]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(root));
+    });
+    connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+    reload();
+    syncButtons();
+    dlg.exec();
+}
+
 
 // 极简 markdown：只处理粗体 / 行内代码 / 标题 / 列表符号 / 换行 + 图片。
 // 目的是「看得懂」，不是排版引擎 —— 代码块只去围栏，不再做成深色框。
@@ -1780,6 +2535,17 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     connect(openBtn, &QPushButton::clicked, this, &AppWindow::openFolder);
     v->addWidget(openBtn);
 
+    // 代码备份 / 回滚（像 git 一样留版本，但存在 data/ai_backups，不动插件目录）
+    QPushButton *backupBtn = new QPushButton(QStringLiteral("🗂 代码备份"), left);
+    backupBtn->setObjectName(QStringLiteral("topBtn"));
+    backupBtn->setCursor(Qt::PointingHandCursor);
+    backupBtn->setFocusPolicy(Qt::NoFocus);
+    backupBtn->setFixedHeight(30);
+    backupBtn->setToolTip(QStringLiteral("看这个插件的所有历史版本：对比当前、一键回滚\n"
+                                         "每轮对话结束会自动存一版（内容没变就不存），插件目录里不会多出文件"));
+    connect(backupBtn, &QPushButton::clicked, this, &AppWindow::showBackupDialog);
+    v->addWidget(backupBtn);
+
     // 对话模型
     QHBoxLayout *mrow = new QHBoxLayout;
     mrow->setSpacing(8);
@@ -2121,36 +2887,106 @@ void AppWindow::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
     updatePathLabel();
+
+    // 宽度变了，长文本重新换行、总高度跟着变 → 原本贴在底部的视图会「离底」。
+    // 只在跟随状态下补一次（用户自己往上翻了就别把他拽回来）。
+    if (zdgd && m_scroll) scrollToBottom();
 }
+// _state.json 里「用户明确点了新对话」的标记（value 用这个，而不是把键删掉）。
+// 区别在于：键不存在 = 从没记过 → 打开时捡最近的会话；值是它 = 就是要空白。
+static const char *const kSessionNewChatTag = "__new_chat__";
+
+// 会话列表 / 会话归属比较插件目录时先归一化（大小写 / 斜杠 / 尾斜杠）。
+// 注意：定义必须放在 Folder() 之前 —— 它在那里就要用（C3861 的坑踩过一次）。
+static QString normPlugDir(const QString &d)
+{
+    if (d.trimmed().isEmpty()) return QString();
+    return QDir::cleanPath(QDir(d).absolutePath()).toLower();
+}
+
 void AppWindow::Folder()
 {
     updatePathLabel();
 
-    // 目录里那份 ai对话.json 是「这个插件上一次的上下文」，没会话 id 时优先用它
-    sxw = QJsonObject();
+    // 目录里那份 ai对话.json 是「这个插件上一次的上下文」—— 只在**找不到会话文件**时才会用它。
+    // 真正的权威是 data/ai_sessions/<id>.json：它有 title、有几条消息、是不是当前这条，都写全了。
+    QJsonObject sxwInDir;
     if (!m_dir.isEmpty()) {
         QFile file(QDir(m_dir).filePath(QStringLiteral("ai对话.json")));
         if (file.open(QIODevice::ReadOnly | QIODevice::Text)) {
             const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
             file.close();
-            if (doc.isObject()) sxw = doc.object();
+            if (doc.isObject()) sxwInDir = doc.object();
         }
+    }
+    sxw = sxwInDir;
+
+    // 接上这个插件「上次写的那份会话」，没有就打开这个目录**最近修改的那一条**（左栏排第一的）。
+    // ⚠ 以前这里只把 m_sessionId 从 _state.json 拿出来，sxw 却始终取自 ai对话.json ——
+    //   两者可能是两条不同的会话（点过别的会话、或上一句没发出去就关了窗口）。
+    //   一旦不一致，下一次 saveSession 就会把 A 的内容写进 B 的文件，B 的内容**整条被抹掉**。
+    //   所以：先定会话文件，再**从该文件读内容**，绝不拿另一份来凑。
+    m_sessionId.clear();
+    m_sessionTitle.clear();
+
+    QString sid, sessFile;
+    bool wantBlank = false;          // 明确点过「新对话」→ 打开时给空白，不自动捡最近的会话
+    if (!m_dir.isEmpty()) {
+        sid = sessionIdForDir(m_dir);
+        if (sid == QLatin1String(kSessionNewChatTag)) { sid.clear(); wantBlank = true; }
+        if (!sid.isEmpty()) {
+            sessFile = sessionsDir() + QLatin1Char('/') + sid + QStringLiteral(".json");
+            if (!QFileInfo::exists(sessFile)) { sid.clear(); sessFile.clear(); }
+        }
+        if (sid.isEmpty() && !wantBlank) {
+            const QFileInfoList fs = QDir(sessionsDir())
+                                         .entryInfoList(QStringList() << QStringLiteral("*.json"),
+                                                        QDir::Files, QDir::Time);
+            const QString want = normPlugDir(m_dir);
+            for (const QFileInfo &fi : fs) {
+                if (fi.fileName().startsWith(QLatin1Char('_'))) continue;      // _state.json
+                QFile sf(fi.absoluteFilePath());
+                if (!sf.open(QIODevice::ReadOnly)) continue;
+                const QJsonObject so = QJsonDocument::fromJson(sf.readAll()).object();
+                sf.close();
+                if (normPlugDir(so.value(QStringLiteral("dir")).toString()) == want) {
+                    sid = fi.completeBaseName();
+                    sessFile = fi.absoluteFilePath();
+                    break;
+                }
+            }
+        }
+    }
+
+    bool loadedFromSession = false;
+    if (!sid.isEmpty() && !sessFile.isEmpty()) {
+        QFile sf(sessFile);
+        if (sf.open(QIODevice::ReadOnly)) {
+            const QJsonObject so = QJsonDocument::fromJson(sf.readAll()).object();
+            sf.close();
+            if (!so.isEmpty()) {
+                sxw = so;
+                sxw.remove(QStringLiteral("title"));
+                sxw.remove(QStringLiteral("dir"));
+                sxw.remove(QStringLiteral("updated"));
+                m_sessionTitle = so.value(QStringLiteral("title")).toString();
+                m_sessionId = sid;
+                loadedFromSession = true;
+            }
+        }
+    }
+
+    // 会话文件才是准的 → 顺手把目录里那份 ai对话.json 对齐（**只在消息条数不一样时**写，
+    // 免得每次打开插件都改一次文件时间）。以后即使会话文件被删，fallback 也不会捡到旧内容。
+    if (loadedFromSession) {
+        if (sxw.value(QStringLiteral("messages")).toArray()
+            != sxwInDir.value(QStringLiteral("messages")).toArray())
+            W_file(m_dir + QStringLiteral("ai对话.json"), QJsonDocument(sxw).toJson());
     }
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
     const int idx = modelCombo->findText(model);
     if (idx >= 0) modelCombo->setCurrentIndex(idx);
-
-    // 接上这个插件上次写的那份会话文件（顺便让左栏高亮它）——
-    // 不这么做，程序重启后 m_sessionId 是空的，下一句话又新建一份同名副本。
-    m_sessionId.clear();
-    m_sessionTitle.clear();
-    {
-        const QString sid = sessionIdForDir(m_dir);
-        if (!sid.isEmpty()
-            && QFileInfo(sessionsDir() + QLatin1Char('/') + sid + QStringLiteral(".json")).exists())
-            m_sessionId = sid;
-    }
 
     const QJsonObject usage = sxw.value(QStringLiteral("usage")).toObject();
     m_prompt_tokens = usage.value(QStringLiteral("prompt_tokens")).toInt();
@@ -2168,6 +3004,36 @@ void AppWindow::Folder()
 
     renderMessages();
     reloadHistory();
+
+    // 打开目录这一次把高亮的会话滚进视野（列表长了不然看不见「默认打开的是哪条」）。
+    // 只在这里滚：平时的 reloadHistory（每轮保存都调）不滚，免得用户翻列表时被拽回来。
+    if (m_histList && m_histList->currentItem())
+        m_histList->scrollToItem(m_histList->currentItem(), QAbstractItemView::PositionAtCenter);
+}
+
+// 消息的 content 有两种：字符串，或者数组（多模态 / 带图：
+// [{type:"text",text:...}, {type:"image_url",image_url:{url:"data:..."}}]）。
+// 以前一律 .toString() —— 数组直接变成空串，打开历史看着就像「内容丢了」。
+// 这里把数组拼回纯文本（图片只留一个 [图片] 占位，别把整个 base64 塞进气泡）。
+static QString msgContentText(const QJsonValue &v)
+{
+    if (v.isString()) return v.toString();
+    if (v.isArray()) {
+        QStringList parts;
+        for (const QJsonValue &one : v.toArray()) {
+            if (one.isString()) { parts << one.toString(); continue; }
+            const QJsonObject o = one.toObject();
+            QString t = o.value(QStringLiteral("text")).toString();
+            if (t.isEmpty()) {
+                const QString type = o.value(QStringLiteral("type")).toString();
+                if (type == QLatin1String("image_url") || o.value(QStringLiteral("image_url")).isObject())
+                    t = QStringLiteral("[图片]");
+            }
+            if (!t.isEmpty()) parts << t;
+        }
+        return parts.join(QStringLiteral("\n"));
+    }
+    return v.toString();
 }
 
 // 把 sxw["messages"] 画成动作流：用户气泡 / AI 正文 / 工具标签
@@ -2199,7 +3065,7 @@ void AppWindow::renderMessages()
         const QJsonObject m = v.toObject();
         if (m.value(QStringLiteral("role")).toString() == QLatin1String("tool")) {
             toolResults.insert(m.value(QStringLiteral("tool_call_id")).toString(),
-                               m.value(QStringLiteral("content")).toString());
+                               msgContentText(m.value(QStringLiteral("content"))));
         }
     }
 
@@ -2208,9 +3074,9 @@ void AppWindow::renderMessages()
         const QString role = m.value(QStringLiteral("role")).toString();
 
         if (role == QLatin1String("user")) {
-            addTextEvent(MessageType::User, m.value(QStringLiteral("content")).toString());
+            addTextEvent(MessageType::User, msgContentText(m.value(QStringLiteral("content"))));
         } else if (role == QLatin1String("assistant")) {
-            const QString content = m.value(QStringLiteral("content")).toString();
+            const QString content = msgContentText(m.value(QStringLiteral("content")));
             if (!content.trimmed().isEmpty()) addTextEvent(MessageType::AI, content);
 
             const QJsonArray calls = m.value(QStringLiteral("tool_calls")).toArray();
@@ -2226,8 +3092,10 @@ void AppWindow::renderMessages()
         // role == "tool" 不单独显示：内容已经挂在对应标签上了
     }
 
-    scrollToBottom();
+    // 先置「跟随底部」再贴底：延后贴底的回调会检查 zdgd，
+    // 上一条会话如果被用户翻到中间（zdgd=false），这里不重置就永远滚不下去。
     zdgd = true;
+    scrollToBottom();
 }
 
 QString listDirectoryEntries(const QString& path) {
@@ -2406,13 +3274,6 @@ void AppWindow::onHistoryClicked(QTreeWidgetItem *item, int column)
 QString AppWindow::sessionsDir()
 {
     return QCoreApplication::applicationDirPath() + QStringLiteral("/data/ai_sessions");
-}
-
-// 会话列表要按「当前插件目录」过滤，路径比较前先归一化（大小写 / 斜杠 / 尾斜杠）
-static QString normPlugDir(const QString &d)
-{
-    if (d.trimmed().isEmpty()) return QString();
-    return QDir::cleanPath(QDir(d).absolutePath()).toLower();
 }
 
 // 每个插件目录「上次写到哪个会话文件」记在这（key = 归一化目录，value = sessionId）。
@@ -2878,8 +3739,33 @@ void AppWindow::saveSession()
     out[QStringLiteral("dir")] = m_dir;
     out[QStringLiteral("updated")] = QDateTime::currentMSecsSinceEpoch();
 
-    W_file(sessionsDir() + QLatin1Char('/') + m_sessionId + QStringLiteral(".json"),
-           QJsonDocument(out).toJson(QJsonDocument::Indented));
+    const QString sessPath = sessionsDir() + QLatin1Char('/') + m_sessionId + QStringLiteral(".json");
+
+    // 兜底防呆：目标会话本来有消息、而现在内存里一条都没有 → 先把原文件抄进 _trash 再覆盖。
+    // 正常路径不会走到（Folder() 一定会把内容读进来），这是防止再出现「打开就发一句，整条会话没了」。
+    {
+        const int nNow = sxw.value(QStringLiteral("messages")).toArray().size();
+        if (nNow == 0 && QFileInfo::exists(sessPath)) {
+            QFile old(sessPath);
+            if (old.open(QIODevice::ReadOnly)) {
+                const int nOld = QJsonDocument::fromJson(old.readAll()).object()
+                                     .value(QStringLiteral("messages")).toArray().size();
+                old.close();
+                if (nOld > 0) {
+                    QDir().mkpath(sessionsDir() + QStringLiteral("/_trash"));
+                    const QString bak = sessionsDir() + QStringLiteral("/_trash/") + m_sessionId
+                                        + QLatin1Char('-')
+                                        + QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"))
+                                        + QStringLiteral(".json");
+                    if (QFile::copy(sessPath, bak))
+                        AppendEventLog(QStringLiteral("[会话] 覆盖了带 %1 条消息的会话，原文件已备份到 %2")
+                                           .arg(nOld).arg(bak));
+                }
+            }
+        }
+    }
+
+    W_file(sessPath, QJsonDocument(out).toJson(QJsonDocument::Indented));
 
     // 插件目录里那份照旧写：换机器 / 重装框架时还能拿回来
     W_file(m_dir + QStringLiteral("ai对话.json"), QJsonDocument(sxw).toJson());
@@ -3019,22 +3905,65 @@ void AppWindow::内置函数()
                          {"提示词 描述画什么/改成什么样 越具体越好", "保存路径 可空 默认 assets/draw_时间.png",
                           "比例 可空 如 16:9、9:16、1:1、方图、横图、竖图；不填=模型默认",
                           "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张"});
-    内置函数("list_files", "列出插件目录（含子目录）里的文件 带大小 python文件还会列出其中的 def/class 开工先调它看清结构", {"子目录 相对路径 可空，空=插件根目录", "扩展名过滤 可空 如 .py"});    内置函数("read_file", "读取文本文件。文件很长时用 p2/p3 只读一段，别一次读完爆上下文", {"文件路径 相对插件目录", "起始行 从 1 开始 可空，默认 1", "读多少行 可空，默认 400，最多 2000"});
+    内置函数("list_files", "列出插件目录（含子目录）里的文件 带大小 python文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）开工先调它看清结构", {"子目录 相对路径 可空，空=插件根目录", "扩展名过滤 可空 如 .py"});    内置函数("read_file", "读取文本文件。文件很长时用 p2/p3 只读一段，别一次读完爆上下文", {"文件路径 相对插件目录", "起始行 从 1 开始 可空，默认 1", "读多少行 可空，默认 400，最多 2000"});
     内置函数("grep_files", "在插件目录里按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定子目录 可空，空=整个插件", "扩展名过滤 可空 如 .py 或 py,json"});
-    内置函数("edit_file", "精确修改文件：把一段原文替换成新内容。原文必须在文件里唯一出现，否则报错并列出行号；小改用这个，别整份重写。要按行号改就用 edit_lines", {"文件路径 相对插件目录", "要替换的原文 必须逐字一致 含缩进空行", "替换成的新内容 可空=删除这段"});
+    内置函数("edit_file", "精确修改文件：把一段原文替换成新内容。默认要求原文唯一（多处会报错并列出行号）；"
+                          "p4 可指定第 N 处或 all，p2 以 re: 开头则按正则替换（p3 里能用 \\1 回引）。"
+                          "小改用这个，别整份重写；要按行号改就用 edit_lines",
+                         {"文件路径 相对插件目录", "要替换的原文 必须逐字一致 含缩进空行；re: 开头=正则",
+                          "替换成的新内容 可空=删除这段", "第几处 可空；不填=要求唯一，2=第二处，all=全改"});
     内置函数("edit_lines", "按行号改文件：第 N 行到第 M 行整段换成新内容（只给一个行号就只改那一行，p3 留空=删掉这些行）。行号从 1 开始，改大文件里的几行用这个最稳", {"文件路径 相对插件目录", "行号 如 12 或 12-20（从 1 开始）", "替换成的新内容 可空=删除这些行"});
     内置函数("w_file", "把整份内容写入文件（不存在就创建，父目录自动建）。⚠ p1 是文件路径 p2 是文件内容 别传反；只在新建文件或整体重写时用，改几行请用 edit_file / edit_lines", {"文件路径 支持不存在的文件夹 如 xx/a.py 不存在就创建", "文件内容"});
     内置函数("delete_file", "删除某个文件", {"文件路径"});
     内置函数("append_file", "在文件末尾追加内容（文件不存在会创建）", {"文件路径","追加文本"});
 
-    内置函数("LoadPlugin", "添加当前插件到框架 如果不存在就添加 存在就重载 ", {"无参数"});
+    内置函数("LoadPlugin", "添加当前插件到框架 如果不存在就添加 存在就重载。返回自检报告：实际注册成功的指令（含处理函数名）、"
+                            "被静默跳过的规则（fun 写错/正则写错）、认领到的定时任务条数 —— 载入有异常时直接把 traceback 回给你", {"无参数"});
     内置函数("uninstall_Plugin", "卸载当前插件", {"无参数"});
-    内置函数("testplugin", "把整句「用户会打的指令」真跑一遍当前插件：自动挑出命中的那条指令去执行，"
-                         "并**拦截插件想发出去的消息**一起回给你（插件 return 的文本 + 它想说但没发出去的话都在里面）。"
-                         "Python / 原生 DLL / 32 位 / JS 四种插件都支持。返回空 = 插件真的什么都没吐",
-                         {"测试的指令 写用户会打的整句 如「签到」「点歌 晴天」","事件 本项可空 如 GROUP_MEMBER_ADD"});
-    内置函数("run_python", "执行python代码 捕获print 日志", {"python代码 注意默认路径是在 exe路径"});
+    内置函数("testplugin", "把用户会打的整句真跑一遍当前插件，并把插件想发出去的消息拦下来一起回给你。"
+                            "★ p1 可以写多行 = 连续发多条消息（同一个用户/同一个群/同一份插件实例，状态机才测得动）；"
+                            "返回值会说明「命中了哪条指令、调的是哪个函数」，空输出也能分清是没命中还是 handler 没说话",
+                         {"指令 一行一句 = 一轮；多轮就多行，如「开始游戏\\nA猜 苹果\\nB猜 香蕉」；"
+                          "某轮要换发送者就写「u:openid 正文」",
+                          "发送者 openid 可空 默认 32 个 0；换人测试就填不同的",
+                          "群 openid 可空 默认 TEST_GROUP_OPENID",
+                          "权限 可空 1超管/2机器人管理/3群主/4群管理/5代管/6群成员 默认 1",
+                          "昵称 可空",
+                          "事件类型 可空 默认 GROUP_AT_MESSAGE_CREATE，如 GROUP_MEMBER_ADD"});
+    内置函数("read_log", "读日志：先看日志再改代码。p1 给关键字（如插件名、报错、Timeout），p3 选来源。"
+                          "「事件」= 框架事件日志（载入失败/Python 报错/发送失败都在里面）；"
+                          "「运行」= 插件运行时输出（print 和异常堆栈 —— 这个以前完全看不到）",
+                         {"关键字 可空=不过滤；如 开始游戏、Traceback、Timeout",
+                          "取最近多少条 可空 默认 80 最多 500",
+                          "来源 可空=都看；event/事件 只框架日志，print/运行 只插件输出"});
+    内置函数("run_python", "执行 python 代码，捕获 print + 完整堆栈（堆栈行号对应你给的代码）。"
+                            "★ 会把插件目录加进 sys.path 并造一个名为 plugin 的包 —— 插件里 `from . import db` 的模块，"
+                            "这里可以写 `from plugin import db`，于是存档/算分/SQL 这类纯逻辑能单独验证，不用上线试。"
+                            "⚠ 不改工作目录：cwd 是进程级的，改了会影响正在同时跑的其他插件/定时任务。"
+                            "要读写插件目录里的文件，用 plugin_path(\"data/x.json\")（相对路径按插件目录拼绝对路径），"
+                            "或直接用 _ai_work 自己 os.path.join。别在末尾写 return",
+                         {"python代码 用 print 输出", "插件目录 可空 默认=当前插件目录（只影响 import，不改工作目录）"});
     内置函数("pypip", "pip 下载某python些库 请将需要安装的库写到 requirements.txt 文件", {"无参数"});
+    内置函数("sqlite", "直接查 sqlite 库：p2 写 SQL（SELECT/UPDATE/CREATE 都行），或者 .tables / .schema 看表结构。"
+                        "写完库自己查一遍，别靠 print 猜。相对路径先按插件目录找，找不到再按 exe 目录找（返回里会回显实际用的绝对路径）",
+                     {"库文件路径 相对插件目录 如 data/game.db",
+                      "SQL 或 .tables / .schema", "最多显示多少行 可空 默认 30"});
+    内置函数("w_files", "一次写多个文件（新建插件常要一次写 5~6 个）。p1 = JSON 数组："
+                          "[{\"path\":\"main.py\",\"content\":\"...\"},{\"path\":\"db.py\",\"content\":\"...\"}]。"
+                          "单个文件用 w_file，改几行用 edit_file / edit_lines",
+                         {"JSON 数组字符串 每项 {\"path\":..., \"content\":...}"});
+    内置函数("pycheck", "整个目录做语法检查（py_compile 口径：compile() 全文件），输出 文件:行号:错误，"
+                          "最后一行给总数。比逐个 run_python 稳，也不会漏文件", {"子目录 可空=插件根目录"});
+    内置函数("cmd_conflicts", "查现有插件都占了哪些指令（做「开始游戏」「签到」这种公共指令前先看一眼，"
+                                "免得两个插件抢同一句）", {"关键字 可空=列出全部；填了就只筛含它的指令"});
+    内置函数("snapshot", "给插件目录打一个快照（改大文件前先存一份）。和左栏「🗂 代码备份」是同一套，改坏了能回滚",
+                         {"备注 可空 如 改 get_plugin_info 前"});
+    内置函数("text_width", "估排版宽度：算这段文字在手机群聊卡片里会不会折行（半角/全角分开算，"
+                            "按钮 [文字]() 按「文字 + +2 箭头占位」整体算，不按字拆）",
+                         {"文本 可含换行和 [按钮]()", "每行可用宽度 px 可空 默认 300"});
+    内置函数("run_timer", "看当前插件的定时任务（api.add_timer 登记的）：p1 留空=列出来，p1=序号=立刻执行那一条"
+                          "（把「等到点」缩成 0 秒，不用真等到时间）",
+                         {"序号 或 关键字 可空=只列出"});
 
     内置函数("getFunctionCode", "读取某个py文件的某个函数代码", {"py文件名","函数名 如 my_function","类名 如果有 没有可空 如 MyClass"});
     内置函数("replaceFunction", "替换个py文件的某个函数代码", {"py文件名","函数名 如 my_function","替换的代码 如","类名 如果有 没有可空 如 MyClass"});
@@ -3042,8 +3971,14 @@ void AppWindow::内置函数()
 
     内置函数("byss","必应搜索，返回 标题 + 链接 + 摘要，用来找官方文档、报错原因、API 用法",QStringList() << "搜索关键词 如 原神" << "页码 1开始 如 1 可空");
     内置函数("llwye","读网页，返回正文 markdown（保留标题层级和链接）。页面很长时用 p2 只取相关段落，别把整页塞进上下文",QStringList() << "链接 如 https://www.baidu.com" << "关键词 可空 填了就只返回包含它的段落" << "最多多少字符 可空 默认 60000");
-    内置函数("exec_cmd", "在操作系统命令行中执行一个指令，并返回执行结果 注意 可能无法执行python 指令", {"执行命令 注意已经自动 cd 到 py文件目录 非exe目录"});
-    内置函数("loadimg", "读取本地图片并真正载入上下文，之后你能直接看到图上内容（截图、报错图、设计稿、UI 参考都行）。一次最多 4 张，大图会自动缩", {"图片路径 可写 ![img](本地路径) 多张用换行分隔"});
+    内置函数("exec_cmd", "在操作系统命令行中执行一个指令，并返回执行结果（标准输出+标准错误）。命令会先 cd 到当前插件目录；"
+                         "跑得久就把 p2 调大（默认 60 秒，最多 600），别拿它跑需要交互输入的命令（会一直等到超时）",
+                         {"执行命令 注意已经自动 cd 到 py文件目录 非exe目录", "超时秒数 可空 默认60 最多600"});
+    内置函数("loadimg", "读取本地图片并真正载入上下文，之后你能直接看到图上内容（截图、报错图、设计稿、UI 参考都行）。一次最多 4 张，大图会自动缩。"
+                        "p2 选清晰度：low=只看大体（压到 512，约 85 token/张，看版式/找元素/确认有没有）  "
+                        "high=看细节和文字（1280，约 1000+ token/张，读报错、读代码、比对像素时用）  auto=默认",
+                        {"图片路径 可写 ![img](本地路径) 多张用换行分隔",
+                         "清晰度 low/high/auto 可空 默认 auto 图多的时候用 low 省上下文"});
 
 }
 
@@ -3067,28 +4002,138 @@ static QString readAllTextUtf8(const QString &path)
     return s;
 }
 
+// 临时文件 → 目标文件 的覆盖改名。
+// ⚠ Windows 上目标文件只要被任何句柄打开着（哪怕只是 open(d,"r") 没关），
+//   MoveFileEx（QFile::rename 用的就是它）就一律拒绝对：WinError 5 拒绝访问。
+//   而同一时刻 CopyFileW 往往还能覆盖成功（对方以 FILE_SHARE_READ|WRITE 打开时）。
+//   所以这里三级降级：原子改名 → CopyFileW → 原地截断写。
+//   三级全败才报错，并且**保留 temp**（内容在里面，不至于白写）。
+static bool replaceFileByTemp(const QString &tmpPath, const QString &path, QString *err)
+{
+    // 1) 原子改名：目标不存在 / 没被占用时最干净
+    if (QFile::rename(tmpPath, path)) return true;
+
+    QString why = QStringLiteral("改名覆盖失败");
+#ifdef Q_OS_WIN
+    // 2) Windows：允许覆盖已存在的目标
+    {
+        const QString s = QDir::toNativeSeparators(tmpPath);
+        const QString d = QDir::toNativeSeparators(path);
+        if (::CopyFileW(reinterpret_cast<const wchar_t *>(s.utf16()),
+                        reinterpret_cast<const wchar_t *>(d.utf16()), FALSE)) {
+            QFile::remove(tmpPath);
+            return true;
+        }
+        why += QStringLiteral(" / CopyFile 也失败 WinError %1").arg(::GetLastError());
+    }
+#endif
+
+    // 3) 最后兜底：不换 inode，直接把 temp 的内容原地写回去
+    {
+        QFile src(tmpPath);
+        if (src.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = src.readAll();
+            src.close();
+
+            // 原地截断写会先毁掉原内容：先把原文件读进内存（<=8MB），万一写失败再尽力写回
+            QByteArray original;
+            bool haveOriginal = false;
+            {
+                const QFileInfo ofi(path);
+                if (ofi.exists() && ofi.size() <= 8 * 1024 * 1024) {
+                    QFile ob(path);
+                    if (ob.open(QIODevice::ReadOnly)) {
+                        original = ob.readAll();
+                        haveOriginal = true;
+                        ob.close();
+                    }
+                }
+            }
+            auto restoreOriginal = [&]() {
+                if (!haveOriginal) return;
+                QFile rb(path);
+                if (rb.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    rb.write(original);
+                    rb.flush();
+                    rb.close();
+                }
+            };
+
+            QFile dst(path);
+            if (dst.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                qint64 w = 0;
+                while (w < bytes.size()) {
+                    const qint64 n = dst.write(bytes.constData() + w, bytes.size() - w);
+                    if (n <= 0) break;
+                    w += n;
+                }
+                const bool flushed = dst.flush();
+                const QFile::FileError fe = dst.error();
+                const QString feStr = dst.errorString();
+                dst.close();
+
+                if (w == bytes.size() && flushed && fe == QFile::NoError
+                    && QFileInfo(path).size() == bytes.size()) {
+                    QFile::remove(tmpPath);
+                    return true;
+                }
+                restoreOriginal();          // 写废了就把原内容还回去
+                why += QStringLiteral(" / 原地写只落 %1/%2 字节%3")
+                           .arg(w).arg(bytes.size())
+                           .arg(feStr.isEmpty() ? QString() : QStringLiteral("（%1）").arg(feStr));
+            } else {
+                why += QStringLiteral(" / 原地写打不开：%1").arg(dst.errorString());
+            }
+        } else {
+            why += QStringLiteral(" / 连临时文件都读不出来：%1").arg(src.errorString());
+        }
+    }
+
+    if (err) *err = QStringLiteral("%1；内容已暂存在 %2").arg(why, tmpPath);
+    return false;
+}
+
 // 写文本（UTF-8），写完必须**校验真的落盘了**。
-// ⚠ 两个坑，之前都踩过：
+// ⚠ 三个坑，之前都踩过：
 //   ① 用 QTextStream 写，然后 `file.close()` 抢在它析构之前调 → QTextStream 那十几 KB
 //      缓冲会在 close **之后**才 flush 到已关闭的设备：小文件一个字写不进去（0 字节）、
 //      大文件丢尾部，可工具还老老实实报「写入成功」。
 //   ② 直接 open(Truncate) 目标文件：一旦中途写失败，原内容已经被清空，救不回来。
-//   所以：直接写 QByteArray（不经 QTextStream），整份重写先落 .qctmp 再改名覆盖，
-//   最后比对字节数，任何一步不对都返回 false 并给出原因。
+//   ③ 整份写完后 QFile::rename 覆盖目标 —— 目标被别处打开着就 WinError 5，全盘写不了
+//      （2026-12-10 实测：新建能成功、覆盖必失败）。改名走 replaceFileByTemp 三级降级。
+//   另外 append 也不再用 Append 打开目标（占用时报 UnspecifiedError「Unknown error」），
+//   改成「读原字节 + 拼接」后和整份覆盖走同一条路。
 static bool writeTextFileChecked(const QString &path, const QString &text, bool append,
                                  QString *err = nullptr, qint64 *wroteBytes = nullptr)
 {
-    const QByteArray bytes = text.toUtf8();
+    QByteArray bytes = text.toUtf8();
+    qint64 appendedBytes = bytes.size();
 
-    const QString tmpSuffix = QStringLiteral(".qctmp");
-    const QString target = append ? path : (path + tmpSuffix);
-    if (!append) QFile::remove(target);          // 上次失败留下的临时文件
+    // append：读原字节拼到前面（文件不存在就当新建）
+    if (append && QFileInfo::exists(path)) {
+        QFile old(path);
+        if (!old.open(QIODevice::ReadOnly)) {
+            // 读不出来就别当新建 —— 否则整份覆盖会把原内容吞掉
+            if (err) *err = QStringLiteral("原文件读不出来，不敢追加（读失败就写等于覆盖）：%1")
+                                .arg(old.errorString());
+            if (wroteBytes) *wroteBytes = 0;
+            return false;
+        }
+        const QByteArray head = old.readAll();
+        old.close();
+        if (!head.isEmpty()) {
+            bytes = head + bytes;
+            appendedBytes = bytes.size() - head.size();
+        }
+    }
 
-    QFile f(target);
-    const QIODevice::OpenMode mode = QIODevice::WriteOnly
-                                     | (append ? QIODevice::Append : QIODevice::Truncate);
-    if (!f.open(mode)) {
-        if (err) *err = f.errorString();
+    const QString tmpPath = path + QStringLiteral(".qctmp");
+    QFile::remove(tmpPath);                      // 上次失败留下的临时文件
+
+    QFile f(tmpPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (err) *err = QStringLiteral("建不了临时文件 %1：%2").arg(tmpPath, f.errorString());
+        if (wroteBytes) *wroteBytes = 0;
         return false;
     }
 
@@ -3104,26 +4149,21 @@ static bool writeTextFileChecked(const QString &path, const QString &text, bool 
     const QString feStr = f.errorString();
     f.close();
 
-    if (wroteBytes) *wroteBytes = wrote;
+    if (wroteBytes) *wroteBytes = append ? appendedBytes : wrote;
 
     if (wrote != bytes.size() || !flushed || fe != QFile::NoError
-        || QFileInfo(target).size() != bytes.size()) {
+        || QFileInfo(tmpPath).size() != bytes.size()) {
         if (err) {
             *err = !feStr.isEmpty() ? feStr
                                     : QStringLiteral("只写入 %1/%2 字节").arg(wrote).arg(bytes.size());
         }
-        if (!append) QFile::remove(target);      // 临时文件清掉，原文件仍在
+        QFile::remove(tmpPath);                  // 临时文件清掉，原文件仍在
         return false;
     }
 
-    if (!append) {
-        if (!QFile::rename(target, path)) {
-            if (err) *err = QStringLiteral("写入完成但改名覆盖失败（目标文件可能被别的程序占用），"
-                                           "内容暂存在 %1").arg(target);
-            return false;                        // 留着 temp，别把数据也删了
-        }
-    }
-    return true;
+    const bool moved = replaceFileByTemp(tmpPath, path, err);
+    if (!moved && wroteBytes) *wroteBytes = 0;   // 没落到目标就别报「落了 N 字节」
+    return moved;
 }
 
 // ── 工作笔记：插件目录下的 AI笔记.md ──
@@ -3208,6 +4248,8 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
                                                  << QStringLiteral("find"));
         fill(QStringLiteral("p3"), QStringList() << QStringLiteral("new_string") << QStringLiteral("new")
                                                  << QStringLiteral("replacement") << textNames);
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("occurrence") << QStringLiteral("index")
+                                                 << QStringLiteral("nth"));
     } else if (name == QLatin1String("edit_lines")) {
         fill(QStringLiteral("p1"), pathNames);
         fill(QStringLiteral("p2"), QStringList() << QStringLiteral("lines") << QStringLiteral("line")
@@ -3245,6 +4287,58 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
         fill(QStringLiteral("p3"), QStringList() << QStringLiteral("ext") << QStringLiteral("extension")
                                                  << QStringLiteral("glob") << QStringLiteral("type")
                                                  << QStringLiteral("suffix"));
+    } else if (name == QLatin1String("testplugin")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("text") << QStringLiteral("message")
+                                                 << QStringLiteral("msg") << QStringLiteral("command")
+                                                 << QStringLiteral("cmds") << QStringLiteral("messages"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("user") << QStringLiteral("openid")
+                                                 << QStringLiteral("user_id") << QStringLiteral("sender"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("group") << QStringLiteral("groupid")
+                                                 << QStringLiteral("group_openid") << QStringLiteral("conv"));
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("role") << QStringLiteral("member_role")
+                                                 << QStringLiteral("permission"));
+        fill(QStringLiteral("p5"), QStringList() << QStringLiteral("nickname") << QStringLiteral("nick"));
+        fill(QStringLiteral("p6"), QStringList() << QStringLiteral("event") << QStringLiteral("msgtype")
+                                                 << QStringLiteral("msg_type") << QStringLiteral("type"));
+    } else if (name == QLatin1String("run_python")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("code") << QStringLiteral("python")
+                                                 << QStringLiteral("script") << QStringLiteral("source"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("dir") << QStringLiteral("cwd")
+                                                 << QStringLiteral("workdir") << QStringLiteral("path"));
+    } else if (name == QLatin1String("read_log")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("keyword") << QStringLiteral("filter")
+                                                 << QStringLiteral("query") << QStringLiteral("search"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("lines") << QStringLiteral("count")
+                                                 << QStringLiteral("limit") << QStringLiteral("tail"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("source") << QStringLiteral("type")
+                                                 << QStringLiteral("from"));
+    } else if (name == QLatin1String("sqlite")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("db") << QStringLiteral("database")
+                                                 << QStringLiteral("path") << QStringLiteral("file"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("sql") << QStringLiteral("query")
+                                                 << QStringLiteral("statement"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("limit") << QStringLiteral("rows")
+                                                 << QStringLiteral("count"));
+    } else if (name == QLatin1String("w_files")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("files") << QStringLiteral("items")
+                                                 << QStringLiteral("data"));
+    } else if (name == QLatin1String("snapshot")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("reason") << QStringLiteral("note")
+                                                 << QStringLiteral("remark"));
+    } else if (name == QLatin1String("run_timer")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("index") << QStringLiteral("id")
+                                                 << QStringLiteral("keyword") << QStringLiteral("remark"));
+    } else if (name == QLatin1String("cmd_conflicts")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("keyword") << QStringLiteral("command")
+                                                 << QStringLiteral("cmd") << QStringLiteral("search"));
+    } else if (name == QLatin1String("text_width")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("text") << QStringLiteral("content")
+                                                 << QStringLiteral("message"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("width") << QStringLiteral("px")
+                                                 << QStringLiteral("max_width"));
+    } else if (name == QLatin1String("pycheck")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("dir") << QStringLiteral("path")
+                                                 << QStringLiteral("subdir"));
     }
     return o;
 }
@@ -3308,34 +4402,175 @@ static QStringList imgPathsFromArg(const QString &arg, const QString &baseDir = 
     return out;
 }
 
-static QString imgToDataUri(const QString &path, QString *info)
+// ① 解码 + 压缩 + 编码：默认长边 1280，有 alpha 走 PNG，其余走 JPEG q88（截图/照片体积差一个量级）
+//    maxSide 由 detail 决定：low 走 512（对应 OpenAI 的 low 档，token 固定 ~85），其余 1280。
+static bool imgPrepBytes(const QString &path, QByteArray *raw, QString *mime, QString *info, int maxSide = 1280)
 {
     const QFileInfo fi(path);
-    if (!fi.exists() || fi.size() > 12 * 1024 * 1024) return QString();   // 太大别塞
+    if (!fi.exists() || fi.size() > 12 * 1024 * 1024) return false;   // 太大别塞
     QImage img(path);
-    if (img.isNull()) return QString();
+    if (img.isNull()) return false;
 
     const QSize orig = img.size();
-    if (qMax(orig.width(), orig.height()) > 1280)
-        img = img.scaled(1280, 1280, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    if (qMax(orig.width(), orig.height()) > maxSide)
+        img = img.scaled(maxSide, maxSide, Qt::KeepAspectRatio, Qt::SmoothTransformation);
 
-    QByteArray raw;
-    QBuffer buf(&raw);
-    buf.open(QIODevice::WriteOnly);
-    QString mime = QStringLiteral("image/png");
+    QByteArray buf;
+    QBuffer qb(&buf);
+    qb.open(QIODevice::WriteOnly);
+    QString m = QStringLiteral("image/png");
     if (img.hasAlphaChannel()) {
-        img.save(&buf, "PNG");
+        img.save(&qb, "PNG");
     } else {
-        mime = QStringLiteral("image/jpeg");   // 截图/照片走 JPEG，体积差一个量级
-        img.save(&buf, "JPEG", 88);
+        m = QStringLiteral("image/jpeg");
+        img.save(&qb, "JPEG", 88);
     }
-    buf.close();
-    if (raw.isEmpty()) return QString();
+    qb.close();
+    if (buf.isEmpty()) return false;
 
-    if (info) {
-        *info = QStringLiteral("%1 %2x%3").arg(fi.fileName())
-                    .arg(orig.width()).arg(orig.height());
+    if (raw)  *raw = buf;
+    if (mime) *mime = m;
+    if (info) *info = QStringLiteral("%1 %2x%3").arg(fi.fileName())
+                          .arg(orig.width()).arg(orig.height());
+    return true;
+}
+
+// 从上传接口响应里抠出一个 http(s) URL。
+// 内置草料是 {"status":"1","data":{"path":"..."}}；自定义接口常见 {"url":..} / {"data":{"url":..}}，
+// 也有直接回一行纯文本 URL 的。全都认，认不出就返回空 → 回落 data URI。
+static QString pickCdnUrl(const QString &resp)
+{
+    const QString t = resp.trimmed();
+    const QJsonObject o = QJsonDocument::fromJson(t.toUtf8()).object();
+    if (!o.isEmpty()) {
+        const QJsonObject d = o.value(QStringLiteral("data")).toObject();
+        const QStringList cand{
+            d.value(QStringLiteral("path")).toString(),
+            d.value(QStringLiteral("url")).toString(),
+            o.value(QStringLiteral("url")).toString(),
+            o.value(QStringLiteral("path")).toString(),
+        };
+        for (const QString &s : cand)
+            if (s.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) return s;
+        return QString();
     }
+    if (t.startsWith(QLatin1String("http"), Qt::CaseInsensitive) && !t.contains(QLatin1Char('\n')))
+        return t;
+    return QString();
+}
+
+// ② 图床上传（默认 cli.im —— 实测它落在阿里云 OSS 杭州的公共只读桶 public-cli，永久有效）。
+// 为什么：一条 data URI 是 150–400KB，8 张就能把请求体撑到 2–3MB；换成 https URL 后整轮只剩几十字节。
+// ⚠ token 一点也不省 —— 模型照样按像素块算，所以上下文总量还得卡（见 removeimg 的窗口）。
+// ⚠ 同步阻塞：NetManager 自带 m_netThread，future.get() 不等调用方的事件循环，
+//   但调用线程会停在网络往返上（本项目 web_fetch 等工具也是这么调的）。
+//   所以：超时压到 12s、连续失败就熔断，别为一张图把界面钉住几分钟。
+static QString cdnUploadSync(const QByteArray &raw, const QString &mime, QString *err)
+{
+    if (raw.isEmpty()) { if (err) *err = QStringLiteral("empty bytes"); return QString(); }
+
+    // 同一张图反复 loadimg（画完自己再看一遍）不重复上传：按压缩后的字节算 key
+    const QString key = QString::fromLatin1(
+        QCryptographicHash::hash(raw, QCryptographicHash::Md5).toHex());
+    static QHash<QString, QString> cache;
+    static QMutex cacheLock;
+    {
+        QMutexLocker lk(&cacheLock);
+        auto it = cache.constFind(key);
+        if (it != cache.constEnd()) return it.value();
+    }
+
+    // 熔断：图床挂了 / 被墙了就整轮整轮地等超时，三次之后这一小时内不再试
+    static QMutex failLock;
+    static int failCount = 0;
+    static qint64 failAt = 0;
+    {
+        QMutexLocker lk(&failLock);
+        if (failCount >= 2 && (QDateTime::currentMSecsSinceEpoch() - failAt) < 3600LL * 1000)
+            { if (err) *err = QStringLiteral("cdn disabled after 3 failures"); return QString(); }
+        if (failCount >= 2) failCount = 0;   // 过了一小时，重新给机会
+    }
+
+    const QString ext = mime.contains(QLatin1String("png")) ? QStringLiteral(".png")
+                                                           : QStringLiteral(".jpg");
+    const QString boundary = QStringLiteral("----WebKitFormBoundary")
+                             + QUuid::createUuid().toString(QUuid::WithoutBraces).left(16);
+    QByteArray body;
+    body.append("--" + boundary.toUtf8() + "\r\n");
+    body.append("Content-Disposition: form-data; name=\"Filedata\"; filename=\""
+                + key.toUtf8() + ext.toUtf8() + "\"\r\n");
+    body.append("Content-Type: " + mime.toUtf8() + "\r\n\r\n");
+    body.append(raw);
+    body.append("\r\n--" + boundary.toUtf8() + "--\r\n");
+
+    QHash<QString, QString> h;
+    h["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36";
+    h["Accept"] = "*/*";
+    h["Origin"] = "https://cli.im";
+    h["Referer"] = "https://cli.im/deqr/";
+    h["Sec-Fetch-Site"] = "same-site";
+    h["Sec-Fetch-Mode"] = "cors";
+    h["Content-Type"] = "multipart/form-data; boundary=" + boundary;
+
+    // 上传地址可换成自己的：g_config["ai_img_cdn_url"] 留空就走内置（草料）。
+    // 想换成自己的 OSS/COS/自建图床时填进去，响应里带 URL 就能认（见 pickCdnUrl）。
+    const QString custom = g_config.value(QStringLiteral("ai_img_cdn_url")).toString().trimmed();
+    const QString upUrl = custom.isEmpty()
+        ? QStringLiteral("https://upload.api.cli.im/upload.php?kid=cliim")
+        : custom;
+
+    QString resp;
+    bool ok = true;
+    try {
+        resp = NetManager::instance()->post(upUrl, body, h, 8000).get();
+    } catch (...) {
+        ok = false;
+    }
+    if (!ok || resp.isEmpty()) {
+        QMutexLocker lk(&failLock);
+        ++failCount; failAt = QDateTime::currentMSecsSinceEpoch();
+        if (err) *err = QStringLiteral("network/timeout");
+        return QString();
+    }
+
+    // 解析：内置草料给 {status,data:{path}}；自定义接口容忍 {url}/{data:{url}}/纯文本
+    QString url = pickCdnUrl(resp);
+    if (url.isEmpty()) {
+        QMutexLocker lk(&failLock);
+        ++failCount; failAt = QDateTime::currentMSecsSinceEpoch();
+        if (err) *err = QStringLiteral("no url in response: ") + resp.left(120);
+        return QString();
+    }
+
+    // ⚠ 草料返回的是 http://oss-cn-hangzhou.aliyuncs.com/public-cli/free/xxx.png —— **明文 http**。
+    // 不少网关只收 https（或把 http 图片当不安全直接拒），而同一个 path-style 地址换成 https
+    // 实测一样 200，所以这里统一升级。这就是「图床明明没炸、图却拉不下来」最常见的原因。
+    if (url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive))
+        url = QStringLiteral("https://") + url.mid(7);
+
+    {
+        QMutexLocker lk(&failLock);  failCount = 0;
+        QMutexLocker lk2(&cacheLock); cache.insert(key, url);
+    }
+    return url;
+}
+
+// ③ 进上下文用的 uri：优先图床 URL（请求体小一个数量级），失败/关掉就回落 data URI
+//    detail: "low" 长边压到 512（OpenAI low 档，token 固定 ~85）；"high"/"auto"/空 → 1280。
+static QString imgToRefUri(const QString &path, QString *info, bool *usedCdn,
+                           const QString &detail = QString())
+{
+    QByteArray raw; QString mime;
+    const int maxSide = (detail.compare(QLatin1String("low"), Qt::CaseInsensitive) == 0) ? 512 : 1280;
+    if (!imgPrepBytes(path, &raw, &mime, info, maxSide)) return QString();
+
+    // 开关 ai_img_cdn（默认开）。关掉 = 行为完全回到改动前。
+    if (g_config.value(QStringLiteral("ai_img_cdn")).toBool(true)) {
+        QString err;
+        const QString url = cdnUploadSync(raw, mime, &err);
+        if (!url.isEmpty()) { if (usedCdn) *usedCdn = true; return url; }
+    }
+    if (usedCdn) *usedCdn = false;
     return QStringLiteral("data:%1;base64,%2").arg(mime, QString::fromLatin1(raw.toBase64()));
 }
 
@@ -3443,23 +4678,10 @@ static QByteArray waitFutureUi(std::shared_future<QByteArray> fut, int timeoutMs
     return QByteArray();
 }
 
-// 同理：GUI 线程等 QProcess（exec_cmd 用），不让「跑命令」把窗口冻住。
-static bool waitProcessUi(QProcess &p, int timeoutMs, bool *timedOut = nullptr)
-{
-    if (timedOut) *timedOut = false;
-    QElapsedTimer tick;
-    tick.start();
-
-    for (;;) {
-        if (p.state() == QProcess::NotRunning) return true;
-        if (tick.elapsed() > timeoutMs) {
-            if (timedOut) *timedOut = true;
-            return false;
-        }
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
-        QThread::msleep(4);
-    }
-}
+// 注意：这里以前有个 waitProcessUi()（processEvents + msleep 轮询等 QProcess），
+// 已删除 —— exec_cmd 跑在 AI 的后台线程，processEvents 在那儿是空操作，
+// 反而会让「命令早跑完了」也要干等到超时。后台线程只能用 QProcess 自带的
+// waitForStarted / waitForReadyRead / waitForFinished（内部等待，不依赖事件循环）。
 
 static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs = 25000)
 {
@@ -4161,6 +5383,206 @@ static QStringList waitGateUi(int token, int waitMs, int quietMs)
     }
 }
 
+// ================= AI 工作台：工具用的小工具函数 =================
+// 这几件事以前要么做不到，要么得让模型自己拼一长串 python：
+//   1) 在插件目录里跑一段代码（print + traceback 一起回，堆栈行号跟你给的代码对齐）
+//   2) 读框架事件日志 + 插件运行时日志（read_log 的两个数据源）
+//   3) 报「命中了哪条指令」时用的匹配方式中文名
+
+// 字符串 → base64（放 python 代码里当参数用：换行、引号、中文都不会把代码拼坏）
+static QString aiB64(const QString &s)
+{
+    return QString::fromLatin1(s.toUtf8().toBase64());
+}
+
+static QString matchTypeCn(int t)
+{
+    switch (t) {
+    case 0: return QStringLiteral("等于");
+    case 1: return QStringLiteral("开头是");
+    case 2: return QStringLiteral("结尾是");
+    case 3: return QStringLiteral("包含");
+    case 4: return QStringLiteral("正则");
+    case 5: return QStringLiteral("事件");
+    }
+    return QStringLiteral("未知(%1)").arg(t);
+}
+
+// 在 workDir 里跑一段 python：
+//   · print 和 traceback 都进同一路输出（顺序不乱：先 print 的，后堆栈）
+//   · 堆栈带行号（对应你给的代码），不用再猜「是哪一行」
+//   · 先把 workDir 塞进 sys.path，并造一个名为 plugin 的包（= 插件目录）：
+//     插件里写 `from . import db` 的模块，这里能用 `from plugin import db`；
+//     插件根目录有 __init__.py 就按包正常导入，没有就造个空的包壳（子模块照样能 import）
+//   · ev 非空时注入 msg / api（跑定时任务代码要它们）
+//   · 注入 plugin_path(p)：相对路径按插件目录拼绝对路径
+// ⚠ **不动进程 cwd**（曾经 chdir 到插件目录再切回，已撤销）：
+//   cwd 是进程级全局状态，run_python 只是「试跑一段」，而别的插件/定时任务线程
+//   可能正在同一进程里跑 open("x.db") —— 一 chdir 就会把别人的相对路径带跑偏。
+//   要写插件目录里的文件，用 plugin_path("data/x.json") 或 _ai_work 自己拼。
+
+// 造「假消息」时用的 appid：必须是**真实且在线**的 bot。
+// 以前写死 10020001 —— 插件的 api.add_timer(...) 会在 API 入口过一道「bot 在线检查」，
+// 假 appid 直接被拦成 {"msg":"bot不在线"}，定时器根本登记不上（用户实测）。
+// 一个在线的都没有（还没登录）时退回 10020001：那种情况下插件里大部分 API 本来也调不通，
+// 但规则匹配、算分这类纯逻辑照样能测。
+static int pickOnlineAppid()
+{
+    for (const auto &a : std::as_const(m_accounts)) {
+        if (a && a->appid_int > 0 && a->online) return a->appid_int;
+    }
+    return 10020001;
+}
+
+static QString pyRunIn(const QString &code, const QString &workDir,
+                       MessageEvent *ev, bool *okOut = nullptr)
+{
+    if (okOut) *okOut = true;
+
+    py::gil_scoped_acquire gil;
+    py::object sys, oldOut, oldErr, buf;
+    try {
+        sys    = py::module_::import("sys");
+        oldOut = sys.attr("stdout");
+        oldErr = sys.attr("stderr");
+        buf    = py::module_::import("io").attr("StringIO")();
+        sys.attr("stdout") = buf;
+        sys.attr("stderr") = buf;          // traceback 也进同一路，顺序才是对的
+
+        py::dict g;
+        g.attr("update")(py::module_::import("qq_api").attr("__dict__"));
+        g["__builtins__"] = py::module_::import("builtins");
+        if (ev) {
+            g["msg"] = py::cast(*ev);
+            g["api"] = py::module_::import("qiancao_sdk").attr("QQApi")(g_keyuuid);
+        }
+
+        g["_ai_work"] = py::str(workDir.toStdString());   // 空串也设：plugin_path 无条件存在
+        if (!workDir.isEmpty()) {
+            // 插件里常见的 os.path.dirname(os.path.abspath(__file__)) 在这种「临时跑一段」里没有 __file__，
+            // 补一个指向插件目录的假路径，免得它 NameError
+            g["__file__"] = py::str(QDir(workDir).filePath(QStringLiteral("__ai_test__.py")).toStdString());
+        }
+        py::exec(R"PY(
+import sys, os, types
+_w = globals().get("_ai_work") or ""
+# 相对路径 → 插件目录下的绝对路径（cwd 是进程级的，这里故意不动它）
+def plugin_path(p=""):
+    p = str(p or "")
+    if not _w or os.path.isabs(p):
+        return p
+    return os.path.join(_w, p)
+globals()["plugin_path"] = plugin_path
+if _w and os.path.isdir(_w):
+    if _w not in sys.path:
+        sys.path.insert(0, _w)
+    if "plugin" not in sys.modules:
+        _init = os.path.join(_w, "__init__.py")
+        try:
+            if os.path.isfile(_init):
+                import importlib.util
+                _spec = importlib.util.spec_from_file_location("plugin", _init, submodule_search_locations=[_w])
+                _m = importlib.util.module_from_spec(_spec)
+                sys.modules["plugin"] = _m
+                try:
+                    _spec.loader.exec_module(_m)
+                except Exception:
+                    pass
+            else:
+                _m = types.ModuleType("plugin")
+                _m.__path__ = [_w]
+                _m.__file__ = os.path.join(_w, "__init__.py")
+                sys.modules["plugin"] = _m
+        except Exception:
+            pass
+)PY", g);
+
+        try {
+            py::exec(py::str(code.toStdString()), g);
+        } catch (py::error_already_set &e) {
+            if (okOut) *okOut = false;
+            buf.attr("write")(py::str(e.what()));   // what() 已经是带行号的完整堆栈
+        }
+
+        sys.attr("stdout") = oldOut;
+        sys.attr("stderr") = oldErr;
+        return QString::fromStdString(py::str(buf.attr("getvalue")()).cast<std::string>());
+    } catch (const std::exception &e) {
+        try {
+            if (oldOut && !oldOut.is_none()) sys.attr("stdout") = oldOut;
+            if (oldErr && !oldErr.is_none()) sys.attr("stderr") = oldErr;
+        } catch (...) {}
+        if (okOut) *okOut = false;
+        return QStringLiteral("运行环境出错（不是你的代码问题）：") + QString::fromUtf8(e.what());
+    }
+}
+
+// 框架事件日志（事件日志页那一份）：AppendEventLog 全写进 g_logdb[0] 的 "0"/"0" 会话。
+// 插件载入失败、Python 报错、发送失败都在里面 —— read_log 的 p1 源。
+static QString aiEventLogTail(const QString &kw, int maxLines, int *totalOut)
+{
+    if (totalOut) *totalOut = 0;
+    if (maxLines <= 0) maxLines = 80;
+    if (!g_logdb[0]) return QString();
+
+    const QList<Message> msgs = g_logdb[0]->getRecentLogs(QStringLiteral("0"), QStringLiteral("0"),
+                                                         0x7FFFFFFF, qMax(maxLines * 4, 200));
+    QStringList lines;
+    for (const Message &m : msgs) {
+        QString one = m.msg;
+        one.replace(QStringLiteral("\r\n"), QStringLiteral(" | "));
+        one.replace(QLatin1Char('\n'), QLatin1Char('|'));
+        const QString t = m.timestamp.isEmpty() ? QString() : QStringLiteral("[%1] ").arg(m.timestamp);
+        lines << t + one;
+    }
+    if (totalOut) *totalOut = lines.size();
+
+    const QString k = kw.trimmed();
+    if (!k.isEmpty()) {
+        QStringList hit;
+        for (const QString &ln : std::as_const(lines))
+            if (ln.contains(k, Qt::CaseInsensitive)) hit << ln;
+        if (totalOut) *totalOut = hit.size();
+        lines = hit;
+    }
+    return lines.mid(qMax(0, lines.size() - maxLines)).join(QLatin1Char('\n'));
+}
+
+// py::object 上的函数名（拿不到就给空）
+static QString pyObjName(const py::object &fn)
+{
+    try {
+        if (fn && py::hasattr(fn, "__name__"))
+            return QString::fromStdString(py::str(fn.attr("__name__")).cast<std::string>());
+    } catch (const std::exception &) {
+        PyErr_Clear();
+    }
+    return QString();
+}
+
+// 「这个插件登记了哪些指令」—— LoadPlugin 自检报告用（含处理函数名 / 地址）
+static QStringList pluginRuleLines(const PluginInfo &p)
+{
+    QStringList out;
+    py::gil_scoped_acquire gil;
+    if (p.type == 0) {
+        for (const Rule &r : std::as_const(p.python.rules))
+            out << QStringLiteral("  %1「%2」→ %3")
+                       .arg(matchTypeCn(static_cast<int>(r.type)), r.key,
+                            pyObjName(r.function));
+    } else if (p.type == 3) {
+        for (const Rule_js &r : std::as_const(p.js.rules))
+            out << QStringLiteral("  %1「%2」→ %3")
+                       .arg(matchTypeCn(static_cast<int>(r.type)), r.key, r.fun);
+    } else {
+        for (const Rule_Dll &r : std::as_const(p.DLL.rules))
+            out << QStringLiteral("  %1「%2」→ 0x%3")
+                       .arg(matchTypeCn(static_cast<int>(r.type)), r.key,
+                            QString::number(r.fun, 16));
+    }
+    return out;
+}
+
 QString AppWindow::tools_fun(const QString &tool_name, const QString &args, const QString &model)
 {
     // 1. 解析参数
@@ -4268,8 +5690,9 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                         if (pf.open(QIODevice::ReadOnly)) {
                             const QString content = QString::fromUtf8(pf.readAll());
                             pf.close();
-                            for (const QString &ln : content.split(QLatin1Char('\n'))) {
-                                QString t = ln.trimmed();
+                            const QStringList srcLines = content.split(QLatin1Char('\n'));
+                            for (int ln = 0; ln < srcLines.size(); ++ln) {
+                                QString t = srcLines.at(ln).trimmed();
                                 if (t.startsWith(QLatin1String("async def "))) t = t.mid(6).trimmed();
                                 bool isCls = t.startsWith(QLatin1String("class "));
                                 if (!isCls && !t.startsWith(QLatin1String("def "))) continue;
@@ -4282,7 +5705,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                                     }
                                 }
                                 if (!nm.isEmpty())
-                                    lines << QStringLiteral("    %1 %2")
+                                    lines << QStringLiteral("    L%1 %2 %3")
+                                                 .arg(ln + 1)
                                                  .arg(isCls ? QStringLiteral("class") : QStringLiteral("def"), nm);
                             }
                         }
@@ -4439,10 +5863,13 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
             result += QStringLiteral("\n…（只列了前 %1 条，加 p3 扩展名过滤、p2 限定子目录，或换个更具体的关键词）").arg(kMax);
     
     } else if (tool_name == "edit_file") {
-        // ---------- 精确改：原文必须在整个文件里唯一 ----------
+        // ---------- 精确改 ----------
+        // 默认仍然要求「原文唯一」；p4 可以指定第 N 处或 all，
+        // p2 以 re: 开头则按正则替换（p3 里可以用 \1 \2 回引）。
         const QString rel = obj["p1"].toString().trimmed();
         const QString oldSeg = obj["p2"].toString();
         const QString newSeg = obj["p3"].toString();
+        const QString which  = obj["p4"].toString().trimmed();
         if (rel.isEmpty())   return "错误：文件路径不能为空 (p1)";
         if (oldSeg.isEmpty()) return "错误：要替换的原文不能为空 (p2)";
 
@@ -4451,40 +5878,126 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         if (!fi.exists() || !fi.isFile()) return "错误：文件不存在：" + rel;
 
         const QString text = readAllTextUtf8(abs);
-        const int first = text.indexOf(oldSeg);
-        if (first < 0)
-            return QStringLiteral("错误：%1 里找不到这段原文。原文必须逐字一致（含缩进、空行、全角半角）；"
-                                  "先用 read_file 或 grep_files 确认一下。").arg(rel);
+        const bool useRe = oldSeg.startsWith(QLatin1String("re:"));
+        const QString pat = useRe ? oldSeg.mid(3) : oldSeg;
+        if (pat.isEmpty()) return "错误：re: 后面要写正则，现在是空的";
 
-        if (text.indexOf(oldSeg, first + oldSeg.size()) >= 0) {
-            QStringList at;
-            int pos = first;
-            while (pos >= 0 && at.size() < 10) {
-                at << QString::number(text.left(pos).count(QLatin1Char('\n')) + 1);
-                pos = text.indexOf(oldSeg, pos + oldSeg.size());
-            }
-            return QStringLiteral("错误：这段原文在 %1 里出现了不止一次（第 %2 行），不确定改哪处；"
-                                  "把上下文多带几行、让原文唯一，再改。")
-                       .arg(rel, at.join(QStringLiteral("、")));
+        int want = 0;          // 0 = 必须唯一；-1 = 全部；>0 = 第 N 处
+        if (which.compare(QLatin1String("all"), Qt::CaseInsensitive) == 0
+            || which == QStringLiteral("全部") || which == QStringLiteral("*")) {
+            want = -1;
+        } else if (!which.isEmpty()) {
+            bool ok = false;
+            const int w = which.toInt(&ok);
+            if (!ok || w < 1) return "错误：p4（第几处）写 1、2… 或 all";
+            want = w;
         }
 
+        const auto lineOf = [&text](int pos) { return text.left(pos).count(QLatin1Char('\n')) + 1; };
+
+        int total = 0;
+        QStringList atLines;
+        if (useRe) {
+            QRegularExpression re(pat);
+            if (!re.isValid()) return "错误：正则写法不对：" + re.errorString();
+            QRegularExpressionMatchIterator it = re.globalMatch(text);
+            while (it.hasNext()) {
+                const QRegularExpressionMatch m = it.next();
+                if (m.capturedLength() <= 0) continue;      // 纯断言不算一处（免得死循环）
+                ++total;
+                if (atLines.size() < 10) atLines << QString::number(lineOf(m.capturedStart()));
+            }
+            if (total == 0)
+                return QStringLiteral("错误：%1 里没有匹配 /%2/ 的内容（正则区分整行上下文的话先用 grep_files re: 确认）。")
+                           .arg(rel, pat);
+        } else {
+            int pos = text.indexOf(oldSeg);
+            while (pos >= 0) {
+                ++total;
+                if (atLines.size() < 10) atLines << QString::number(lineOf(pos));
+                pos = text.indexOf(oldSeg, pos + oldSeg.size());
+            }
+            if (total == 0)
+                return QStringLiteral("错误：%1 里找不到这段原文。原文必须逐字一致（含缩进、空行、全角半角）；"
+                                      "先用 read_file 或 grep_files 确认一下。").arg(rel);
+        }
+
+        if (total > 1 && want == 0)
+            return QStringLiteral("错误：这段内容在 %1 里出现了 %2 次（第 %3 行），不确定改哪处。"
+                                  "要么把上下文多带几行让原文唯一，要么用 p4=2 指定第几处、p4=all 全改。")
+                       .arg(rel).arg(total).arg(atLines.join(QStringLiteral("、")));
+        if (want > total)
+            return QStringLiteral("错误：只找到 %1 处，你指定的是第 %2 处（%3）。")
+                       .arg(total).arg(want).arg(rel);
+
         QString out = text;
-        out.replace(first, oldSeg.size(), newSeg);
+        int hitLine = 0;
+
+        if (useRe) {
+            QRegularExpression re(pat);
+            out = text;
+            if (want == -1) {
+                // 全部替换：Qt 的 replace(re, after) 支持 \1 \2 回引
+                int n = 0;
+                QRegularExpressionMatchIterator it0 = re.globalMatch(out);
+                while (it0.hasNext()) { it0.next(); ++n; }
+                out.replace(re, newSeg);
+                hitLine = atLines.isEmpty() ? 0 : atLines.first().toInt();
+                result = QStringLiteral("已按正则 /") + pat + QStringLiteral("/ 替换 ") + QString::number(n)
+                       + QStringLiteral(" 处（") + rel + QStringLiteral("）");
+            } else {
+                const int target = (want == 0) ? 1 : want;
+                int n = 0, s = -1, len = 0;
+                QRegularExpressionMatchIterator it = re.globalMatch(text);
+                while (it.hasNext()) {
+                    const QRegularExpressionMatch m = it.next();
+                    if (m.capturedLength() <= 0) continue;
+                    if (++n == target) { s = m.capturedStart(); len = m.capturedLength(); break; }
+                }
+                if (s < 0) return QStringLiteral("错误：没找到第 %1 处匹配（%2）").arg(target).arg(rel);
+                QString seg = text.mid(s, len);
+                seg.replace(re, newSeg);
+                out = text.left(s) + seg + text.mid(s + len);
+                hitLine = lineOf(s);
+                result = QStringLiteral("已按正则 /") + pat + QStringLiteral("/ 替换第 ") + QString::number(target)
+                       + QStringLiteral(" 处（") + rel + QStringLiteral(" 第 ") + QString::number(hitLine)
+                       + QStringLiteral(" 行）");
+            }
+        } else {
+            int pos = text.indexOf(oldSeg);
+            if (want == -1) {
+                out = text;
+                out.replace(oldSeg, newSeg);
+                hitLine = lineOf(pos);
+                // ⚠ 别用 arg() 拼原文片段：片段里可能有 %1/%2 这种字样，后面的 .arg 会二次替换
+                result = QStringLiteral("已把「") + oldSeg.left(30) + QStringLiteral("」在 ") + rel
+                       + QStringLiteral(" 里全部替换（") + QString::number(total) + QStringLiteral(" 处）");
+            } else {
+                const int target = (want == 0) ? 1 : want;
+                int n = 1;
+                while (n < target && pos >= 0) { pos = text.indexOf(oldSeg, pos + oldSeg.size()); ++n; }
+                if (pos < 0) return QStringLiteral("错误：没找到第 %1 处（%2）").arg(target).arg(rel);
+                out = text;
+                out.replace(pos, oldSeg.size(), newSeg);
+                hitLine = lineOf(pos);
+                result = QStringLiteral("已修改 %1（第 %2 行%3）")
+                             .arg(rel).arg(hitLine)
+                             .arg(target > 1 ? QStringLiteral("，第 %1 处").arg(target) : QString());
+            }
+        }
+
         buildLineDiff(text, out, &m_diffHtml, &m_diffStat);
 
         QString werr;
         qint64 wroteN = 0;
         if (!writeTextFileChecked(abs, out, false, &werr, &wroteN))
             return QStringLiteral("错误：%1 没写成功（落盘 %2 字节，系统错误：%3）。"
-                                  "原文件没有被改动，可以重试。")
+                                  "若错误里带了 .qctmp 路径，说明内容已暂存没丢（把它改回原名即可）；"
+                                  "否则原文件未被改动，可直接重试。")
                        .arg(rel).arg(wroteN).arg(werr);
+        Q_UNUSED(hitLine);
 
-        result = QStringLiteral("已修改 %1（第 %2 行）")
-                     .arg(rel)
-                     .arg(text.left(first).count(QLatin1Char('\n')) + 1);
-
-    } else if (tool_name == "edit_lines") {
-        // ---------- 按行号改：p2 = "12" 或 "12-20"，p3 为空 = 删掉这几行 ----------
+    } else if (tool_name == "edit_lines") {        // ---------- 按行号改：p2 = "12" 或 "12-20"，p3 为空 = 删掉这几行 ----------
         const QString rel = obj["p1"].toString().trimmed();
         const QString range = obj["p2"].toString().trimmed();
         const QString newSeg = obj["p3"].toString();
@@ -4546,7 +6059,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         qint64 wroteN = 0;
         if (!writeTextFileChecked(abs, out, false, &werr, &wroteN))
             return QStringLiteral("错误：%1 没写成功（落盘 %2 字节，系统错误：%3）。"
-                                  "原文件没有被改动，可以重试。")
+                                  "若错误里带了 .qctmp 路径，说明内容已暂存没丢（把它改回原名即可）；"
+                                  "否则原文件未被改动，可直接重试。")
                        .arg(rel).arg(wroteN).arg(werr);
 
         result = QStringLiteral("改好了：%1 第 %2%3 行 → 换成 %4 行新内容。")
@@ -4624,7 +6138,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         qint64 wroteN = 0;
         if (!writeTextFileChecked(fullPath, content, false, &werr, &wroteN))
             return QStringLiteral("错误：写入 %1 失败（内容 %2 字符，实际落盘 %3 字节，系统错误：%4）。"
-                                  "原文件没有被改动，可以放心重试。")
+                                  "若错误里带了 .qctmp 路径，说明内容已暂存没丢（把它改回原名即可）；"
+                                  "否则原文件未被改动，可直接重试。")
                        .arg(fileName).arg(content.size()).arg(wroteN).arg(werr);
         result = QStringLiteral("写入成功，已保存至文件：%1（%2 字节）").arg(fileName).arg(wroteN);
         if (swapped)
@@ -4679,79 +6194,102 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         if (cmd.isEmpty()) {
             return "错误：执行命令不能为空 (p1)";
         }
+        // p2 = 超时秒数（可空）。装依赖、跑构建这类别用 30 秒糊弄，默认给 60，最多 600。
+        int timeoutSec = argInt(obj, QStringLiteral("p2"), 60);
+        if (timeoutSec <= 0) timeoutSec = 60;
+        timeoutSec = qBound(5, timeoutSec, 600);
+
         if (!confirmCommandExecution(model,cmd, this)) {
             return "管理员阻止了本次cmd的执行 可能误点 或者代码可能危害系统";
         }
+
         QProcess process;
         process.setWorkingDirectory(m_dir);
-
+        process.setProcessChannelMode(QProcess::SeparateChannels);
 
 #if defined(Q_OS_WIN)
-        QStringList args;
-        args << "/c" << cmd;  // cmd 是你原本的命令字符串（如 'python -m pip install ...'）
-        process.start("cmd.exe", args);
+        process.start(QStringLiteral("cmd.exe"), QStringList() << QStringLiteral("/c") << cmd);
 #else
-        process.start(cmd);
+        process.start(QStringLiteral("/bin/sh"), QStringList() << QStringLiteral("-c") << cmd);
 #endif
 
-        // ⚠ 这里以前是 waitForStarted(5000) + waitForFinished(30000)：
-        // 两条都是「死等」，跑一条 30 秒的命令窗口就整段「未响应」（Windows 5 秒就弹框）。
-        // 现在改成转事件循环轮询：界面照常重绘，等不及了还能点中断。
-        {
-            QElapsedTimer t0;
-            t0.start();
-            while (process.state() == QProcess::Starting && t0.elapsed() < 5000) {
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
-                QThread::msleep(4);
-            }
-            if (process.state() == QProcess::Starting) {
-                process.kill();
-                return "错误：执行命令超时或无法启动。";
-            }
+        // ⚠ 这个工具跑在 AI 的后台线程（m_execThread），**不是** GUI 线程。
+        //   而 QCoreApplication::processEvents() 在非 GUI 线程是空操作（该线程没有 eventDispatcher），
+        //   所以以前那套「转事件循环轮询」在这儿等于干等：命令明明在跑、输出也没人读，
+        //   一路等到 30 秒超时才回来 —— 对话看起来就是卡死/无响应。
+        //   正确姿势只有两条：
+        //     ① 只用 QProcess 自带的阻塞 API（内部 WaitForSingleObject，不需要事件循环）；
+        //     ② **边跑边读**管道 —— 只在结束时 readAll，输出一超过管道缓冲，子进程自己就堵死了。
+        if (!process.waitForStarted(5000)) {
+            const QString e = process.errorString();
+            process.kill();
+            return QStringLiteral("错误：命令启动失败：") + e;
         }
-        if (process.state() == QProcess::NotRunning && process.error() != QProcess::UnknownError)
-            return "错误：命令启动失败：" + process.errorString();
+
+        QByteArray outKeep, errKeep;
+        qint64 outDrop = 0, errDrop = 0;
+        const int keepMax = 200 * 1024;      // 塞回上下文的输出上限，超出只留开头（后面继续读，只是丢掉）
+
+        auto drain = [&]() {
+            const QByteArray o = process.readAllStandardOutput();
+            const QByteArray e = process.readAllStandardError();
+            if (!o.isEmpty()) {
+                const int room = keepMax - outKeep.size();
+                if (room > 0) outKeep += o.left(room);
+                if (o.size() > qMax(0, room)) outDrop += o.size() - qMax(0, room);
+            }
+            if (!e.isEmpty()) {
+                const int room = keepMax - errKeep.size();
+                if (room > 0) errKeep += e.left(room);
+                if (e.size() > qMax(0, room)) errDrop += e.size() - qMax(0, room);
+            }
+        };
 
         bool timedOut = false;
-        {
-            QElapsedTimer t1;
-            t1.start();
-            for (;;) {
-                if (process.state() == QProcess::NotRunning) break;
-                if (qxzd) {                                   // 用户点了「中断」
-                    process.kill();
-                    waitProcessUi(process, 2000);
-                    return "错误：用户中断了命令执行。";
-                }
-                if (t1.elapsed() > 30000) {
-                    process.kill();
-                    waitProcessUi(process, 2000);             // 等它真死，别留僵尸
-                    timedOut = true;
-                    break;
-                }
-                QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
-                QThread::msleep(4);
+        QElapsedTimer t0;
+        t0.start();
+        for (;;) {
+            if (qxzd) {                                   // 用户点了「中断」
+                process.kill();
+                process.waitForFinished(2000);
+                drain();
+                return "错误：用户中断了命令执行。";
             }
+            // 每 100ms 醒一次：把输出读走（防管道写满堵死子进程），也顺手看中断/超时
+            process.waitForReadyRead(100);
+            drain();
+            if (process.state() == QProcess::NotRunning) break;
+            if (t0.elapsed() > qint64(timeoutSec) * 1000) { timedOut = true; break; }
         }
-        if (timedOut)
-            return "错误：命令执行时间过长（超过30秒），已强制终止。";
-        QByteArray stdoutData = process.readAllStandardOutput();
-        QByteArray stderrData = process.readAllStandardError();
+
+        if (timedOut) {
+            process.kill();
+            process.waitForFinished(2000);
+            drain();
+        } else {
+            process.waitForFinished(2000);   // 收尾：把管道里剩下的读完
+            drain();
+        }
 
         // 组装返回结果
-        QString result = "命令执行完毕。\n";
-        if (!stdoutData.isEmpty()) {
-            // 用 fromLocal8Bit 解决 Windows 下 CMD 输出中文乱码问题
-            result += "【标准输出】\n" + QString::fromLocal8Bit(stdoutData) + "\n";
+        QString result = timedOut
+                             ? QStringLiteral("命令执行超时（%1 秒），已强制终止。\n").arg(timeoutSec)
+                             : QStringLiteral("命令执行完毕。\n");
+        if (!outKeep.isEmpty()) {
+            // fromLocal8Bit：Windows 下 cmd 输出是本地代码页（GBK），直接 UTF-8 解会乱码
+            result += "【标准输出】\n" + QString::fromLocal8Bit(outKeep) + "\n";
         }
-        if (!stderrData.isEmpty()) {
-            result += "【标准错误】\n" + QString::fromLocal8Bit(stderrData) + "\n";
+        if (!errKeep.isEmpty()) {
+            result += "【标准错误】\n" + QString::fromLocal8Bit(errKeep) + "\n";
         }
-        if (stdoutData.isEmpty() && stderrData.isEmpty()) {
+        if (outKeep.isEmpty() && errKeep.isEmpty()) {
             result += "无输出内容。";
         }
-
-        return result; // 直接 return 结果，避免后续继续拼接
+        if (outDrop + errDrop > 0) {
+            result += QStringLiteral("\n…（输出过长，已丢弃 %1 字节；要全量就重定向到文件再 read_file）")
+                          .arg(outDrop + errDrop);
+        }
+        return result;
     }else if(tool_name == "byss")
     {
         int y = argInt(obj, QStringLiteral("p2"), 1);
@@ -4804,29 +6342,90 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
 
         // 基于 m_dir 转为绝对路径
         QString absPath = QDir(m_dir).absoluteFilePath(filePath);
-        // 追加的几行记成「新增行」
-        buildLineDiff(readAllTextUtf8(absPath), readAllTextUtf8(absPath) + content,
-                      &m_diffHtml, &m_diffStat);
+        // 追加的几行记成「新增行」（读一次，别读两遍）
+        const QString before = readAllTextUtf8(absPath);
+        buildLineDiff(before, before + content, &m_diffHtml, &m_diffStat);
 
         QString werr;
         qint64 wroteN = 0;
         if (!writeTextFileChecked(absPath, content, true, &werr, &wroteN))
-            return QStringLiteral("错误：追加到 %1 失败（写入 %2 字节，系统错误：%3）。")
+            return QStringLiteral("错误：追加到 %1 失败（本次 %2 字节，系统错误：%3）。")
                        .arg(filePath).arg(wroteN).arg(werr);
 
         return QStringLiteral("内容追加成功：%1（+%2 字节）").arg(absPath).arg(wroteN);
     }
     else if(tool_name == "LoadPlugin"){
+        // 载入/重载完直接回一份「自检报告」：以前 fun 写错函数名、正则写错、定时任务没登记，
+        // 框架只 qWarning 一句就过去了，AI 完全不知道 —— 只能靠猜「为什么这条指令不理人」。
+        auto buildReport = [&](int idx, const QString &head) -> QString {
+            if (idx < 0 || idx >= m_pluginList.size()) return head;
+            const PluginInfo &p = m_pluginList[idx];
+
+            QStringList out;
+            out << QStringLiteral("%1：%2%3").arg(head, p.name,
+                                                  p.version.isEmpty()
+                                                      ? QString()
+                                                      : QStringLiteral("（v%1）").arg(p.version));
+
+            const QStringList rules = pluginRuleLines(p);
+            if (rules.isEmpty())
+                out << QStringLiteral("指令：0 条 —— 插件没注册任何规则（只写了 on_message 老式入口？）");
+            else
+                out << QStringLiteral("指令 %1 条：\n%2").arg(rules.size()).arg(rules.join(QLatin1Char('\n')));
+
+            if (!p.loadNotes.isEmpty())
+                out << QStringLiteral("⚠ 载入时跳过了 %1 处（以前是静默忽略的，多半就是你要找的 bug）：\n  %2")
+                           .arg(p.loadNotes.size()).arg(p.loadNotes.join(QStringLiteral("\n  ")));
+
+            QStringList tasks;
+            if (schedule) {
+                // owner = 插件注册定时任务时打的标记，现在是**插件名**（uuid 每次加载都变，不能当归属）
+                const QString ownerTag = p.name.isEmpty() ? p.uuid : p.name;
+                for (auto it = schedule->tasksMap.cbegin(); it != schedule->tasksMap.cend(); ++it) {
+                    for (const ScheduleTask &t : it.value()) {
+                        const bool mine = (!ownerTag.isEmpty() && (t.owner == ownerTag || t.owner == p.uuid))
+                                          || (!p.name.isEmpty()
+                                               && (t.replyContent.contains(p.name) || t.remark.contains(p.name)))
+                                          || (!p.uuid.isEmpty() && t.replyContent.contains(p.uuid));
+                        if (!mine) continue;
+                        tasks << QStringLiteral("  ·「%1」appid=%2")
+                                     .arg(t.remark.isEmpty() ? QStringLiteral("(无备注)") : t.remark)
+                                     .arg(it.key());
+                    }
+                }
+            }
+            out << (tasks.isEmpty()
+                        ? QStringLiteral("定时任务：0 条（既没有 owner 标记，代码/备注里也没有本插件名 —— "
+                                         "可能注册了但认领不到；重载一次让 on_enable 重新 add_timer 即可）")
+                        : QStringLiteral("定时任务 %1 条：\n%2").arg(tasks.size()).arg(tasks.join(QLatin1Char('\n'))));
+
+            bool hasUnload = false;
+            if (p.type == 0) {
+                py::gil_scoped_acquire gil;
+                try { hasUnload = p.python.onUnload ? true : false; }
+                catch (const std::exception &) { PyErr_Clear(); }
+            }
+            if (!tasks.isEmpty() && p.type == 0 && !hasUnload)
+                out << QStringLiteral("⚠ 这个插件没写 on_unload：重载/卸载时框架会顺手清掉上面这些任务"
+                                      "（按 owner=插件名 匹配，在 uninstall 阶段做）；"
+                                      "但加 owner 标记之前登记的老任务清不到，那部分会变成孤儿继续跑 —— "
+                                      "热重载感觉「越测越乱」多半是它");
+            return out.join(QStringLiteral("\n\n"));
+        };
+
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
         int index = pluginPage->findPluginIndex(path);
         if(index!=-1)
         {
             AppendEventLog("[重载插件]"+m_pluginList[index].name);
-            bool enabled = m_pluginList[index].enabled;
-            if (m_pluginList[index].enabled) pluginPage->disable_Plugin(m_pluginList[index]);//调禁用
+            const bool wasEnabled = m_pluginList[index].enabled;
+            if (wasEnabled) pluginPage->disable_Plugin(m_pluginList[index]);//调禁用
 
             pluginPage->uninstall_Plugin(m_pluginList[index]);//里面会重置enabled 变量
-            m_pluginList[index].enabled = enabled;
+            // AI 调 LoadPlugin 就是来测这个插件的：一律置 true。
+            // （以前沿用订阅里的 enabled，可能本来就是 false，于是「载入成功」却 testplugin 说「已停用」，
+            //   得让用户去手改 config.json —— 2026-12-10 实测踩到）
+            m_pluginList[index].enabled = true;
 
             QString err;
             py::gil_scoped_acquire gil;
@@ -4839,11 +6438,11 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                 QMetaObject::invokeMethod(qApp, [=]() {
                     pluginPage->updatePluginItemInUI(index);
                 }, Qt::QueuedConnection);
-                if(m_pluginList[index].enabled){
-                    if(m_pluginList[index].python.onEnable)
-                        m_pluginList[index].python.onEnable();
-                }
-                return "重载成功 注意 热重载有很多问题 你可能需要让用户重启 才能让代码完整";
+                pluginPage->Enabled_Plugin(m_pluginList[index]);   // 调 on_enable（内含 owner 标记）
+                pluginPage->savePlugins();                          // enabled=true 落到 config.json
+                return buildReport(index, wasEnabled
+                                              ? QStringLiteral("重载成功")
+                                              : QStringLiteral("重载成功（原来停用，已自动 enabled=true 并写进 config.json）"));
             }
             err ="[重载插件]"+m_pluginList[index].name+" 失败 错误信息:"+err+"\n注意 热重载有很多问题 你可能需要让用户重启 才能让代码完整";
             AppendEventLog(err);
@@ -4857,16 +6456,13 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         QString err =pluginPage->LoadPlugin(path,0,false,arr);
 
         if(err.isEmpty()){
-            pluginPage->savePlugins();
-            err = "载入成功";
             index = pluginPage->findPluginIndex(path);
             if(index!=-1){
-                if(m_pluginList[index].enabled){
-                    if(m_pluginList[index].python.onEnable)
-                        m_pluginList[index].python.onEnable();
-                }
+                m_pluginList[index].enabled = true;                // 同上：AI 载入就是为了测
+                pluginPage->Enabled_Plugin(m_pluginList[index]);   // 调 on_enable（内含 owner 标记）
             }
-
+            pluginPage->savePlugins();
+            return buildReport(index, QStringLiteral("载入成功（已自动 enabled=true 并写进 config.json）"));
         }
         return err;
     }
@@ -4887,48 +6483,93 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     }
     else if(tool_name == "testplugin"){
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
-        int index = pluginPage->findPluginIndex(path);
-        if(index!=-1)
-        {
-            const QString text = obj["p1"].toString().trimmed();
-            if (text.isEmpty()) return "参数 p1（要测的那句指令）是空的，比如「签到」「点歌 晴天」";
+        const int index = pluginPage->findPluginIndex(path);
+        if (index == -1) return "当前插件未载入 不能测试（先调 LoadPlugin）";
 
-            // ---- 造一条假消息：除 appid 外全是显眼的假值，插件写库也一眼看得出是测试 ----
-            MessageEvent ev;
-            ev.appid       = 10020001;
-            ev.type        = 0;                                  // 0 = 群消息
-            ev.groupId     = QStringLiteral("TEST_GROUP_OPENID");
-            ev.user        = QString(32, QChar('0'));
-            ev.user_int    = 1;
-            ev.at_you      = true;
-            ev.msg         = text;                               // 用户会打的整句，匹配由插件自己的规则做
-            ev.nickname    = QStringLiteral("插件测试");
-            ev.member_role = 1;                                  // 超管：只给管理员用的指令也能测到
-            ev.msgType     = obj["p2"].toString();
-            if (ev.msgType.isEmpty()) ev.msgType = QStringLiteral("GROUP_AT_MESSAGE_CREATE");
+        // 停用状态就别让人猜：直接开（并写回 config.json），on_enable 也顺手跑一遍
+        bool autoEnabled = false;
+        if (!m_pluginList[index].enabled) {
+            m_pluginList[index].enabled = true;
+            pluginPage->Enabled_Plugin(m_pluginList[index]);   // 内含 owner 标记 + on_enable
+            pluginPage->savePlugins();
+            autoEnabled = true;
+            AppendEventLog(QStringLiteral("[测试插件]%1 原本 enabled=false，已自动开启").arg(m_pluginList[index].name));
+        }
 
-            // ---- 拦发送 ----
-            // msgid 打上 "|-token|" 前缀：插件把它原样带回来发消息时，正文会被扣在发送入口，
-            // 一个字都不真发（不发群、不写日志）。这就是「插件不 return、只调发送 API」也能拿到结果的原因。
+        // p1 可以写多行 = 连续发多条消息（同一个用户、同一个群，插件实例也是同一个 → 状态机才测得动）
+        QString raw = obj["p1"].toString();
+        raw.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+        raw.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+        QStringList rounds;
+        for (const QString &ln : raw.split(QLatin1Char('\n')))
+            if (!ln.trimmed().isEmpty()) rounds << ln.trimmed();
+        if (rounds.isEmpty())
+            return "参数 p1（要测的那句指令）是空的，比如「签到」「点歌 晴天」；要多轮就一行一句（最多 20 行）";
+        if (rounds.size() > 20) rounds = rounds.mid(0, 20);
+
+        // 发送者 / 群 / 权限 / 昵称 都能换 —— 狼人杀、猜词这类「开始、A 猜、B 猜」必须换人；
+        // 只给管理员用的指令也要能把权限调高/调低才测得到。
+        const QString userArg  = obj["p2"].toString().trimmed();
+        const QString groupArg = obj["p3"].toString().trimmed();
+        const QString roleArg  = obj["p4"].toString().trimmed();
+        const QString nickArg  = obj["p5"].toString().trimmed();
+        const QString typeArg  = obj["p6"].toString().trimmed();
+
+        MessageEvent base;
+        // 必须是真实在线 bot 的 appid：插件里 api.add_timer / 发消息都要过 API 入口的在线检查，
+        // 写死的 10020001 会被直接拦成 {"msg":"bot不在线"}，定时器登记不上。
+        base.appid       = pickOnlineAppid();
+        base.type        = 0;                                   // 0 = 群消息
+        base.groupId     = groupArg.isEmpty() ? QStringLiteral("TEST_GROUP_OPENID") : groupArg;
+        base.user        = userArg.isEmpty() ? QString(32, QChar('0')) : userArg;
+        base.user_int    = 1;
+        base.at_you      = true;
+        base.nickname    = nickArg.isEmpty() ? QStringLiteral("插件测试") : nickArg;
+        base.member_role = 1;                                   // 默认超管：只给管理员用的指令也能测到
+        if (!roleArg.isEmpty()) {
+            bool ok = false;
+            const int r = roleArg.toInt(&ok);
+            if (ok) base.member_role = r;
+        }
+        base.msgType = typeArg.isEmpty() ? QStringLiteral("GROUP_AT_MESSAGE_CREATE") : typeArg;
+
+        QStringList blocks;
+        int roundNo = 0;
+        for (const QString &rawLine : std::as_const(rounds)) {
+            ++roundNo;
+            QString text = rawLine;
+            QString lineUser;
+            // 多轮里换人：行首写 `u:openid 正文`（狼人杀「A 猜 / B 猜」这种必须换发送者）
+            if (text.startsWith(QLatin1String("u:"), Qt::CaseInsensitive)) {
+                const int sp = text.indexOf(QLatin1Char(' '));
+                if (sp > 2) {
+                    lineUser = text.mid(2, sp - 2).trimmed();
+                    text = text.mid(sp + 1).trimmed();
+                }
+            }
+            MessageEvent ev = base;
+            if (!lineUser.isEmpty()) ev.user = lineUser;
+            ev.msg = text;
+
+            int hitType = -1;
+            QString hitKey, hitFun;
             const int gate = toolGateBegin();
-            ev.msgId = toolGateMsgId(gate, QStringLiteral("TEST_MSGID"));
+            ev.msgId = toolGateMsgId(gate, QStringLiteral("TEST_MSGID_%1").arg(roundNo));
 
             QString out, err;
-            const int rc = pluginPage->invokePluginText(index, ev, out, err);
+            const int rc = pluginPage->invokePluginText(index, ev, out, err, &hitType, &hitKey, &hitFun);
             if (rc < 0) {
                 toolGateEnd(gate);
-                return "测试失败：" + err;
+                blocks << QStringLiteral("第 %1 轮「%2」：没跑起来 —— %3").arg(roundNo).arg(text, err);
+                continue;
             }
-
-            // 同步有返回值（rc==0）：只顺手收一下，别为一句补充白等；
-            // 没有返回值（JS / 32 位 / 只发送型）：等它把话说完（首条后静默 400ms），硬上限 2.5 秒。
             const QStringList got = waitGateUi(gate, rc == 0 ? 300 : 2500, rc == 0 ? 120 : 400);
             toolGateEnd(gate);
 
             // 合并：同步返回值在前，被扣下的消息按顺序补在后面（去重；按钮标签 #b:# 去掉，AI 拿着没用）
             QStringList lines;
-            auto pushLine = [&lines](const QString &raw) {
-                QString v = raw;
+            auto pushLine = [&lines](const QString &rawLine) {
+                QString v = rawLine;
                 while (v.contains(QStringLiteral("#b:#"))) {          // 去掉 `#b:#{...}#b:#`
                     const int a = v.indexOf(QStringLiteral("#b:#"));
                     const int b = v.indexOf(QStringLiteral("#b:#"), a + 4);
@@ -4942,21 +6583,454 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
             if (rc == 0) pushLine(out);
             for (const QString &t : std::as_const(got)) pushLine(t);
 
+            // 命中了哪条 —— 以前返回值空的时候分不清「没命中」还是「命中了但 handler 返回空」
+            QString head;
+            if (hitType < 0)
+                head = QStringLiteral("第 %1 轮「%2」→ 走的是老式入口（插件没注册规则），fun=%3，")
+                           .arg(roundNo).arg(text, hitFun);
+            else
+                head = QStringLiteral("第 %1 轮「%2」→ 命中 %3「%4」，fun=%5，")
+                           .arg(roundNo).arg(text, matchTypeCn(hitType), hitKey, hitFun);
+
             if (lines.isEmpty())
-                return QStringLiteral("测试「%1」：插件被执行了，但**没有任何输出**"
-                                      "（既不 return 文本，也没发消息）—— 要么这条指令没命中，"
-                                      "要么插件里这段逻辑确实什么都不说。").arg(text);
-            return QStringLiteral("测试「%1」的结果（%2 条）：\n%3")
-                   .arg(text).arg(lines.size()).arg(lines.join(QStringLiteral("\n---\n")));
+                blocks << head + QStringLiteral("执行完了但**没有任何输出**（既没 return 文本、也没发消息）");
+            else
+                blocks << head + QStringLiteral("%1 条输出：\n  · %2")
+                                      .arg(lines.size())
+                                      .arg(lines.join(QStringLiteral("\n  · ")));
         }
 
-        return "当前插件未载入 不能测试";
+        // 用的是假 appid 时先说清楚：否则插件里 add_timer / 发消息 一律被 API 入口拦成「bot不在线」
+        const QString appidNote =
+            (base.appid == 10020001)
+                ? QStringLiteral("（⚠ 当前没有在线的 bot，本次用的是假 appid 10020001 —— "
+                                 "插件里 api.add_timer / 发消息这类要过在线检查的操作会报「bot不在线」；"
+                                 "登一个 bot 再测就正常）\n\n")
+                : QString();
+
+        return appidNote
+               + (autoEnabled ? QStringLiteral("（检测到该插件在 config.json 里 enabled=false，已自动开启并跑 on_enable）\n\n")
+                              : QString())
+               + blocks.join(QStringLiteral("\n\n"));
     } else if(tool_name == "run_python"){
         QString py_code = obj["p1"].toString();
+        if (py_code.trimmed().isEmpty()) return "参数 p1（要跑的代码）是空的";
         if (!confirmCommandExecution(model,py_code, this)) {
             return "管理员阻止了本次 py_code 的执行 可能误点 或者代码可能危害系统";
         }
-        return python_code(py_code);
+        QString wd = obj["p2"].toString().trimmed();
+        if (wd.isEmpty()) wd = m_dir;
+        else if (!QDir::isAbsolutePath(wd)) wd = QDir(m_dir).filePath(wd);
+
+        bool ok = true;
+        const QString out = pyRunIn(py_code, wd, nullptr, &ok);
+        if (out.trimmed().isEmpty())
+            return ok ? QStringLiteral("跑完了，但没有任何输出（要看来什么就 print 出来）")
+                      : QStringLiteral("执行失败，而且连堆栈都没拿到");
+        return (ok ? QStringLiteral("运行结果：\n") : QStringLiteral("执行出错（堆栈里的行号对应你给的代码）：\n")) + out;
+    }
+    else if (tool_name == "read_log") {
+        // ---------- 读日志：框架事件日志 + 插件运行时输出（print / traceback）----------
+        const QString kw = obj["p1"].toString().trimmed();
+        int n = obj["p2"].toInt();
+        if (n <= 0) n = 80;
+        n = qBound(1, n, 500);
+        const QString src = obj["p3"].toString().trimmed().toLower();
+
+        const bool wantEvent = src.isEmpty() || src == QLatin1String("all")
+                               || src.contains(QLatin1String("event")) || src.contains(QStringLiteral("事件"));
+        const bool wantPrint = src.isEmpty() || src == QLatin1String("all")
+                               || src.contains(QLatin1String("print")) || src.contains(QStringLiteral("运行"));
+
+        QStringList parts;
+        if (wantEvent) {
+            int total = 0;
+            const QString body = aiEventLogTail(kw, n, &total);
+            parts << QStringLiteral("== 框架事件日志（命中 %1 条，取最近 %2 条）==\n%3")
+                         .arg(total).arg(qMin(total, n))
+                         .arg(body.isEmpty() ? QStringLiteral("（没有。载入失败、Python 报错、发不出去都在这里）")
+                                             : body);
+        }
+        if (wantPrint) {
+            int total = 0;
+            const QString body = aiLogTail(kw, n, &total);
+            parts << QStringLiteral("== 插件运行时输出（print / traceback，命中 %1 条）==\n%2")
+                         .arg(total)
+                         .arg(body.isEmpty()
+                                  ? QStringLiteral("（没有。插件里的 print 和异常堆栈都会记到这里，"
+                                                   "但只记「载入插件之后」的，重启前的没了）")
+                                  : body);
+        }
+        QString body = parts.join(QStringLiteral("\n\n"));
+        if (body.size() > 40000) body = body.right(40000) + QStringLiteral("\n…（太长，只留最后 40000 字）");
+        return body;
+    }
+    else if (tool_name == "sqlite") {
+        // ---------- 查 sqlite 库：直接看表结构 / 数据，不用写代码 ----------
+        const QString relDb = obj["p1"].toString().trimmed();
+        const QString sql   = obj["p2"].toString().trimmed();
+        int lim             = obj["p3"].toInt();
+        if (relDb.isEmpty()) return "错误：库路径不能为空 (p1)";
+        if (sql.isEmpty())   return "错误：SQL 不能为空 (p2)；想看表结构就写 .tables 或 .schema";
+        if (lim <= 0) lim = 30;
+        lim = qBound(1, lim, 500);
+
+        // 相对路径两个基准都试：① 插件目录（AI 眼里的「当前项目」）
+        //                     ② exe 目录（插件**真实运行时**的 cwd —— sqlite3.connect("x.db") 就落这儿）
+        // 以前只认插件目录，于是 run_python 建的库在这里永远找不到（2026-12-10 用户踩到）。
+        QString absDb;
+        if (QDir::isAbsolutePath(relDb)) {
+            absDb = relDb;
+        } else {
+            const QString inPlugin = QDir(m_dir).filePath(relDb);
+            const QString inExe    = QDir(QCoreApplication::applicationDirPath()).filePath(relDb);
+            if (QFileInfo::exists(inPlugin))      absDb = inPlugin;
+            else if (QFileInfo::exists(inExe))    absDb = inExe;
+            else if (QFileInfo::exists(relDb))    absDb = relDb;
+        }
+        if (absDb.isEmpty())
+            return QStringLiteral("错误：库文件不存在：%1（要给 .db/.sqlite 文件本身，别给目录）。\n"
+                                  "按插件目录找过：%2\n按 exe 目录找过：%3")
+                .arg(relDb, QDir(m_dir).filePath(relDb),
+                     QDir(QCoreApplication::applicationDirPath()).filePath(relDb));
+
+        const QString code = QStringLiteral(
+            "import sqlite3, base64\n"
+            "_db = base64.b64decode(\"%1\").decode(\"utf-8\")\n"
+            "_sql = base64.b64decode(\"%2\").decode(\"utf-8\").strip()\n"
+            "_lim = %3\n"
+            "_con = None\n"
+            "try:\n"
+            "    _con = sqlite3.connect(_db)\n"
+            "    _cur = _con.cursor()\n"
+            "    if _sql.startswith(\".\"):\n"
+            "        if _sql in (\".tables\", \".table\", \".tab\"):\n"
+            "            _rows = _cur.execute(\"SELECT name FROM sqlite_master WHERE type in ('table','view') ORDER BY name\").fetchall()\n"
+            "            print(\"表/视图 %d 个：\" % len(_rows))\n"
+            "            for _r in _rows: print(\"  \" + str(_r[0]))\n"
+            "        else:\n"
+            "            _rows = _cur.execute(\"SELECT name FROM sqlite_master WHERE type='table' ORDER BY name\").fetchall()\n"
+            "            for _r in _rows:\n"
+            "                _n = _r[0]\n"
+            "                print(\"== %s ==\" % _n)\n"
+            "                for _c in _cur.execute(\"PRAGMA table_info('%s')\" % _n).fetchall():\n"
+            "                    print(\"   %s %s%s\" % (_c[1], _c[2], \" NOT NULL\" if _c[3] else \"\"))\n"
+            "                _cnt = _cur.execute(\"SELECT COUNT(*) FROM '%s'\" % _n).fetchone()[0]\n"
+            "                print(\"   (%d 行)\" % _cnt)\n"
+            "    else:\n"
+            "        _cur.execute(_sql)\n"
+            "        if _cur.description:\n"
+            "            _cols = [d[0] for d in _cur.description]\n"
+            "            _rows = _cur.fetchmany(_lim)\n"
+            "            print(\" | \".join(_cols))\n"
+            "            print(\"-\" * 40)\n"
+            "            for _r in _rows:\n"
+            "                print(\" | \".join(\"\" if _v is None else str(_v) for _v in _r))\n"
+            "            print(\"(%d 行，最多显示 %d)\" % (len(_rows), _lim))\n"
+            "        else:\n"
+            "            _con.commit()\n"
+            "            print(\"执行成功，影响 %d 行\" % _cur.rowcount)\n"
+            "except Exception as _e:\n"
+            "    print(\"SQLite 出错：%s\" % _e)\n"
+            "finally:\n"
+            "    try:\n"
+            "        if _con is not None: _con.close()\n"
+            "    except Exception:\n"
+            "        pass\n")
+            .arg(aiB64(absDb), aiB64(sql)).arg(lim);
+        QString body = pyRunIn(code, m_dir, nullptr);
+        return QStringLiteral("库：%1\n%2").arg(absDb, body);
+    }
+    else if (tool_name == "w_files") {
+        // ---------- 一次写多个文件：p1 = JSON 数组 [{"path":"a.py","content":"..."}] ----------
+        const QString payload = obj["p1"].toString();
+        QJsonParseError perr;
+        const QJsonDocument jd = QJsonDocument::fromJson(payload.toUtf8(), &perr);
+        if (perr.error != QJsonParseError::NoError || !jd.isArray())
+            return QStringLiteral("错误：p1 要传 JSON 数组，形如 [{\"path\":\"main.py\",\"content\":\"...\"}, ...]；"
+                                  "单个文件用 w_file。解析失败：%1").arg(perr.errorString());
+        const QJsonArray arr = jd.array();
+        if (arr.isEmpty()) return "错误：数组是空的，没有要写的文件";
+
+        QStringList okList, badList;
+        for (const QJsonValue &v : arr) {
+            if (!v.isObject()) { badList << QStringLiteral("（有一项不是对象，已跳过）"); continue; }
+            const QJsonObject it = v.toObject();
+            QString rel = it.value("path").toString().trimmed();
+            if (rel.isEmpty()) rel = it.value("file").toString().trimmed();
+            if (rel.isEmpty()) rel = it.value("filename").toString().trimmed();
+            const QString cont = it.value("content").toString();
+            if (rel.isEmpty()) { badList << QStringLiteral("（有一项缺 path，已跳过）"); continue; }
+
+            const QString abs = QDir(m_dir).filePath(rel);
+            QDir().mkpath(QFileInfo(abs).absolutePath());
+            QString werr;
+            qint64 n = 0;
+            if (!writeTextFileChecked(abs, cont, false, &werr, &n)) {
+                badList << QStringLiteral("%1：写失败（%2）").arg(rel, werr);
+                continue;
+            }
+            okList << QStringLiteral("%1（%2 字节）").arg(rel).arg(n);
+        }
+
+        QStringList out;
+        if (!okList.isEmpty())
+            out << QStringLiteral("写入成功 %1 个文件：\n  %2").arg(okList.size())
+                       .arg(okList.join(QStringLiteral("\n  ")));
+        if (!badList.isEmpty())
+            out << QStringLiteral("⚠ %1 个没写成：\n  %2").arg(badList.size())
+                       .arg(badList.join(QStringLiteral("\n  ")));
+        return out.join(QStringLiteral("\n"));
+    }
+    else if (tool_name == "pycheck") {
+        // ---------- 整个目录做一次语法检查（比逐个 run_python 稳，也不会漏文件）----------
+        const QString sub = obj["p1"].toString().trimmed();
+        QDir root(sub.isEmpty() ? m_dir : QDir(m_dir).filePath(sub));
+        if (!root.exists()) return "错误：目录不存在：" + (sub.isEmpty() ? QStringLiteral("当前插件目录") : sub);
+
+        QStringList rels, abss;
+        std::function<void(const QString &)> walk = [&](const QString &d) {
+            const QFileInfoList infos = QDir(d).entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot,
+                                                              QDir::DirsFirst | QDir::Name);
+            for (const QFileInfo &fi : infos) {
+                if (fi.isDir()) {
+                    const QString n = fi.fileName();
+                    if (n == QLatin1String(".git") || n == QLatin1String("__pycache__")
+                        || n == QLatin1String("node_modules") || n == QLatin1String(".idea")
+                        || n == QLatin1String("build") || n == QLatin1String(".vscode"))
+                        continue;
+                    walk(fi.absoluteFilePath());
+                    continue;
+                }
+                if (!fi.fileName().endsWith(QLatin1String(".py"), Qt::CaseInsensitive)) continue;
+                rels << QDir(m_dir).relativeFilePath(fi.absoluteFilePath());
+                abss << fi.absoluteFilePath();
+            }
+        };
+        walk(root.absolutePath());
+        if (rels.isEmpty()) return "（这个目录里没有 .py 文件）";
+
+        QJsonArray pairs;
+        for (int i = 0; i < rels.size(); ++i) {
+            QJsonObject o;
+            o["rel"] = rels.at(i);
+            o["abs"] = abss.at(i);
+            pairs.append(o);
+        }
+        const QString payload = QString::fromUtf8(QJsonDocument(pairs).toJson(QJsonDocument::Compact));
+
+        const QString code = QStringLiteral(
+            "import json, base64\n"
+            "_files = json.loads(base64.b64decode(\"%1\").decode(\"utf-8\"))\n"
+            "_bad = 0\n"
+            "for _f in _files:\n"
+            "    try:\n"
+            "        with open(_f[\"abs\"], \"rb\") as _h:\n"
+            "            _src = _h.read()\n"
+            "        compile(_src, _f[\"rel\"], \"exec\")\n"
+            "    except SyntaxError as _e:\n"
+            "        _bad += 1\n"
+            "        print(\"%s:%s: %s\" % (_f[\"rel\"], _e.lineno, _e.msg))\n"
+            "        if _e.text:\n"
+            "            print(\"    \" + _e.text.rstrip())\n"
+            "    except Exception as _e:\n"
+            "        _bad += 1\n"
+            "        print(\"%s: %s\" % (_f[\"rel\"], _e))\n"
+            "print(\"共 %d 个 py 文件，%s\" % (len(_files), \"全部语法 OK\" if _bad == 0 else (\"%d 个有问题\" % _bad)))\n")
+            .arg(aiB64(payload));
+        return pyRunIn(code, m_dir, nullptr);
+    }
+    else if (tool_name == "cmd_conflicts") {
+        // ---------- 现有插件都注册了哪些指令（做新指令前先查，免得两个插件抢同一句）----------
+        const QString kw = obj["p1"].toString().trimmed();
+        QStringList lines;
+        int pluginCount = 0;
+        {
+            py::gil_scoped_acquire gil;
+            for (const PluginInfo &p : std::as_const(m_pluginList)) {
+                if (p.name.isEmpty()) continue;
+                const bool anyRules = (p.type == 0 ? !p.python.rules.isEmpty()
+                                       : p.type == 3 ? !p.js.rules.isEmpty()
+                                                     : !p.DLL.rules.isEmpty());
+                if (!anyRules) continue;
+                ++pluginCount;
+                auto add = [&](int t, const QString &k, const QString &nk, int role) {
+                    if (!kw.isEmpty() && !k.contains(kw, Qt::CaseInsensitive)) return;
+                    lines << QStringLiteral("%1  %2「%3」%4%5")
+                                 .arg(p.name, matchTypeCn(t), k,
+                                      nk.isEmpty() ? QString() : QStringLiteral(" (已改名为「%1」)").arg(nk),
+                                      role == kRuleRoleOff ? QStringLiteral("  ⚠ 已禁用") : QString());
+                };
+                if (p.type == 0)
+                    for (const Rule &r : std::as_const(p.python.rules)) add(static_cast<int>(r.type), r.key, r.newKey, r.role);
+                else if (p.type == 3)
+                    for (const Rule_js &r : std::as_const(p.js.rules)) add(static_cast<int>(r.type), r.key, r.newKey, r.role);
+                else
+                    for (const Rule_Dll &r : std::as_const(p.DLL.rules)) add(static_cast<int>(r.type), r.key, r.newKey, r.role);
+            }
+        }
+        if (lines.isEmpty())
+            return kw.isEmpty() ? QStringLiteral("（没有任何插件登记指令）")
+                                : QStringLiteral("没有插件用到含「%1」的指令名，放心用").arg(kw);
+        return QStringLiteral("%1 个插件共有 %2 条指令%3：\n%4")
+            .arg(pluginCount).arg(lines.size())
+            .arg(kw.isEmpty() ? QString() : QStringLiteral("（筛过「%1」）").arg(kw))
+            .arg(lines.join(QLatin1Char('\n')));
+    }
+    else if (tool_name == "snapshot") {
+        // ---------- 手动打一个快照（改大文件前先存一份，改坏了能回滚）----------
+        const QString why = obj["p1"].toString().trimmed();
+        makeBackup(why.isEmpty() ? QStringLiteral("手动快照") : why, false);
+        const QFileInfoList ds = QDir(backupsRoot(m_dir)).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot,
+                                                                       QDir::Name);
+        if (ds.isEmpty()) return "错误：快照没建成（备份目录是空的），看一眼事件日志";
+        return QStringLiteral("已快照：%1\n（左栏「🗂 代码备份」里可以对比当前 / 回滚；共 %2 版）")
+            .arg(ds.last().fileName()).arg(ds.size());
+    }
+    else if (tool_name == "text_width") {
+        // ---------- 排版宽度预估：手机群聊卡片里会不会折行 ----------
+        const QString text = obj["p1"].toString();
+        int wrapPx = obj["p2"].toInt();
+        if (wrapPx <= 0) wrapPx = 300;
+        if (text.isEmpty()) return "错误：要算的文本不能为空 (p1)";
+
+        // 14 号字：半角约 7px、全角约 14px；按钮 [文字]() 后面还有个 +2 箭头位（约 14px）
+        auto pxOf = [](const QString &s) -> int {
+            int w = 0;
+            for (const QChar &c : s) {
+                const ushort u = c.unicode();
+                const bool wide = (u >= 0x1100 && u <= 0x115F) || (u >= 0x2E80 && u <= 0xA4CF)
+                                  || (u >= 0xAC00 && u <= 0xD7A3) || (u >= 0xF900 && u <= 0xFAFF)
+                                  || (u >= 0xFE30 && u <= 0xFE6F) || (u >= 0xFF00 && u <= 0xFF60)
+                                  || (u >= 0xFFE0 && u <= 0xFFE6);
+                w += wide ? 14 : 7;
+            }
+            return w;
+        };
+
+        const QRegularExpression chipRe(QStringLiteral("\\[([^\\[\\]\\n]{1,40})\\]\\(\\)"));
+        const QStringList rawLines = text.split(QLatin1Char('\n'));
+
+        QStringList reports;
+        int totalRows = 0;
+        for (int i = 0; i < rawLines.size(); ++i) {
+            const QString &ln = rawLines.at(i);
+            if (ln.trimmed().isEmpty()) { reports << QStringLiteral("第 %1 行：空行").arg(i + 1); continue; }
+
+            // 按钮当成一个整体：文字 + 箭头位 + 两侧内边距，不参与按字折行
+            int w = 0;
+            QString rest = ln;
+            int btn = 0;
+            QRegularExpressionMatch m;
+            while ((m = chipRe.match(rest)).hasMatch()) {
+                w += pxOf(rest.left(m.capturedStart()));
+                w += pxOf(m.captured(1)) + 24;      // 按钮：文字 + 箭头 + 内边距
+                ++btn;
+                rest = rest.mid(m.capturedEnd());
+            }
+            w += pxOf(rest);
+
+            const int rows = qMax(1, (w + wrapPx - 1) / wrapPx);
+            totalRows += rows;
+            reports << QStringLiteral("第 %1 行：约 %2px → %3 行%4%5")
+                           .arg(i + 1).arg(w).arg(rows)
+                           .arg(btn > 0 ? QStringLiteral("（%1 个按钮）").arg(btn) : QString())
+                           .arg(w > wrapPx ? QStringLiteral("  ⚠ 超宽，手机上会折") : QString());
+        }
+        reports << QStringLiteral("合计约 %1 行（按每行 %2px 估；实际还受字体/机型影响，留 10% 余量）")
+                       .arg(totalRows).arg(wrapPx);
+        return reports.join(QLatin1Char('\n'));
+    }
+    else if (tool_name == "run_timer") {
+        // ---------- 定时任务：列出来 / 立刻跑一次（把「等到点」缩成 0 秒）----------
+        if (!schedule) return "错误：调度器还没就绪";
+        const QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
+        const int index = pluginPage->findPluginIndex(path);
+        QString needleName, needleUuid, ownerTag;
+        if (index != -1) {
+            needleName = m_pluginList[index].name;
+            needleUuid = m_pluginList[index].uuid;
+            // ⚠ owner 记的是**插件名**，不是 uuid：PluginInfo::uuid 是每次加载新生成的 QUuid，
+            //    进程一重启就换一串 —— 拿它当归属标记，老任务永远认不回来（timerB 认不到就是这个）。
+            ownerTag = needleName.isEmpty() ? needleUuid : needleName;
+        }
+        const QString kw = obj["p1"].toString().trimmed();
+
+        struct Hit { int appid; ScheduleTask task; bool orphan; };
+        QList<Hit> hits;
+        for (auto it = schedule->tasksMap.cbegin(); it != schedule->tasksMap.cend(); ++it) {
+            for (const ScheduleTask &t : it.value()) {
+                const bool mine = (!ownerTag.isEmpty() && (t.owner == ownerTag || t.owner == needleUuid))
+                                  || (!needleName.isEmpty()
+                                          && (t.replyContent.contains(needleName) || t.remark.contains(needleName)))
+                                  || (!needleUuid.isEmpty() && t.replyContent.contains(needleUuid));
+                // 认不到归属的**不再直接丢掉**：以前 continue 掉，用户看到的就是「没找到定时任务」，
+                // 可任务明明在库里（只是 owner 没打上 / 是加 owner 之前的老任务）。现在照样列，
+                // 标「归属未确认」，序号也照样能立刻执行 —— 定时器类插件至少测得动。
+                if (!kw.isEmpty() && !t.remark.contains(kw, Qt::CaseInsensitive)
+                    && !t.replyContent.contains(kw, Qt::CaseInsensitive))
+                    continue;
+                hits << Hit{it.key(), t, index != -1 && !mine};
+            }
+        }
+
+        if (hits.isEmpty()) {
+            return QStringLiteral("没找到定时任务（插件=%1，owner 标记=%2，appid 范围=%3）。\n"
+                                  "可能原因：① 插件还没调过 api.add_timer；② 任务登记在别的 appid 下，"
+                                  "而当前机器人列表里没有它；③ 带关键字（p1）筛太窄 —— p1 留空看全部。")
+                .arg(needleName.isEmpty() ? QStringLiteral("(未载入)") : needleName,
+                     ownerTag.isEmpty() ? QStringLiteral("(无)") : ownerTag,
+                     QStringLiteral("全部"));
+        }
+
+        QStringList out;
+        for (int i = 0; i < hits.size(); ++i) {
+            const Hit &h = hits.at(i);
+            out << QStringLiteral("%1. 备注「%2」 appid=%3 已执行 %4 次%5%6")
+                       .arg(i + 1)
+                       .arg(h.task.remark.isEmpty() ? QStringLiteral("(无)") : h.task.remark)
+                       .arg(h.appid)
+                       .arg(h.task.jis)
+                       .arg(h.task.executeCount < 0 ? QStringLiteral("（无限次）")
+                                                    : QStringLiteral(" / 计划 %1 次").arg(h.task.executeCount))
+                       .arg(h.orphan ? QStringLiteral("  ⚠ 归属未确认（owner 没打上，可能是旧任务）")
+                                     : QString());
+        }
+
+        // p1 是序号（纯数字且命中）→ 立刻执行那一条
+        bool isNo = false;
+        const int want = kw.toInt(&isNo);
+        if (isNo && want >= 1 && want <= hits.size()) {
+            const Hit &h = hits.at(want - 1);
+            QString code = h.task.replyContent;
+            if (code.startsWith(QLatin1String("#python"))) code = code.mid(7);
+            code = code.trimmed();
+            if (code.isEmpty()) return QStringLiteral("这条任务是「纯文本推送」，没有 python 代码可跑");
+
+            MessageEvent ev;
+            // 任务自己的 appid 优先；没有就用真实在线 bot（pickOnlineAppid 找不到会回 10020001）
+            ev.appid    = h.appid > 0 ? h.appid : pickOnlineAppid();
+            ev.type     = 0;
+            ev.groupId  = QStringLiteral("TEST_GROUP_OPENID");
+            ev.user     = QString(32, QChar('0'));
+            ev.user_int = 1;
+            ev.msg      = QStringLiteral("（定时任务测试）");
+            ev.nickname = QStringLiteral("插件测试");
+
+            bool ok = true;
+            const QString res = pyRunIn(code, m_dir, &ev, &ok);
+            out << QStringLiteral("\n== 立刻执行第 %1 条（%2）==\n%3")
+                       .arg(want)
+                       .arg(ok ? QStringLiteral("没抛异常") : QStringLiteral("抛异常了，见下面堆栈"))
+                       .arg(res.trimmed().isEmpty() ? QStringLiteral("（没有任何输出）") : res);
+        } else if (!kw.isEmpty() && !isNo) {
+            out << QStringLiteral("\n（p1 传序号 1、2… 就会立刻执行那一条；现在是按关键字「%1」筛的）").arg(kw);
+        }
+
+        if (index == -1) out << QStringLiteral("\n（本插件没载入，列的是调度器里全部任务）");
+        else out << QStringLiteral("\n（认领顺序：owner=插件名 → 代码/备注里含插件名 → 旧任务。"
+                                   "标⚠的是三条都没命中、但确实存在库里的任务）");
+        return out.join(QLatin1Char('\n'));
     }
     else if(tool_name == "getFunctionCode"){
         QString pyfile_name = obj["p1"].toString();
@@ -5161,10 +7235,12 @@ void AppWindow::newChat()
     W_file(m_dir + QStringLiteral("/ai对话.json"),
            QJsonDocument(sxw).toJson(QJsonDocument::Indented));
 
-    // 2. 换个会话 id：下次保存会另开一个文件，不会把上一条覆盖掉
+    // 2. 换个会话 id：下次保存会另开一个文件，不会把上一条覆盖掉。
+    //    这里记的是「新对话」标记（不是删键）：重启后打开这个目录要给空白，
+    //    不能自动把刚才那条旧会话又捡回来（否则用户会以为「新对话没生效」）。
     m_sessionId.clear();
     m_sessionTitle.clear();
-    rememberSessionId(m_dir, QString());
+    rememberSessionId(m_dir, QLatin1String(kSessionNewChatTag));
 
     // 3. 界面清空 + 用量归零（新会话从 0 起算）
     clearStream();
@@ -5371,15 +7447,15 @@ QJsonObject AppWindow::climg(const QString &text)
 
     // 添加图片项（每个路径作为 image_url）
     for (const QString &path : imagePaths) {
+        // 走和 loadimg 同一条路：先压到 1280 长边，再优先传图床拿 URL。
+        // 以前这里是把原图整个 base64 塞进去 —— 一张 5MB 手机截图会把请求体顶到 7MB，
+        // 而且这条消息每轮都跟着发（不像 loadimg 的图会滑出窗口）。
+        const QString uri = imgToRefUri(path, nullptr, nullptr);
+        if (uri.isEmpty()) continue;          // 读不到/不是图，别塞个空 url 让接口 400
         QJsonObject imageItem;
         imageItem["type"] = "image_url";
         QJsonObject imageUrlObj;
-        QByteArray imageData = R_file(path);
-        QString base64 = QString::fromLatin1(imageData.toBase64());
-        imageUrlObj["url"] = "data:image/png;base64," + base64;
-
-
-
+        imageUrlObj["url"] = uri;
         imageItem["image_url"] = imageUrlObj;
         content.append(imageItem);
     }
@@ -5408,48 +7484,74 @@ static int countImagesInContext(const QJsonArray &msgs)
     return n;
 }
 
-void AppWindow::removeimg()
+// 上下文图片清理（函数名仍叫 removeimg，调用点不用改）。
+// **按 uri 类型分两套策略** —— 这是关键，不要一刀切：
+//   · data:image/...base64 → 每发一次请求就要把这几 MB 重传一遍，带宽小的用户几乎全耗在传图上
+//     → **每轮收尾一律清空**（等于回到改动前的行为）。当轮已经用它答完了，清掉只影响下一轮。
+//   · https://...（图床）→ 一条只有几十字节，留着不花带宽、只占 token
+//     → 走滑动窗口：保留最近 kImgKeep 张，超了从最老的滑出去，跨轮还能回看。
+// forceAll=true 只给「网关拉不到图、整轮请求失败」的兜底用 —— 那时连 URL 图也得全剥重发。
+// ⚠ 只剥 image_url part，**不动任何文本**（改历史消息 = prompt 前缀缓存整段作废）。
+static const int kImgKeep = 10;
+
+void AppWindow::removeimg(bool forceAll)
 {
     QJsonArray msgs = sxw["messages"].toArray();
 
-    // ---- 1. 清理所有历史消息中的图片（只保留文本） ----
-    for (int i = 0; i < msgs.size(); ++i) {
-        QJsonObject msg = msgs[i].toObject();
-        if (msg.contains("content") && msg["content"].isArray()) {
-            QJsonArray content = msg["content"].toArray();
-            QJsonArray newContent;
-            for (const QJsonValue &val : std::as_const(content)) {
-                QJsonObject item = val.toObject();
-                if (item["type"].toString() != "image_url") {
-                    newContent.append(item);
-                }
-            }
-            // 剥掉图之后，「（以下是 loadimg 载入的图片…）」这句话就成了假话 ——
-            // 下一轮模型会以为自己还看得见图，得把它改成「已卸载」。
-            if (newContent.size() != content.size()) {
-                for (int k = 0; k < newContent.size(); ++k) {
-                    QJsonObject it = newContent[k].toObject();
-                    if (it["type"].toString() != "text") continue;
-                    QString t = it["text"].toString();
-                    if (!t.startsWith(QStringLiteral("（以下是 loadimg 载入的图片"))) continue;
-                    t.replace(QStringLiteral("（以下是 loadimg 载入的图片"),
-                              QStringLiteral("（这批图片已从上下文卸载，需要再看请重新 loadimg；曾载入"));
-                    it["text"] = t;
-                    newContent[k] = it;
-                }
-            }
-            // 若移除图片后内容为空，补充一个空文本项，避免 API 拒绝
-            if (newContent.isEmpty()) {
-                QJsonObject emptyText;
-                emptyText["type"] = "text";
-                emptyText["text"] = "";
-                newContent.append(emptyText);
-            }
-            msg["content"] = newContent;
-            msgs[i] = msg;
+    const auto urlOf = [](const QJsonObject &item) {
+        return item.value(QStringLiteral("image_url")).toObject()
+                   .value(QStringLiteral("url")).toString();
+    };
+    const auto isB64 = [](const QString &u) {
+        return u.startsWith(QLatin1String("data:"), Qt::CaseInsensitive);
+    };
+
+    // URL 图只留最近 keepUrls 张；data: 图一张都不留（keepUrls 与之无关）
+    const int keepUrls = forceAll ? 0 : kImgKeep;
+
+    int urlTotal = 0;
+    for (const QJsonValue &mv : std::as_const(msgs)) {
+        const QJsonArray parts = mv.toObject().value(QStringLiteral("content")).toArray();
+        for (const QJsonValue &pv : parts) {
+            const QJsonObject it = pv.toObject();
+            if (it.value(QStringLiteral("type")).toString() != QLatin1String("image_url")) continue;
+            if (!isB64(urlOf(it))) ++urlTotal;
         }
     }
-    sxw["messages"] = msgs;
+    int dropUrls = qMax(0, urlTotal - keepUrls);   // 超额的 URL 图从最老的开始剥
+
+    bool changed = false;
+    for (int i = 0; i < msgs.size(); ++i) {
+        QJsonObject msg = msgs[i].toObject();
+        if (!msg.value(QStringLiteral("content")).isArray()) continue;
+
+        const QJsonArray content = msg["content"].toArray();
+        QJsonArray newContent;
+        int removed = 0;
+        for (const QJsonValue &val : std::as_const(content)) {
+            const QJsonObject item = val.toObject();
+            if (item.value(QStringLiteral("type")).toString() != QLatin1String("image_url")) {
+                newContent.append(item);
+                continue;
+            }
+            const QString u = urlOf(item);
+            if (isB64(u)) { ++removed; continue; }                   // base64：每轮重传几 MB，一律清
+            if (dropUrls > 0) { --dropUrls; ++removed; continue; }   // 超额的 URL 图：最老的先走
+            newContent.append(item);
+        }
+        if (removed == 0) continue;
+
+        if (newContent.isEmpty()) {         // API 不接受空 content
+            QJsonObject emptyText;
+            emptyText["type"] = "text";
+            emptyText["text"] = QString();
+            newContent.append(emptyText);
+        }
+        msg["content"] = newContent;
+        msgs[i] = msg;
+        changed = true;
+    }
+    if (changed) sxw["messages"] = msgs;
 }
 void AppWindow::init_system(const QString &text)
 {
@@ -5679,10 +7781,20 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     obj["prompt_tokens"] =m_prompt_tokens;
     obj["prompt_tokens_details"] =m_prompt_tokens_details;
     sxw["usage"]=obj;
-    removeimg();
+    // ⚠ 这里**不能** removeimg()：工具循环里 loadimg 刚把图追加进 messages，
+    // 紧接着就要发下一次请求 —— 一剥模型永远看不到图（用户实测「载入了立刻被卸载」）。
+    // 图片不再每轮全剥：单次 loadimg 最多 4 张，总量由 removeimg() 的滑动窗口（保留最近 kImgKeep 张）在轮末压回。
     W_file(m_dir + "/ai对话.json", QJsonDocument(sxw).toJson());
     sxw.remove("usage");
-    init_system(addmsg);  // 确保 sxw 正确
+    if (!addmsg.isEmpty()) {
+        // 用户中途插话：只把这句话追加上去。别走 init_system(addmsg) ——
+        // 那条路径会 removeimg()，把 AI 刚载入的图顺手剥掉。
+        QJsonArray msgs = sxw["messages"].toArray();
+        msgs.append(climg(addmsg));
+        sxw["messages"] = msgs;
+        addMessage2(addmsg, MessageType::User);
+    }
+    init_system(QString());  // 只刷新系统提示词，不动消息
     addmsg.clear();
     QJsonObject requestObj = sxw;
     requestObj["stream"] = true;
@@ -6205,6 +8317,26 @@ void AppWindow::onStreamFinished()
             return;
         }
 
+        // 图片兜底：图床 URL 网关拉不到（防盗链 403 / 不认远程 url / 链接过期）时，
+        // 整轮请求会直接失败。这时把上下文里的图全剥掉、同一接口重发一次，降级成纯文本 ——
+        // 总比让整轮对话死在一张图上强。只做一次，剥完再失败就走正常的换接口流程。
+        if (!s->imgStripped && countImagesInContext(sxw["messages"].toArray()) > 0) {
+            s->imgStripped = true;
+            // 必须让用户看见：否则他只会觉得「图莫名其妙没了」。顺带指出该关哪个开关。
+            addTextEvent(MessageType::AI,
+                         QStringLiteral("（接口没能取到上下文里的图片，已把图片移出本轮上下文后重试一次。"
+                                        "如果经常这样，说明该网关不认图片链接，可把配置项 ai_img_cdn 设为 false）"));
+            removeimg(true);
+            // 上面已经把这个失败的 assistant（空正文）追加进 messages 了，重发前回退掉
+            QJsonArray rmsgs = sxw["messages"].toArray();
+            if (!rmsgs.isEmpty()) {
+                rmsgs.removeLast();
+                sxw["messages"] = rmsgs;
+            }
+            startStreamRequest(s, s->currentUrl, s->currentKey);
+            return;
+        }
+
         // 切换密钥或接口
         s->retryCount = 0;
         const ModelData* curModel = nullptr;
@@ -6243,8 +8375,9 @@ void AppWindow::onStreamFinished()
                 const QJsonArray toolCalls = last["tool_calls"].toArray();
                 QJsonArray pendingImgParts;          // loadimg 攒下来的图，最后统一追加
                 QStringList allLoaded;               // 这批图的「文件名 宽x高」，写进占位文字
-                // 整轮图片预算：上下文里已经挂着的图也算进来，最多 8 张
-                const int imgBudget = qMax(0, 8 - countImagesInContext(msgs));
+                // 单次 loadimg 最多 4 张。上下文里的图片总量由 removeimg() 的滑动窗口在轮末压回，
+                // 所以这里不能再按「总量 8 张」卡死 —— 那样一旦长了图，AI 之后永远载不进新图。
+                const int imgBudget = 4;
                 for (const QJsonValue &v : toolCalls) {
                     QJsonObject call = v.toObject();
                     QString id = call["id"].toString();
@@ -6266,27 +8399,42 @@ void AppWindow::onStreamFinished()
                     // user 消息追加 —— 别破坏 assistant(tool_calls) 后面紧跟 tool 的顺序
                     if (name == QLatin1String("loadimg")) {
                         QStringList loaded;
+                        // p2 = 清晰度。low 压到 512（OpenAI 的 low 档，token 固定 ~85），
+                        // 适合「先看看有没有 / 版式长什么样」；high 1280，读报错文字、比对像素。
+                        const QJsonObject la = QJsonDocument::fromJson(args.toUtf8()).object();
+                        QString det = la.value(QStringLiteral("p2")).toString().trimmed().toLower();
+                        if (det != QLatin1String("low") && det != QLatin1String("high"))
+                            det = QStringLiteral("auto");
+
                         const QStringList paths = imgPathsFromArg(args, m_dir);
                         for (const QString &p : paths) {
-                            if (pendingImgParts.size() >= imgBudget) break;   // 整轮上限 8 张，别把上下文撑爆
+                            if (pendingImgParts.size() >= imgBudget) break;   // 单次最多 4 张
                             QString info;
-                            const QString uri = imgToDataUri(p, &info);
+                            bool usedCdn = false;
+                            const QString uri = imgToRefUri(p, &info, &usedCdn, det);
                             if (uri.isEmpty()) continue;
                             QJsonObject part;
                             part["type"] = QStringLiteral("image_url");
-                            QJsonObject u; u["url"] = uri;
+                            QJsonObject u;
+                            u["url"] = uri;
+                            // auto 不写 detail：不认这个字段的网关最安全；low/high 才显式要求
+                            if (det != QLatin1String("auto")) u["detail"] = det;
                             part["image_url"] = u;
                             pendingImgParts.append(part);
-                            loaded.append(info);
+                            loaded.append(info
+                                          + (det == QLatin1String("low") ? QStringLiteral(" low") : QString())
+                                          + (usedCdn ? QStringLiteral("（图床）") : QString()));
                             allLoaded.append(info);
                         }
                         if (loaded.isEmpty()) {
-                            result = imgBudget <= 0
-                                ? QStringLiteral("这轮载入的图片已经到上限（8 张）了，先基于前面的图回答；"
-                                                 "确实还要看新图就先发一句普通消息，下一轮再 loadimg。")
+                            result = pendingImgParts.size() >= imgBudget
+                                ? QStringLiteral("这批已经载满 4 张了，剩下的图下一轮再看；先基于已载入的图回答。")
                                 : QStringLiteral("没读到图片：路径不存在，或不是能解码的图片。p1 用 ![img](本地路径) 或直接写路径。");
                         } else {
-                            result = QStringLiteral("已把 %1 张图片载入上下文：%2。直接看图上的内容回答，不要再猜。")
+                            // 「看不到图 = 已卸载」的约定在生成时就写定，之后卸载时一个字都不改。
+                            result = QStringLiteral("已把 %1 张图片载入上下文：%2。直接看图上的内容回答，不要再猜。"
+                                                     "（图会保留最近的一批，更早的会被移出上下文；以后回头如果看不到图，"
+                                                     "就说明已被移出，需要再看请重新 loadimg）")
                                          .arg(loaded.size()).arg(loaded.join(QStringLiteral("，")));
                         }
                     }
@@ -6309,9 +8457,11 @@ void AppWindow::onStreamFinished()
                     QJsonArray content;
                     QJsonObject tpart;
                     tpart["type"] = QStringLiteral("text");
+                    // 这句在**生成时**就写定，之后卸载图片时一个字都不改（改了就破坏 prompt 前缀缓存）。
+                    // 所以把「没有图 = 已卸载」的约定直接写进这句里，模型自己就能判断。
                     tpart["text"] = allLoaded.isEmpty()
-                        ? QStringLiteral("（以下是 loadimg 载入的图片）")
-                        : QStringLiteral("（以下是 loadimg 载入的图片：%1）")
+                        ? QStringLiteral("（以下是 loadimg 载入的图片；若这里看不到图，说明已从上下文卸载，要再看请重新 loadimg）")
+                        : QStringLiteral("（以下是 loadimg 载入的图片：%1；若这里看不到图，说明已从上下文卸载，要再看请重新 loadimg）")
                               .arg(allLoaded.join(QStringLiteral("、")));
                     content.append(tpart);
                     for (const QJsonValue &pv : std::as_const(pendingImgParts))
@@ -6349,6 +8499,17 @@ void AppWindow::finishStreamSession(StreamSession *s, bool success)
     updateTokenStatus();      // 正常结束、中断、出错都刷一遍，数字不会停在上一轮
     m_stream.reset();
     updateSendBtn();          // 按钮回到「发送」（中断后也不会卡在「中断」）
+
+    // 每轮结束给插件目录留一版（内容没变自动跳过）。
+    // 用 singleShot 挪到这一拍之后再扫目录：此刻可能还在回调里，别把收尾拖慢。
+    if (success && !m_dir.isEmpty())
+        QTimer::singleShot(0, this, [this]() {
+            if (m_dir.isEmpty() || m_stream) return;
+            makeBackup(m_sessionTitle.isEmpty()
+                           ? QStringLiteral("对话结束自动备份")
+                           : QStringLiteral("自动 · %1").arg(m_sessionTitle.left(30)),
+                       true);
+        });
 }
 void AppWindow::onSendMessage_stream(const QString &text)
 {

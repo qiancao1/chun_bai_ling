@@ -157,6 +157,10 @@ extern int g_appid;
 extern int Color_0;//默认
 extern int Color_1;//默认
 extern ScheduleConfigWidget *schedule;
+// 卸载插件时把它登记过的定时任务一起清掉（按 owner=插件名 精确匹配，返回删掉几条）。
+// 实现在 ui/scheduleconfigwidget.cpp：那边能直接摸 tasksMap + dsdb，不用在别处 include 那个头
+// （scheduleconfigwidget.h 里有 QTextEdit/QLineEdit 的宏替换，谁 include 谁倒霉）。
+int removeScheduleTasksByOwner(const QString &owner);
 extern int miaomiao32;
 extern int miaomiao;
 // 上传缓存：纯内存（db/memkv.h）。原来挂的是缓存 KV 库（SQLite），
@@ -219,6 +223,42 @@ extern MessageEvent *g_cqev;
 
 void showAutoCloseMessageBox(const QString &title, const QString &text, int timeoutMs = 5000);
 void AppendEventLog(const QString &msg, int color=Color_0);
+
+// ================= AI 工作台：插件运行时日志（read_log 工具的数据源）=================
+// 为什么要有：GUI 进程没有控制台，插件的 print() 和没被 AppendEventLog 记下的 traceback
+// 全都直接掉进虚空 —— AI 只能猜「点开始游戏没反应」是为什么。
+// 做法：Python 侧把 sys.stdout / sys.stderr 套一层 Tee（原样透传 + 存一份到这里），
+// 规则处理函数的异常也先抄一份 traceback 过来。只在内存里留最近 3000 行，不落盘。
+//   aiLogPush   追加（可只给半行，内部按 '\n' 切）
+//   aiLogTail   取最近 maxLines 行；keyword 非空时只留含它的行（不区分大小写），
+//               totalOut 回填「命中了多少行」（不受 maxLines 限制）
+void aiLogPush(const QString &text);
+QString aiLogTail(const QString &keyword, int maxLines, int *totalOut = nullptr);
+
+// ================= 定时任务归属（run_timer 认领用）=================
+// 插件里 api.add_timer(...) 只给了 appid/备注/时间/代码，没给「我是谁」，
+// 于是一个插件注册的定时任务在调度器里怎么都认不回自己的主人（run_timer 永远「没找到」）。
+// 做法：进插件代码前把「当前插件」标上（uuid 优先，否则插件名），api.add_timer 时抄进
+// ScheduleTask::owner；run_timer 按 owner 精确认领，老任务仍按「代码/备注里含名字」兜底。
+// 用 thread_local：多线程各算各的，进了插件再出来自动恢复（AiPluginScope 负责）。
+void    aiSetRunningPlugin(const QString &tag);
+QString aiRunningPlugin();
+
+class AiPluginScope
+{
+public:
+    explicit AiPluginScope(const QString &tag, bool guardEmpty = true)
+        : m_old(aiRunningPlugin())
+    {
+        if (!tag.isEmpty() || !guardEmpty) aiSetRunningPlugin(tag);
+    }
+    ~AiPluginScope() { aiSetRunningPlugin(m_old); }
+    AiPluginScope(const AiPluginScope &) = delete;
+    AiPluginScope &operator=(const AiPluginScope &) = delete;
+
+private:
+    QString m_old;
+};
 QString upload(const QString &path);
 QString upload(const QByteArray &data);
 int mapTypeToTabIndex(int type);

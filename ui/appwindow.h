@@ -163,7 +163,8 @@ private:
     void init_system(const QString &text);
     void 内置函数(const QString &Nmae,const QString &remark,const QStringList &params);
     void 内置函数();
-    void removeimg();
+    // 图片滑动窗口：默认只在超过 kImgKeep 张时剥最老的；forceAll=true 全剥（请求因图失败的兜底）
+    void removeimg(bool forceAll = false);
     QJsonObject climg(const QString &text);
     QString tools_fun(const QString &tool_name, const QString &args, const QString &model);
     // p3 = 尺寸，可空；接受 1024x1024 / 16:9 / 竖图 这类写法
@@ -204,6 +205,7 @@ private:
 
     // ── 新版界面（左：模板+历史；右：动作标签流） ──
     QScrollArea *m_scroll = nullptr;        // 右栏滚动区
+    QTimer      *m_scrollTimer = nullptr;   // 延后贴底（刚插进去的块还没参与布局，立刻滚不到底）
     QWidget     *m_streamHost = nullptr;    // 事件流宿主（放在 m_scroll 里）
     QVBoxLayout *m_streamLayout = nullptr;  // 事件流的垂直布局
     QWidget     *m_chipRow = nullptr;       // 当前这一行 chip 容器（自动换行）
@@ -222,6 +224,11 @@ private:
     void updatePathLabel();                                      // 路径按可用宽度省略中间
     void updateTokenStatus();                                    // 底部「输入/补全/缓存」常显（启动、切会话、跑完都刷）
     void updateSendBtn();                                        // 发送按钮文字随状态变：跑着且输入框空 = 中断
+    // ── 代码备份（内置快照：data/ai_backups/，插件目录里一个字都不加）──
+    void showBackupDialog();                                     // 备份 / 对比 / 回滚面板
+    void makeBackup(const QString &reason, bool autoSnap);       // 打一个快照（autoSnap 时内容没变就跳过）
+    static QString backupsRoot(const QString &dir);              // 这个插件目录的备份根
+    static QString backupSigOf(const QString &dir);              // 目录内容签名（去重用）
     void renderMessages();                                       // sxw["messages"] → 动作流
 
     void clearStream();                                          // 清空右栏
@@ -230,7 +237,11 @@ private:
     void beginChipRow();                                         // 起一行新的 chip
     void addToolChip(const QString &name, const QString &args, const QString &result);
     static QString chipTextFor(const QString &name, const QString &args);   // 工具名+参数 → chip 文案
-    void showDetailDialog(const QString &title, const QString &html);
+    // images：要一并显示在弹窗顶部的本地图片（loadimg / draw_image 用，最多 4 张）
+    void showDetailDialog(const QString &title, const QString &html,
+                          const QStringList &images = QStringList());
+    void addToolImage(const QStringList &images);     // 工具产出的图片直接贴进对话流（点图放大）
+    QSet<QString> m_shownImgPaths;                    // 已经贴过的图（draw_image 画完 + loadimg 再看别贴两遍）
 
     // 这一轮工具调用产生的行级改动：tools_fun 里填好，addToolChip 取走后清空
     QString m_diffHtml;
@@ -238,6 +249,7 @@ private:
     static void buildLineDiff(const QString &oldText, const QString &newText,
                               QString *html, QString *stat);
     void scrollToBottom();
+    void snapToBottom();                                         // 真正把滚动条推到底（不排延迟）
 
     void reloadHistory();                                        // 重新扫历史会话列表
     void selectSessionInTree(const QString &id);                 // 只改选中项，不重建树（点会话不闪）
@@ -285,6 +297,7 @@ private:
         bool userAborted = false;
         bool dyc=false;
         bool toolCallPending = false;
+        bool imgStripped = false;       // 已经为「图片导致请求失败」剥过一轮图，别循环重试
 
     };
     int m_completion_tokens=0; //补全

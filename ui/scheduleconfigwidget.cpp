@@ -1062,6 +1062,10 @@ QString ScheduleConfigWidget::add_byAi(const QString &remark, int appid, const Q
     newTask.zdsc = true;
     newTask.replyContent = python_code;
 
+    // 归属插件：进插件代码前打的标记（见 global.h 的 AiPluginScope）。
+    // 以前这里不填，run_timer 只能靠「代码/备注里出没出现插件名」猜，标准写法一律猜不中。
+    newTask.owner = aiRunningPlugin();
+
     // 4. 添加到内存 tasksMap
     if (!tasksMap.contains(appid))
         tasksMap[appid] = QList<ScheduleTask>();
@@ -1103,6 +1107,11 @@ QString ScheduleConfigWidget::get_aids_list(int appid,const QString &openid)
         }
     }
     return res;
+}
+
+void ScheduleConfigWidget::refreshTaskTable()
+{
+    loadTasksForRobot(g_appid);
 }
 
 QString ScheduleConfigWidget::remov_ds_byai(int appid, int mark)
@@ -1337,4 +1346,35 @@ void ScheduleConfigWidget::loadAllTasksFromFile()
 
     }
 
+}
+// ── 卸载插件时清掉它登记过的定时任务 ──
+// 背景：任务落在 dsdb 的 kv 表里（task_{appid}_{mark}），uninstall_Plugin 不会动它。
+// 插件自己漏写 on_unload 的话，重载一次就多一条，跑几次后一堆孤儿任务还在发消息。
+// 这里按 owner 精确匹配（owner = 插件名，见 add_byAi），老任务（owner 为空）不动 ——
+// 那部分只能靠插件自己的 on_unload，或者用 run_timer 认领。
+int removeScheduleTasksByOwner(const QString &owner)
+{
+    const QString tag = owner.trimmed();
+    if (!schedule || tag.isEmpty()) return 0;
+
+    int removed = 0;
+    const QList<int> appids = schedule->tasksMap.keys();
+    for (int appid : appids) {
+        QList<int> marks;
+        for (const ScheduleTask &t : schedule->tasksMap.value(appid)) {
+            if (t.owner == tag) marks << t.mark;
+        }
+        for (int mark : marks) {
+            if (schedule->remov_ds_byai(appid, mark).startsWith(QStringLiteral("删除定时成功")))
+                ++removed;
+        }
+    }
+
+    // remov_ds_byai 对「当前机器人」是排队 removeRow 的，连删多条会把行删错位；
+    // 删完统一重刷一次表（排在那些 removeRow 之后执行，结果是准的）。
+    if (removed > 0) {
+        QMetaObject::invokeMethod(schedule, [s = schedule]() { s->refreshTaskTable(); },
+                                  Qt::QueuedConnection);
+    }
+    return removed;
 }

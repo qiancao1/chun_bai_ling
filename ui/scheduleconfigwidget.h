@@ -172,6 +172,7 @@ struct ScheduleTask {
     QString addSubscribe_text;      //订阅成功回复
     QString cancelSubscribe_text;    //取消成功回复
     QString groupId;                // 关联的群号（原“数据库标记”）
+    QString owner;                  // 归属插件（uuid 优先，否则插件名）—— 只给 AI 的 run_timer 认领用
 
 
     QJsonObject toJson() const {
@@ -187,6 +188,7 @@ struct ScheduleTask {
         obj["text2"] = addSubscribe_text;
         obj["text3"] = cancelSubscribe_text;
         obj["groupId"] = groupId;
+        obj["owner"] = owner;
         obj["jis"] = jis;
         obj["mark"] = mark;
         obj["zdsc"] = zdsc;
@@ -197,6 +199,7 @@ struct ScheduleTask {
         ScheduleTask task;
         task.enabled = obj["enabled"].toBool(true);
         task.remark = obj["remark"].toString();
+        task.owner = obj["owner"].toString();
         task.role= obj["role"].toInt();
         task.zdsc= obj["zdsc"].toBool();
 
@@ -266,6 +269,8 @@ public:
     QString add_byAi(const QString &remark,int appid,const QString &时间,int 执行次数 ,const QString &python_code);
     QString get_aids_list(int appid,const QString &openid);
     QString remov_ds_byai(int appid,int mark);
+    // 把界面上「当前机器人」的任务表整个重刷一遍（删完多条之后用，避免连续 removeRow 错位）
+    void refreshTaskTable();
     // 数据
 
     QMap<int, QList<ScheduleTask>> tasksMap;

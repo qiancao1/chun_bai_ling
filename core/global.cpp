@@ -34,6 +34,8 @@
 #include <QThreadPool>
 #include <QThread>
 #include <QDateTime>
+#include <QTime>      // AI 日志环形缓冲要打 HH:mm:ss
+#include <QMutex>
 #include <algorithm>   // std::sort（指令整理排版按字数排序）
 #include "qq_bind_login.h"
 bool 框架退出=false;
@@ -719,6 +721,96 @@ void AppendEventLog(const QString &msg,int color)
     logPage->onNewLogAdded(0,0,0,"",m);
 
 }
+
+// ================= AI 工作台：插件运行时日志环形缓冲 =================
+// 见 global.h 的说明。注意两点：
+//   1) 这是「逐段写入」的 —— print("a") 会先写 "a" 再写 "\n"，所以必须攒到换行才算一行；
+//   2) 谁都会调（Python 回调、C++ catch），全程持递归锁，单条超长要截断，
+//      否则插件打一坨 json / base64 能把内存顶上天。
+// ⚠ 三个都是**故意泄漏的堆对象**（不写全局静态）：退出时 Python 收尾还可能在打日志，
+//   全局对象已经销毁就会 UAF/崩在退出上。这点内存（几 MB 上限）不值得换一个崩溃对话框。
+static QMutex &aiLogMutexRef()
+{
+    static QMutex *m = new QMutex(QMutex::Recursive);
+    return *m;
+}
+static QStringList &aiLogLinesRef()
+{
+    static QStringList *l = new QStringList();
+    return *l;
+}
+static QString &aiLogPendingRef()
+{
+    static QString *s = new QString();
+    return *s;
+}
+
+void aiLogPush(const QString &text)
+{
+    if (text.isEmpty()) return;
+    QStringList &lines   = aiLogLinesRef();
+    QString     &pending = aiLogPendingRef();
+
+    QMutexLocker locker(&aiLogMutexRef());
+    pending += text;
+
+    int nl;
+    while ((nl = pending.indexOf(QLatin1Char('\n'))) >= 0) {
+        QString line = pending.left(nl);
+        pending.remove(0, nl + 1);
+        while (line.endsWith(QLatin1Char('\r'))) line.chop(1);
+        if (line.size() > 4000) line = line.left(4000) + QStringLiteral(" …(截断)");
+        lines.append(QStringLiteral("[%1] %2")
+                         .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), line));
+        while (lines.size() > 3000) lines.removeFirst();
+    }
+
+    // 一直不换行（比如进度条式的 \r 输出）：攒到 8000 字就强制切一行，别无限等
+    if (pending.size() > 8000) {
+        QString line = pending.left(4000) + QStringLiteral(" …(截断)");
+        pending.clear();
+        lines.append(QStringLiteral("[%1] %2")
+                         .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")), line));
+        while (lines.size() > 3000) lines.removeFirst();
+    }
+}
+
+QString aiLogTail(const QString &keyword, int maxLines, int *totalOut)
+{
+    if (totalOut) *totalOut = 0;
+    if (maxLines <= 0) maxLines = 80;
+
+    QStringList &lines   = aiLogLinesRef();
+    QString     &pending = aiLogPendingRef();
+
+    QMutexLocker locker(&aiLogMutexRef());
+
+    // 还没换行的那半行也带上（多半是最后一句 print 还没补 \n）
+    QStringList all = lines;
+    if (!pending.trimmed().isEmpty())
+        all.append(QStringLiteral("[%1] %2")
+                       .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")),
+                            pending.left(4000)));
+
+    const QString kw = keyword.trimmed();
+    if (kw.isEmpty()) {
+        if (totalOut) *totalOut = all.size();
+        return all.mid(qMax(0, all.size() - maxLines)).join(QLatin1Char('\n'));
+    }
+
+    QStringList hit;
+    for (const QString &ln : std::as_const(all))
+        if (ln.contains(kw, Qt::CaseInsensitive)) hit << ln;
+    if (totalOut) *totalOut = hit.size();
+    return hit.mid(qMax(0, hit.size() - maxLines)).join(QLatin1Char('\n'));
+}
+
+// ================= 定时任务归属（run_timer 认领用）=================
+// thread_local：同一个插件可能同时在不同线程跑（定时器回调 / 规则处理），各线程各记各的。
+static thread_local QString t_aiRunningPlugin;
+
+void aiSetRunningPlugin(const QString &tag) { t_aiRunningPlugin = tag; }
+QString aiRunningPlugin() { return t_aiRunningPlugin; }
 void showAutoCloseMessageBox(const QString &title, const QString &text, int timeoutMs)
 {
     QMessageBox *msgBox = new QMessageBox(QMessageBox::Information, title, text,
