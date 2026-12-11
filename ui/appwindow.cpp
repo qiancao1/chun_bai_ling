@@ -40,6 +40,7 @@
 #include <qjsondocument.h>
 #include <qjsonobject.h>
 #include <qscrollbar.h>
+#include <QSlider>
 
 #include <QDialog>
 #include <QInputDialog>
@@ -68,6 +69,17 @@
 bool g_不审核=false;
 
 QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
+发送消息的文本 排版
+
+#标题
+>其他文本
+>其他文本
+
+---
+
+**加粗**
+
+每行都需要> 不然渲染可能有问题 会导致断行 并且两个换行才能跳出> 为什么多用> 可以明显区分 文本 并且 缩小文本大小更容易观察
 =======重要提示
 1.请分多个py文件 写出 因为 当某个文件需要修改 像ui 这种可能频繁修改添加ui的 如果内容太多就很麻烦 这个由你决定
 2.由于环境是 q.qq.com腾讯官方机器人 开放给qq所有人使用 用户可能比较多 你可能需要使用数据库来存数据 你可以用sqlite 以及其他数据库
@@ -1197,7 +1209,8 @@ static bool backupSkipRel(const QString &rel, qint64 size)
     if (l.endsWith(QStringLiteral(".pyc")) || l.endsWith(QStringLiteral(".log"))
         || l.endsWith(QStringLiteral(".tmp")) || l.endsWith(QStringLiteral(".bak")))
         return true;
-    if (l.endsWith(QStringLiteral("ai对话.json"))) return true;
+    // 会话存档 + 压缩前的完整历史：都是几 MB 的上下文副本，别进代码备份
+    if (l.startsWith(QStringLiteral("ai对话")) && l.endsWith(QStringLiteral(".json"))) return true;
     if (size > 32LL * 1024 * 1024) return true;
     return false;
 }
@@ -2648,6 +2661,76 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     drow->addWidget(drawModelCombo, 1);
     v->addLayout(drow);
 
+    // 上下文预算：滑块一行（拖动即改，停手 400ms 落盘；下一轮请求就生效）
+    // 为什么是滑块而不是输入框：这个是"经常微调、看趋势"的参数，拖比敲键盘顺手；
+    // 拖不准时点右边那个数字，能精确填（20~1000k）。
+    QHBoxLayout *crow = new QHBoxLayout;
+    crow->setSpacing(8);
+    crow->setContentsMargins(0, 0, 0, 0);
+    QLabel *clab = new QLabel(QStringLiteral("上下文"), left);
+    clab->setObjectName(QStringLiteral("aiMini"));
+    clab->setFixedWidth(44);
+
+    QSlider *cslider = new QSlider(Qt::Horizontal, left);
+    cslider->setRange(20, 1000);          // 单位 k token；下限与 maybeCompressContext 的 20000 对齐
+    cslider->setSingleStep(10);
+    cslider->setPageStep(50);
+    cslider->setFixedHeight(24);
+    cslider->setToolTip(QStringLiteral("整个会话超过这个量（k token）就自动压缩：\n"
+                                       "先删最早的整组工具调用，再删最早的消息；\n"
+                                       "系统提示和最近 8 条不动，完整历史另存 ai对话.完整历史.json。\n"
+                                       "参考：128k 窗口设 110 / 200k 窗口设 170 / 1M 窗口设 600~800"));
+
+    QPushButton *cval = new QPushButton(left);
+    cval->setFlat(true);
+    cval->setFixedWidth(50);
+    cval->setFocusPolicy(Qt::NoFocus);
+    cval->setCursor(Qt::PointingHandCursor);
+    cval->setStyleSheet(QStringLiteral(
+        "QPushButton { color:#9A9384; font-size:12px; border:none; background:transparent; padding:0; }"
+        "QPushButton:hover { color:#E08A3C; }"));
+    cval->setToolTip(QStringLiteral("点一下精确输入（k token，20~1000）"));
+
+    const int curK = qBound(20, g_config.value(QStringLiteral("ai_ctx_budget")).toInt(300000) / 1000, 1000);
+    cslider->setValue(curK);
+    cval->setText(QStringLiteral("%1k").arg(curK));
+
+    // 拖动时只更新数字，停手 400ms 才写配置 —— 一次拖动会来几十个 valueChanged，
+    // 每个都 saveConfig() 就是把配置文件反复重写
+    QTimer *ctxSave = new QTimer(left);
+    ctxSave->setSingleShot(true);
+    ctxSave->setInterval(400);
+    connect(ctxSave, &QTimer::timeout, this, [this, cslider]() {
+        g_config[QStringLiteral("ai_ctx_budget")] = cslider->value() * 1000;
+        saveConfig();
+    });
+    connect(cslider, &QSlider::valueChanged, this, [cval, ctxSave](int v) {
+        cval->setText(QStringLiteral("%1k").arg(v));
+        ctxSave->start();
+    });
+    // 数字可点：滑块窄（左栏最多一百来像素，1px ≈ 8k）拖不准，点它填准确值
+    connect(cval, &QPushButton::clicked, this, [this, cslider, cval]() {
+        bool ok = false;
+        const int k = QInputDialog::getInt(
+            this, QStringLiteral("上下文预算"),
+            QStringLiteral("超过多少 k token 开始压缩上下文？\n\n"
+                           "参考：128k 窗口 → 110；200k 窗口 → 170；1M 窗口 → 600~800。\n"
+                           "压缩只删最早的整组工具调用和最早的消息，\n"
+                           "系统提示与最近 8 条永远保留。"),
+            cslider->value(), 20, 1000, 10, &ok);
+        if (!ok) return;
+        cslider->setValue(k);          // valueChanged 会顺手更新文字、并触发落盘
+        cval->setText(QStringLiteral("%1k").arg(k));
+        addTextEvent(MessageType::AI,
+                     QStringLiteral("上下文预算已设为 %1k token（下一轮起生效；调小的话下一轮会立刻压一次）。")
+                         .arg(k));
+    });
+
+    crow->addWidget(clab);
+    crow->addWidget(cslider, 1);
+    crow->addWidget(cval);
+    v->addLayout(crow);
+
     splitter->addWidget(left);
 }
 
@@ -3045,6 +3128,10 @@ void AppWindow::openFolder()
     m_prompt_tokens_details = 0;
     m_completion_tokens = 0;
     m_prompt_tokens2 = 0;
+    // 换目录 = 换上下文：真实 token 基线作废
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
     m_prompt_tokens_details2 = 0;
     m_completion_tokens2 = 0;
     saveConfig();
@@ -3182,6 +3269,11 @@ void AppWindow::Folder()
         }
     }
     sxw = sxwInDir;
+
+    // 换了会话：上一条会话的真实 token 基线不再对应这批消息，清掉（否则一进来就误判超限）
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
 
     // 接上这个插件「上次写的那份会话」，没有就打开这个目录**最近修改的那一条**（左栏排第一的）。
     // ⚠ 以前这里只把 m_sessionId 从 _state.json 拿出来，sxw 却始终取自 ai对话.json ——
@@ -3494,6 +3586,9 @@ void AppWindow::onNewSession()
     m_prompt_tokens = 0;
     m_completion_tokens = 0;
     m_prompt_tokens_details = 0;
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
     saveConfig();
 
     m_sessionId.clear();
@@ -4616,6 +4711,129 @@ static QString clampToolResult(const QString &s, int maxChars = 60000)
            + QStringLiteral("\n\n…（中间省略 %1 字符；需要细节请缩小范围或分段读）\n\n")
                  .arg(s.size() - maxChars)
            + s.right(tail);
+}
+
+// ════════════════════════════════════════════════════════════════
+//  上下文预算估算 + 压缩
+//  为什么要估算：发请求前完全不知道这轮有多大，等到服务端报「上下文超限」就只剩
+//  「删最后一条重试」这一招（还会被误判成密钥问题）。这里按字符粗估 token，
+//  超线就提前压。
+//  精度：ASCII 约 4 字符/token，中日韩约 1.33 字符/token（≈0.75 token/字）。
+//  不追求准，只要量级对、能在快撑爆前动手。
+// ════════════════════════════════════════════════════════════════
+static int estTextTokens(const QString &s)
+{
+    int ascii = 0, wide = 0;
+    for (const QChar &c : s) {
+        if (c.unicode() < 0x80) ++ascii; else ++wide;
+    }
+    return (ascii + 3) / 4 + (wide * 3 + 3) / 4;
+}
+
+static int estMsgTokens(const QJsonObject &m)
+{
+    int t = 4;                                   // role / 分隔符等结构开销
+    const QJsonValue c = m.value(QStringLiteral("content"));
+    if (c.isString()) {
+        t += estTextTokens(c.toString());
+    } else if (c.isArray()) {
+        for (const QJsonValue &v : c.toArray()) {
+            const QJsonObject p = v.toObject();
+            const QString ty = p.value(QStringLiteral("type")).toString();
+            if (ty == QLatin1String("text")) {
+                t += estTextTokens(p.value(QStringLiteral("text")).toString());
+            } else if (ty == QLatin1String("image_url")) {
+                // 图片按档位给固定值（low ≈ 85，high/auto 1280 长边约 800~1500）
+                const QString det = p.value(QStringLiteral("image_url")).toObject()
+                                     .value(QStringLiteral("detail")).toString();
+                t += (det == QLatin1String("low")) ? 85 : 1000;
+            }
+        }
+    }
+    if (m.contains(QStringLiteral("tool_calls"))) {
+        t += estTextTokens(QString::fromUtf8(
+            QJsonDocument(m.value(QStringLiteral("tool_calls")).toArray())
+                .toJson(QJsonDocument::Compact)));
+    }
+    return t;
+}
+
+// 把 msgs 压到 targetTokens 以内，返回删掉的条数。
+// 删除优先级：① 最老的整组工具轮（assistant[tool_calls] + 紧跟的 tool 消息）
+//             ② 还不够才删最早的普通消息
+// 结构安全：tool 消息**绝不**与它的 assistant 分离，否则网关直接 400。
+// 保护区：第一条 system、最后 keepRecent 条、以及任何跨过保护边界的工具组。
+static int compressContext(QJsonArray &msgs, qint64 targetTokens, int keepRecent)
+{
+    const int n = msgs.size();
+    if (n <= 2) return 0;
+
+    QVector<int> cost(n);
+    qint64 total = 0;
+    for (int i = 0; i < n; ++i) {
+        cost[i] = estMsgTokens(msgs.at(i).toObject());
+        total += cost[i];
+    }
+    if (total <= targetTokens) return 0;
+
+    const bool hasSys = msgs.at(0).toObject().value(QStringLiteral("role")).toString()
+                        == QLatin1String("system");
+    const int protectFrom = qMax(hasSys ? 1 : 0, n - qMax(2, keepRecent));
+
+    struct Unit { int from; int to; qint64 cost; bool tool; };
+    QVector<Unit> units;
+    for (int i = hasSys ? 1 : 0; i < protectFrom; ) {
+        const QJsonObject o = msgs.at(i).toObject();
+        const QString role = o.value(QStringLiteral("role")).toString();
+        if (role == QLatin1String("assistant") && o.contains(QStringLiteral("tool_calls"))) {
+            int j = i + 1;
+            while (j < n && msgs.at(j).toObject().value(QStringLiteral("role")).toString()
+                            == QLatin1String("tool")) {
+                ++j;
+            }
+            if (j > protectFrom) { i = j; continue; }   // 跨进保护区：整组留着，别拆散
+            qint64 c = 0;
+            for (int k = i; k < j; ++k) c += cost[k];
+            Unit u; u.from = i; u.to = j; u.cost = c; u.tool = true;
+            units.append(u);
+            i = j;
+        } else {
+            Unit u; u.from = i; u.to = i + 1; u.cost = cost[i]; u.tool = false;
+            units.append(u);
+            ++i;
+        }
+    }
+
+    // 先工具轮、再普通消息；各自从最老的开始
+    QVector<int> order;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int u = 0; u < units.size(); ++u) {
+            if (units.at(u).tool == (pass == 0)) order.append(u);
+        }
+    }
+
+    QVector<bool> drop(n, false);
+    int dropped = 0;
+    for (int ou : std::as_const(order)) {
+        if (total <= targetTokens) break;
+        const Unit &un = units.at(ou);
+        bool already = false;
+        for (int k = un.from; k < un.to; ++k) {
+            if (drop.at(k)) { already = true; break; }
+        }
+        if (already) continue;
+        for (int k = un.from; k < un.to; ++k) drop[k] = true;
+        total -= un.cost;
+        dropped += un.to - un.from;
+    }
+    if (dropped == 0) return 0;
+
+    QJsonArray kept;
+    for (int i = 0; i < n; ++i) {
+        if (!drop.at(i)) kept.append(msgs.at(i));
+    }
+    msgs = kept;
+    return dropped;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -7510,6 +7728,9 @@ void AppWindow::newChat()
     m_completion_tokens = 0;
     m_prompt_tokens_details = 0;
     m_lastUsageRaw.clear();
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
     updateTokenStatus();
     // 只是取消选中（这条新会话还没落盘，列表里没有它）。
     // 不重建树：重建会把用户折叠好的目录组又摊开，看着像「点一下列表就动一下」。
@@ -7577,6 +7798,9 @@ void AppWindow::clearChat()
     m_completion_tokens = 0;
     m_prompt_tokens_details = 0;
     m_lastUsageRaw.clear();
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
     updateTokenStatus();
 
     reloadHistory();
@@ -7659,8 +7883,13 @@ void AppWindow::onSendMessage(const QString &text)
 
         sxw["messages"] = msgs;
     }
-    ai_ui->trimToolResponses(sxw, 5, 64); //限制工具长度
-    ai_ui->trimContextByMessageCount(sxw, 128); //限制上下文
+    // ⚠ 这里以前有两行从 QQ bot 链路抄过来的"省 token"策略：
+    //     ai_ui->trimToolResponses(sxw, 5, 64);        // 较早的工具返回截到 64 字符
+    //     ai_ui->trimContextByMessageCount(sxw, 128);  // 非 system 消息只留最近 128 条
+    //   对工作台是有害的：① 128 条一到，就把最老的**整条消息**删掉 —— 带图的 user 消息
+    //   就这么消失，表现成"图床的图也被卸载了"；② 工具返回截成 64 字符，AI 相当于失忆。
+    //   现在由 maybeCompressContext()（按真实 token 预算、保留最近 8 条、整组删工具轮）统一接管，
+    //   单条大小由 clampToolResult 卡。这两行不要再加回来。
     QString model = modelCombo->currentText();
     sxw["tools"] = m_fun;
     m_execThread = QThread::create([this, model]() {
@@ -7846,6 +8075,99 @@ void AppWindow::init_system(const QString &text)
 
     sxw["messages"] = msgs;
 }
+
+// 上下文压缩（发请求前调）。默认阈值 300k token 估算值：
+//   g_config["ai_ctx_budget"]  触发线，默认 300000
+//   g_config["ai_ctx_keep"]    末尾保留的消息条数，默认 8（至少 4）
+// 压到触发线的 70%，留 30% 余量给后续增长，避免每轮都压、越压越碎。
+// forceBudget > 0：不读配置，直接按它压（网关已经报超限、配置的阈值比真实窗口大时用）。
+bool AppWindow::maybeCompressContext(int forceBudget)
+{
+    if (!sxw.contains(QStringLiteral("messages")) || !sxw[QStringLiteral("messages")].isArray())
+        return false;
+
+    int budget = forceBudget > 0
+                     ? forceBudget
+                     : g_config.value(QStringLiteral("ai_ctx_budget")).toInt(300000);
+    if (budget < 20000) budget = 20000;              // 填错也别把上下文压没
+    const int keepRecent = qMax(4, g_config.value(QStringLiteral("ai_ctx_keep")).toInt(8));
+
+    QJsonArray msgs = sxw["messages"].toArray();
+    qint64 estAll = 0;
+    for (const QJsonValue &v : std::as_const(msgs)) estAll += estMsgTokens(v.toObject());
+
+    // 真实基线优先：服务端每轮回报的 prompt_tokens 就是「上次那批消息 + system + tools」的实际大小，
+    // 比字符估算准得多（各家分词器差别大，估算能差 1.5~2 倍）。
+    // 补上自那次请求之后新增消息的估算，就是当前体量的最好近似；再与纯估算取大值，宁早压不晚压。
+    // 条数变少（压缩过 / 刚切换会话）时旧基线失效，直接退回纯估算。
+    qint64 total = estAll;
+    if (m_lastPromptTokens > 0 && m_lastSentMsgCount > 0 && m_lastSentMsgCount <= msgs.size()) {
+        qint64 tail = 0;
+        for (int i = m_lastSentMsgCount; i < msgs.size(); ++i)
+            tail += estMsgTokens(msgs.at(i).toObject());
+        const qint64 realBased = static_cast<qint64>(m_lastPromptTokens) + m_lastCompletionTokens + tail;
+        // 基线可能是别的会话留下的（切会话、外部改了存档）：和估算差 3 倍以上就不信它，
+        // 否则切到短会话时会拿上一个会话的 250k 当真，一进来就误压。
+        if (realBased <= estAll * 3 && realBased * 3 >= estAll)
+            total = qMax(realBased, estAll);
+    }
+    if (total <= budget) return false;                // 没到线：一个字都不改，缓存原样命中
+
+    // 压缩是**永久删除**，先留一份完整历史。只在第一次写、之后不覆盖 ——
+    // 保留下来的永远是最完整的那份，回头想查还能查。
+    const QString bak = m_dir + QStringLiteral("/ai对话.完整历史.json");
+    if (!QFileInfo::exists(bak)) W_file(bak, QJsonDocument(sxw).toJson());
+
+    const qint64 target = static_cast<qint64>(budget) * 7 / 10;
+    int dropped = compressContext(msgs, target, keepRecent);
+
+    // 保护区太大（最近几条本身就是几个大文件）时，把保留条数减半再试一次
+    qint64 after = 0;
+    for (const QJsonValue &v : std::as_const(msgs)) after += estMsgTokens(v.toObject());
+    if (after > budget && keepRecent > 4) {
+        dropped += compressContext(msgs, target, 4);
+        after = 0;
+        for (const QJsonValue &v : std::as_const(msgs)) after += estMsgTokens(v.toObject());
+    }
+    if (dropped <= 0) return false;
+
+    // 旧的压缩说明先清掉，避免反复触发时越堆越多（它自己也是"被压缩的历史"）
+    for (int i = msgs.size() - 1; i >= 0; --i) {
+        const QJsonObject o = msgs.at(i).toObject();
+        if (o.value(QStringLiteral("role")).toString() == QLatin1String("user")
+            && o.value(QStringLiteral("content")).toString()
+                   .startsWith(QStringLiteral("[上下文压缩]"))) {
+            msgs.removeAt(i);
+        }
+    }
+
+    // 补一句说明，插在 system 后面：模型得知道自己看到的是半截历史，
+    // 否则它会拿残缺记录硬答（甚至编造被删掉的工具返回值）。
+    QJsonObject note;
+    note[QStringLiteral("role")] = QStringLiteral("user");
+    note[QStringLiteral("content")] = QStringLiteral(
+        "[上下文压缩] 为节省窗口，前面 %1 条较早消息（主要是工具调用及其返回）已被移除。"
+        "需要这些内容请重新执行对应工具，不要凭记忆编造。").arg(dropped);
+    const int at = (!msgs.isEmpty()
+                    && msgs.at(0).toObject().value(QStringLiteral("role")).toString()
+                           == QLatin1String("system")) ? 1 : 0;
+    msgs.insert(at, note);
+
+    sxw["messages"] = msgs;
+
+    // 删过消息之后，旧的真实基线不再对应当前条数 —— 清掉，让下一轮退回纯估算；
+    // 等下一次请求回来，新的 prompt_tokens 会重新成为基线。
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = msgs.size();
+
+    addTextEvent(MessageType::AI,
+                 QStringLiteral("已压缩上下文：移除 %1 条较早消息（约 %2k → %3k token）；"
+                                "完整历史已存为 ai对话.完整历史.json")
+                     .arg(dropped).arg(total / 1000).arg(after / 1000));
+    return true;
+}
+
 QString AppWindow::Ai_post(const QString &url, const QString &key,QString &err)
 {
     for(int i=0; i<50; ++i) {
@@ -7853,6 +8175,7 @@ QString AppWindow::Ai_post(const QString &url, const QString &key,QString &err)
         for(int i2=0; i2<3; ++i2) {
             //qDebug() << "上下文" << sxw;
             init_system("");//更新系统提示词
+            maybeCompressContext();   // 同流式路径：超预算先压再发
             QByteArray response = ai_ui->Ai_post3(url, key, sxw, 1800000);
             if(response.isEmpty()) {
                 err += "接口返回空\n";
@@ -8057,7 +8380,11 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
         addMessage2(addmsg, MessageType::User);
     }
     init_system(QString());  // 只刷新系统提示词，不动消息
+    maybeCompressContext();  // 超预算才删（先删最老的整组工具调用，再删最早文本）
     addmsg.clear();
+    // 记下这次发出去的消息条数：服务端回来的 prompt_tokens 就是「这 N 条 + system + tools」的真实大小，
+    // 压缩时用「上一轮真实值 + 这之后新增部分的估算」判断当前体量。
+    m_lastSentMsgCount = sxw[QStringLiteral("messages")].toArray().size();
     QJsonObject requestObj = sxw;
     requestObj["stream"] = true;
     QByteArray jsonData = QJsonDocument(requestObj).toJson(QJsonDocument::Compact);
@@ -8334,6 +8661,11 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
         // 原样留一份：状态条 tooltip 显示它 —— 一直显示 0 时，看一眼接口到底给了哪些字段
         m_lastUsageRaw = QString::fromUtf8(QJsonDocument(usage).toJson(QJsonDocument::Compact));
 
+        // 单次值（不累加）：上下文预算拿这个当真实基线，比字符估算靠谱得多。
+        // 注意 prompt_tokens 含 system + 全部 messages + tools，正是"这次发出去的上下文有多大"。
+        m_lastPromptTokens = prompt_tokens;
+        m_lastCompletionTokens = completion_tokens;
+
         m_completion_tokens +=completion_tokens;
         m_prompt_tokens +=prompt_tokens;
         m_prompt_tokens_details +=prompt_tokens_details;
@@ -8567,13 +8899,36 @@ void AppWindow::onStreamFinished()
 
     // 错误处理与重试逻辑
     if (!success) {
-        if (error.contains("token") && s->retryCount < 3) {
+        // 「上下文超限」的报错各网关说法不同：英文常见 maximum context length / too many tokens /
+        // exceeds the limit，中文常见「超出上下文长度」「内容过长」。以前只认 "token"，
+        // 中文网关一旦超限就会被误判成密钥问题，去换接口白试一圈。
+        const bool ctxLimit = error.contains(QLatin1String("token"), Qt::CaseInsensitive)
+            || error.contains(QLatin1String("context"), Qt::CaseInsensitive)
+            || error.contains(QLatin1String("maximum"), Qt::CaseInsensitive)
+            || error.contains(QLatin1String("too long"), Qt::CaseInsensitive)
+            || error.contains(QLatin1String("exceed"), Qt::CaseInsensitive)
+            || error.contains(QStringLiteral("上下文"))
+            || error.contains(QStringLiteral("超出"))
+            || error.contains(QStringLiteral("过长"));
+        if (ctxLimit && s->retryCount < 3) {
             s->retryCount++;
-            // 回退最后一条消息（可能是无效的）
-            QJsonArray msgs = sxw["messages"].toArray();
-            if (msgs.size() > 1) {
-                msgs.removeLast();
-                sxw["messages"] = msgs;
+            // 先按预算压一次（发请求前的估算可能低估了，服务端才是最终裁判）；
+            // 压下去了就别再删最后一条 —— 那是刚生成的回复，删了等于白跑一遍。
+            // 先按「当前体量的一半」强制压一次。不能只按配置阈值压：
+            // 配置写 300k 而网关真实窗口只有 128k 时，按 300k 判断根本不会动手，
+            // 于是只能反复删最后一条，白跑三次。
+            qint64 est = 0;
+            const QJsonArray cmpMsgs = sxw[QStringLiteral("messages")].toArray();
+            for (const QJsonValue &v : cmpMsgs) est += estMsgTokens(v.toObject());
+            const bool zipOk = maybeCompressContext(
+                static_cast<int>(qBound<qint64>(20000, est / 2, 200000)));
+            if (!zipOk) {
+                // 压不下去（历史已经很少，或者全是保护区）= 最后一条多半是无效回复，回退它
+                QJsonArray msgs = sxw["messages"].toArray();
+                if (msgs.size() > 1) {
+                    msgs.removeLast();
+                    sxw["messages"] = msgs;
+                }
             }
             startStreamRequest(s, s->currentUrl, s->currentKey);
             return;
@@ -8801,8 +9156,9 @@ void AppWindow::onSendMessage_stream(const QString &text)
         init_system(text);
     }
 
-    ai_ui->trimToolResponses(sxw, 5, 64);
-    ai_ui->trimContextByMessageCount(sxw, 128);
+    // 别在这里做 trimToolResponses / trimContextByMessageCount（详见 onSendMessage 里的说明）：
+    // 它们会把较早的工具返回截成 64 字符、并整条删掉最老的消息（含带图的），
+    // 表现就是「图床的图也被卸载」。上下文大小统一交给 maybeCompressContext() 按 token 预算处理。
     QString model = modelCombo->currentText();
     sxw["model"] = model;
     sxw["tools"] = m_fun;

@@ -166,6 +166,12 @@ private:
     void 内置函数();
     // 图片滑动窗口：默认只在超过 kImgKeep 张时剥最老的；forceAll=true 全剥（请求因图失败的兜底）
     void removeimg(bool forceAll = false);
+    // 上下文压缩：估算 token 总量，超过 g_config["ai_ctx_budget"]（默认 300000）时
+    // 优先删最老的整组工具调用，其次删最早的普通消息；system 与最近几条永不动。
+    // 未超预算时一个字都不改（保住 prompt 前缀缓存）。
+    // forceBudget > 0：忽略配置阈值，按指定值压（服务端已经报超限时用）。
+    // 返回是否真的删了东西。
+    bool maybeCompressContext(int forceBudget = 0);
     QJsonObject climg(const QString &text);
     // 输入框插图：insertImageIntoInput 只认本地真实路径（要写进会话的 ![img](路径)）；
     // 剪贴板里的位图没有路径 → savePastedImage 先落成 tmp/ai_paste/*.png 再插。
@@ -316,6 +322,11 @@ private:
     int m_prompt_tokens3=0; //提示词
     int m_prompt_tokens_details3=0; //命中缓存
     QString m_lastUsageRaw;      // 接口最近一次原样返回的 usage（状态条 tooltip 用，排查缓存字段名）
+    // 上下文预算用：**单次**（不是累计）的 prompt/completion，以及那次请求发出时的消息条数。
+    // 有了它就不用只靠字符估算了 —— 服务端算的 token 才是准的。
+    int m_lastPromptTokens = 0;
+    int m_lastCompletionTokens = 0;
+    int m_lastSentMsgCount = 0;
     void onScrollChanged(int value);
     bool m_programScroll= false;
     bool zdgd=true;
