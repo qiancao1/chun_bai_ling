@@ -84,6 +84,7 @@ QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表�
 10.注意优化 如 定时器不要启动多个 可以全局的 没必要 每个类都创建一个 什么代码都先考虑 单个 而不是放类里面重复创建
 11.最重要的 先列出清单 比如道具 以及是否多人 是否要显示用户昵称(可能包含违禁词) 以及尽量省略指令 指令不应该过长 等先列出来让用户确认
 12.用于是手机版 所以游戏返回文本请注意排版
+13.多使用 ButtonGroup 的按钮 另外整个按钮 一行最多10个按钮 最多5行
 ===================
 1.注意 你可以直接调用读写工具 请勿输出要用户手动复制 注意本地没main.py文件时 你要生成一个main.py文件 当然 __init__.py 也是必不可少的 哪怕是空的
 2.你主要内容 帮助用户 编写插件代码,编写代码最好的方式是 每个功能都单独整一个py 文件
@@ -1088,6 +1089,105 @@ void AppWindow::addToolImage(const QStringList &images)
 
 // 行级 diff：剥掉相同的前缀行 / 后缀行，中间不同的一段逐行标 -/+
 // 够用就行 —— 目的只是让用户一眼看出「改了哪几行、删了哪几行」。
+// ── 改动安全网（edit_lines / edit_file / w_file 共用）──────────────────────────
+// 起因：模型拿「旧的 read_file 行号」去改已经变长的文件，工具照改不误 →
+// 一次错位之后每次都在错位的基础上改，最后两个 return、半截 tech_menu。
+// 这里三件事：① 给行号改动做内容校验（p4）；② 每次改完把「+几行 −几行 @哪行」
+// 和「def/class 少了谁」直接写进**返回值**（模型自己就能看见改坏了）；③ 找不到原文时
+// 给最相似的那几行，别只回一句「找不到」。
+
+// 文件里的 def / class 名字（顶层和类方法都算）。只认行首（含缩进），不碰字符串里的。
+static QStringList pyStructNames(const QString &text)
+{
+    static const QRegularExpression re(
+        QStringLiteral("^[ \\t]*(?:async[ \\t]+)?(?:def|class)[ \\t]+([A-Za-z_][A-Za-z0-9_]*)"),
+        QRegularExpression::MultilineOption);
+    QStringList names;
+    auto it = re.globalMatch(text);
+    while (it.hasNext()) names << it.next().captured(1);
+    return names;
+}
+
+// 改前 → 改后的结构差异。返回空 = 没变（或者只是顺序变）。
+static QString structDelta(const QString &oldText, const QString &newText)
+{
+    if (oldText == newText) return QString();
+    const QStringList a = pyStructNames(oldText);
+    const QStringList b = pyStructNames(newText);
+    if (a == b) return QString();
+
+    QStringList gone, add;
+    for (const QString &n : std::as_const(a))
+        if (!b.contains(n) && !gone.contains(n)) gone << n;
+    for (const QString &n : std::as_const(b))
+        if (!a.contains(n) && !add.contains(n)) add << n;
+    if (gone.isEmpty() && add.isEmpty()) return QString();
+
+    QString s;
+    if (!gone.isEmpty())
+        s += QStringLiteral("少了 %1 个 def/class（%2）")
+                 .arg(gone.size()).arg(gone.mid(0, 6).join(QStringLiteral("、")));
+    if (!add.isEmpty()) {
+        if (!s.isEmpty()) s += QStringLiteral("，");
+        s += QStringLiteral("多了 %1 个（%2）")
+                 .arg(add.size()).arg(add.mid(0, 6).join(QStringLiteral("、")));
+    }
+    return s;
+}
+
+// 第 lineNo 行附近原样抄几行（1 基），给「行号对不上」的报错当证据。
+static QString aroundLines(const QStringList &lines, int lineNo, int radius = 2)
+{
+    const int from = qMax(1, lineNo - radius);
+    const int to   = qMin(lines.size(), lineNo + radius);
+    QStringList out;
+    for (int i = from; i <= to; ++i)
+        out << QStringLiteral("%1| %2").arg(i, 4).arg(lines.at(i - 1).left(160));
+    return out.join(QLatin1Char('\n'));
+}
+
+// 找不到原文时：在文件里挑一行「开头最像」的，连上下文一起回去。
+static QString nearestSnippet(const QString &text, const QString &needle, int *outLine = nullptr)
+{
+    QStringList want;
+    for (const QString &w : needle.split(QLatin1Char('\n')))
+        if (!w.trimmed().isEmpty()) want << w.trimmed();
+    if (want.isEmpty()) return QString();
+    const QString probe = want.first();
+
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    int best = -1;
+    double bestScore = 0.0;
+    for (int i = 0; i < lines.size(); ++i) {
+        const QString ln = lines.at(i).trimmed();
+        if (ln.isEmpty()) continue;
+        const int m = qMin(ln.size(), probe.size());
+        int p = 0;
+        while (p < m && ln.at(p) == probe.at(p)) ++p;      // 公共前缀
+        // 前缀占比 + 长度接近度，避免「空行/短短一句」被选中
+        const double score = double(p) / double(qMax(1, probe.size()));
+        if (score > bestScore) { bestScore = score; best = i; }
+    }
+    if (best < 0 || bestScore < 0.5) return QString();
+    if (outLine) *outLine = best + 1;
+    const int from = qMax(1, best + 1 - 1);
+    const int to   = qMin(lines.size(), best + 1 + qMax(2, want.size()));
+    QStringList out;
+    for (int i = from; i <= to; ++i)
+        out << QStringLiteral("%1| %2").arg(i, 4).arg(lines.at(i - 1).left(160));
+    return out.join(QLatin1Char('\n'));
+}
+
+// 把「+几行 −几行 @哪行」和「结构少了谁」拼到工具返回值末尾 —— 模型看到的和你看到的一样。
+static QString changeBrief(const QString &stat, const QString &oldText, const QString &newText)
+{
+    QString s;
+    if (!stat.isEmpty()) s += QStringLiteral("（") + stat + QStringLiteral("）");
+    const QString sd = structDelta(oldText, newText);
+    if (!sd.isEmpty()) s += QStringLiteral("；⚠ 结构变化：") + sd;
+    return s;
+}
+
 void AppWindow::buildLineDiff(const QString &oldText, const QString &newText,
                               QString *html, QString *stat)
 {
@@ -4425,13 +4525,20 @@ void AppWindow::内置函数()
                           "比例 可空 如 16:9、9:16、1:1、方图、横图、竖图；不填=模型默认",
                           "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张"});
     内置函数("list_files", "列出插件目录（含子目录）里的文件 带大小 python文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）开工先调它看清结构", {"子目录 相对路径 可空，空=插件根目录", "扩展名过滤 可空 如 .py"});    内置函数("read_file", "读取文本文件。文件很长时用 p2/p3 只读一段，别一次读完爆上下文", {"文件路径 相对插件目录", "起始行 从 1 开始 可空，默认 1", "读多少行 可空，默认 400，最多 2000"});
-    内置函数("grep_files", "在插件目录里按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定子目录 可空，空=整个插件", "扩展名过滤 可空 如 .py 或 py,json"});
+    内置函数("grep_files", "在插件目录里按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定子目录 可空，空=整个插件", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
+    内置函数("edit_lines", "按行改文件：第 N-M 行整段换成新内容（p3 留空=删掉这些行）。"
+                          "⚠ 行号会变，同一个文件连着改几次就容易错位 —— 优先用 p2 锚点写法 "
+                          "\"def cat_panel~def item_panel\"（按内容找区间，结束锚点那行保留；右半边留空=改到文件尾）；"
+                          "用行号时一定要带 p4=这几行现在的原文，对不上会拒绝改动并把实际内容回给你",
+                         {"文件路径 相对插件目录",
+                          "行号或锚点 如 12、12-20，或 \"def a~def b\"（推荐锚点，不看行号）",
+                          "替换成的新内容 可空=删除这些行",
+                          "内容校验 可空；填这几行**现在**的原文（多行用换行分隔，缩进可省），对不上就不改"});
     内置函数("edit_file", "精确修改文件：把一段原文替换成新内容。默认要求原文唯一（多处会报错并列出行号）；"
                           "p4 可指定第 N 处或 all，p2 以 re: 开头则按正则替换（p3 里能用 \\1 回引）。"
                           "小改用这个，别整份重写；要按行号改就用 edit_lines",
                          {"文件路径 相对插件目录", "要替换的原文 必须逐字一致 含缩进空行；re: 开头=正则",
                           "替换成的新内容 可空=删除这段", "第几处 可空；不填=要求唯一，2=第二处，all=全改"});
-    内置函数("edit_lines", "按行号改文件：第 N 行到第 M 行整段换成新内容（只给一个行号就只改那一行，p3 留空=删掉这些行）。行号从 1 开始，改大文件里的几行用这个最稳", {"文件路径 相对插件目录", "行号 如 12 或 12-20（从 1 开始）", "替换成的新内容 可空=删除这些行"});
     内置函数("w_file", "把整份内容写入文件（不存在就创建，父目录自动建）。⚠ p1 是文件路径 p2 是文件内容 别传反；只在新建文件或整体重写时用，改几行请用 edit_file / edit_lines", {"文件路径 支持不存在的文件夹 如 xx/a.py 不存在就创建", "文件内容"});
     内置函数("delete_file", "删除某个文件", {"文件路径"});
     内置函数("append_file", "在文件末尾追加内容（文件不存在会创建）", {"文件路径","追加文本"});
@@ -6744,6 +6851,10 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         QString pattern = obj["p1"].toString().trimmed();
         const QString sub    = obj["p2"].toString().trimmed();
         const QString extArg = obj["p3"].toString().trimmed().toLower();
+        // p4 = 命中行上下各带几行（0~5，默认 0）。定位代码片段时省一次 read_file。
+        int ctx = argInt(obj, QStringLiteral("p4"), 0);
+        if (ctx < 0) ctx = 0;
+        if (ctx > 5) ctx = 5;
         if (pattern.isEmpty()) return "错误：要搜索的内容不能为空 (p1)";
 
         bool useRegex = false, onlyFiles = false, countOnly = false, nameMode = false;
@@ -6850,6 +6961,14 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                     if (!onlyFiles && !countOnly) {
                         hits << QStringLiteral("%1:%2: %3")
                                     .arg(rel).arg(i + 1).arg(ln.trimmed().left(200));
+                        // p4 > 0：把上下几行一起带上（缩进保留），定位后可以直接照着改
+                        if (ctx > 0) {
+                            for (int k = i - ctx; k <= i + ctx; ++k) {
+                                if (k == i || k < 0 || k >= ls.size()) continue;
+                                hits << QStringLiteral("    %1| %2")
+                                            .arg(k + 1).arg(ls.at(k).left(160));
+                            }
+                        }
                         if (hits.size() >= kMax) return false;
                     }
                 }
@@ -6935,9 +7054,23 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                 if (atLines.size() < 10) atLines << QString::number(lineOf(pos));
                 pos = text.indexOf(oldSeg, pos + oldSeg.size());
             }
-            if (total == 0)
-                return QStringLiteral("错误：%1 里找不到这段原文。原文必须逐字一致（含缩进、空行、全角半角）；"
-                                      "先用 read_file 或 grep_files 确认一下。").arg(rel);
+            if (total == 0) {
+                int at = 0;
+                // ⚠ 变量名不能叫 near：windef.h 里有 #define near（老式 near/far 指针），
+                // `const QString near = ...` 会被替换成 `const QString = ...`（C2513）
+                const QString nearSeg = nearestSnippet(text, oldSeg, &at);
+                QString msg = QStringLiteral("错误：") + rel
+                              + QStringLiteral(" 里找不到这段原文（必须逐字一致：缩进、空行、全角半角都不能差）。");
+                if (!nearSeg.isEmpty())
+                    msg += QStringLiteral("\n最像的是第 ") + QString::number(at)
+                           + QStringLiteral(" 行附近：\n") + nearSeg
+                           + QStringLiteral("\n按这里的实际原文再改一次；或者改用 edit_lines 的锚点写法"
+                                            "（p2 = \"起始行文字~结束行文字\"），它不看行号。");
+                else
+                    msg += QStringLiteral("\n整份文件里没有相近的行 —— 先用 grep_files 确认这段代码还在不在、"
+                                          "是不是已经被改过或删掉了。");
+                return msg;
+            }
         }
 
         if (total > 1 && want == 0)
@@ -7005,6 +7138,7 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         }
 
         buildLineDiff(text, out, &m_diffHtml, &m_diffStat);
+        result += changeBrief(m_diffStat, text, out);
 
         QString werr;
         qint64 wroteN = 0;
@@ -7015,36 +7149,19 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                        .arg(rel).arg(wroteN).arg(werr);
         Q_UNUSED(hitLine);
 
-    } else if (tool_name == "edit_lines") {        // ---------- 按行号改：p2 = "12" 或 "12-20"，p3 为空 = 删掉这几行 ----------
-        const QString rel = obj["p1"].toString().trimmed();
-        const QString range = obj["p2"].toString().trimmed();
-        const QString newSeg = obj["p3"].toString();
+    } else if (tool_name == "edit_lines") {        // ---------- 按行号 / 锚点改：p2 = "12"、"12-20" 或 "def a~def b" ----------
+        const QString rel     = obj["p1"].toString().trimmed();
+        const QString range   = obj["p2"].toString().trimmed();
+        const QString newSeg  = obj["p3"].toString();
+        const QString expect  = obj["p4"].toString();
         if (rel.isEmpty())   return "错误：文件路径不能为空 (p1)";
-        if (range.isEmpty()) return "错误：要改哪几行不能为空 (p2)，写 12 或 12-20";
+        if (range.isEmpty()) return "错误：要改哪几行不能为空 (p2)，写 12、12-20，或锚点 \"def a~def b\"";
 
         const QString abs = QDir(m_dir).filePath(rel);
         QFileInfo fi(abs);
         if (!fi.exists() || !fi.isFile()) return "错误：文件不存在：" + rel;
 
-        int a = 0, b = 0;
-        {
-            const int dash = range.indexOf(QLatin1Char('-'));
-            bool ok1 = false;
-            if (dash < 0) {
-                a = range.toInt(&ok1);
-                b = a;
-                if (!ok1 || a < 1)
-                    return QStringLiteral("错误：行号写法不对：%1。用 12 或 12-20（从 1 开始）").arg(range);
-            } else {
-                bool ok2 = false;
-                a = range.left(dash).trimmed().toInt(&ok1);
-                b = range.mid(dash + 1).trimmed().toInt(&ok2);
-                if (!ok1 || !ok2 || a < 1 || b < 1)
-                    return QStringLiteral("错误：行号写法不对：%1。用 12 或 12-20（从 1 开始）").arg(range);
-            }
-        }
-        if (b < a) { const int t = a; a = b; b = t; }
-
+        // ⚠ 顺序很重要：以前先解析行号、后拆行 —— 现在锚点要靠内容找行，必须先有 lines。
         const QString src = readAllTextUtf8(abs);
         const bool crlf = src.contains(QLatin1String("\r\n"));
         QString work = src;
@@ -7053,10 +7170,94 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         QStringList lines = work.split(QLatin1Char('\n'));
         int last = lines.size();
         if (last > 0 && lines.last().isEmpty()) --last;    // 末尾换行不算一行
-        if (a > last)
-            return QStringLiteral("错误：起始行 %1 超出范围，%2 一共 %3 行。先 read_file 看清行号再改。")
-                       .arg(a).arg(rel).arg(last);
-        if (b > last) b = last;
+
+        int a = 0, b = 0;
+        if (range.contains(QLatin1Char('~'))) {
+            // ── 锚点模式：p2 = "起始行文字~结束行文字"（按内容找，完全不吃行号）──
+            // 结束锚点那行**保留**，改到它前一行；左半为空 = 改到文件尾。
+            const int t = range.indexOf(QLatin1Char('~'));
+            const QString s1 = range.left(t).trimmed();
+            const QString s2 = range.mid(t + 1).trimmed();
+            if (s1.isEmpty())
+                return QStringLiteral("错误：锚点写法是「起始行文字~结束行文字」，左半边不能空");
+            auto findFrom = [&lines, last](const QString &needle, int fromLine) {
+                for (int i = fromLine; i <= last; ++i)
+                    if (lines.at(i - 1).contains(needle)) return i;
+                return 0;
+            };
+            a = findFrom(s1, 1);
+            if (a == 0)
+                return QStringLiteral("错误：找不到锚点「") + s1
+                       + QStringLiteral("」所在的行（") + rel + QStringLiteral(" 一共 ")
+                       + QString::number(last)
+                       + QStringLiteral(" 行）。先用 grep_files 或 read_file 确认它到底长什么样。");
+            if (s2.isEmpty()) {
+                b = last;
+            } else {
+                const int e = findFrom(s2, a + 1);
+                if (e == 0)
+                    return QStringLiteral("错误：从第 ") + QString::number(a)
+                           + QStringLiteral(" 行往后找不到结束锚点「") + s2
+                           + QStringLiteral("」。给个更靠后的锚点，或者改用行号。");
+                b = e - 1;
+                while (b > a && lines.at(b - 1).trimmed().isEmpty()) --b;   // 尾部空行别一起吞掉
+            }
+        } else {
+            const int dash = range.indexOf(QLatin1Char('-'));
+            bool ok1 = false;
+            if (dash < 0) {
+                a = range.toInt(&ok1);
+                b = a;
+                if (!ok1 || a < 1)
+                    return QStringLiteral("错误：行号写法不对：") + range
+                           + QStringLiteral("。用 12、12-20，或锚点 \"def a~def b\"");
+            } else {
+                bool ok2 = false;
+                a = range.left(dash).trimmed().toInt(&ok1);
+                b = range.mid(dash + 1).trimmed().toInt(&ok2);
+                if (!ok1 || !ok2 || a < 1 || b < 1)
+                    return QStringLiteral("错误：行号写法不对：") + range
+                           + QStringLiteral("。用 12、12-20，或锚点 \"def a~def b\"");
+                if (b < a) { const int t = a; a = b; b = t; }
+            }
+            if (b > last) b = last;
+            if (a > last)
+                return QStringLiteral("错误：起始行 %1 超出范围，%2 一共 %3 行。先 read_file 看清行号再改。")
+                           .arg(a).arg(rel).arg(last);
+        }
+
+        // ── ① 内容校验（p4）：先核对第 a-b 行确实是你以为的那几行 ──
+        // 不做这步就是这次事故的样子：行号偏了照样照改，一错再错，最后结构被切碎。
+        if (!expect.trimmed().isEmpty()) {
+            QStringList ex = expect.split(QLatin1Char('\n'));
+            while (!ex.isEmpty() && ex.last().trimmed().isEmpty()) ex.removeLast();
+            while (!ex.isEmpty() && ex.first().trimmed().isEmpty()) ex.removeFirst();
+            const int n = b - a + 1;
+            QString why;
+            if (ex.size() != n) {
+                why = QStringLiteral("你给了 ") + QString::number(ex.size())
+                      + QStringLiteral(" 行 expect，但第 ") + QString::number(a) + QStringLiteral("-")
+                      + QString::number(b) + QStringLiteral(" 行是 ") + QString::number(n)
+                      + QStringLiteral(" 行");
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    if (lines.at(a - 1 + i).trimmed() == ex.at(i).trimmed()) continue;
+                    why = QStringLiteral("第 ") + QString::number(a + i)
+                          + QStringLiteral(" 行应该是「") + ex.at(i).trimmed().left(80)
+                          + QStringLiteral("」，实际是「") + lines.at(a - 1 + i).trimmed().left(80)
+                          + QStringLiteral("」");
+                    break;
+                }
+            }
+            if (!why.isEmpty())
+                return QStringLiteral("错误：一个字节都没改。p4 校验没过 —— ") + why
+                       + QStringLiteral("\n文件已经不是你读它时的样子了（行号变了）。第 ")
+                       + QString::number(qMax(1, a - 2)) + QStringLiteral("-")
+                       + QString::number(qMin(last, b + 2)) + QStringLiteral(" 行现在是：\n")
+                       + aroundLines(lines, a, 3)
+                       + QStringLiteral("\n重新 read_file 看这段再改；或者把 p2 写成锚点")
+                       + QStringLiteral("（例：\"def cat_panel~def item_panel\"），锚点不看行号。");
+        }
 
         QStringList ins;
         if (!newSeg.isEmpty()) {
@@ -7081,11 +7282,15 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                                   "否则原文件未被改动，可直接重试。")
                        .arg(rel).arg(wroteN).arg(werr);
 
-        result = QStringLiteral("改好了：%1 第 %2%3 行 → 换成 %4 行新内容。")
+        result = QStringLiteral("改好了：%1 第 %2%3 行 → 换成 %4 行新内容")
                      .arg(rel)
                      .arg(a)
                      .arg(b != a ? QStringLiteral("-%1").arg(b) : QString())
                      .arg(ins.size());
+        if (range.contains(QLatin1Char('~')))
+            result += QStringLiteral("（锚点定位，实际落在第 %1-%2 行）").arg(a).arg(b);
+        // ── ② 改完把 diff 和结构变化直接回给模型：+18 −15 一眼看见，少了个函数当场知道 ──
+        result += changeBrief(m_diffStat, src, out);
 
     } else if (tool_name == "w_file") {
         // ---------- 写文件 ----------
@@ -7160,6 +7365,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                                   "否则原文件未被改动，可直接重试。")
                        .arg(fileName).arg(content.size()).arg(wroteN).arg(werr);
         result = QStringLiteral("写入成功，已保存至文件：%1（%2 字节）").arg(fileName).arg(wroteN);
+        // 整体重写最怕「结构被切碎」：把行级 diff 和 def/class 增减一起回给模型
+        result += changeBrief(m_diffStat, oldText, content);
         if (swapped)
             result.prepend(QStringLiteral("（检测到 p1/p2 传反了，已自动换回来）"));
 
@@ -7370,7 +7577,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
             return QStringLiteral("错误：追加到 %1 失败（本次 %2 字节，系统错误：%3）。")
                        .arg(filePath).arg(wroteN).arg(werr);
 
-        return QStringLiteral("内容追加成功：%1（+%2 字节）").arg(absPath).arg(wroteN);
+        return QStringLiteral("内容追加成功：%1（+%2 字节）").arg(absPath).arg(wroteN)
+               + changeBrief(m_diffStat, before, before + content);
     }
     else if(tool_name == "LoadPlugin"){
         // 载入/重载完直接回一份「自检报告」：以前 fun 写错函数名、正则写错、定时任务没登记，
@@ -8121,8 +8329,10 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                 }
             }
             QFile::remove(backupPath);
-            buildLineDiff(oldText, readAllTextUtf8(pyfile_name), &m_diffHtml, &m_diffStat);
-            return "替换成功 语法检查通过";
+            const QString afterText = readAllTextUtf8(pyfile_name);
+            buildLineDiff(oldText, afterText, &m_diffHtml, &m_diffStat);
+            // 按函数名替换同样可能切碎结构（比如一个函数被换了定义、别的函数跟着丢）
+            return QStringLiteral("替换成功 语法检查通过") + changeBrief(m_diffStat, oldText, afterText);
         } else {
             // 5. 语法不通过，删除备份，保留原文件
             QFile::remove(backupPath);
