@@ -84,11 +84,16 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.6.245"
-#define APP_BUILD_NUMBER 245
+#define APP_VERSION_STR "v1.6.7.248"
+#define APP_BUILD_NUMBER 248
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.6.7.248  (2026-12-10)
+- 优化 unid 导致发送消息失败的问题
+- 更新 sdk
+- 优化 Ai插件 卡顿无响应问题
+
 ## v1.6.6.245  (2026-12-10)
 - 其他 更新了关于 以及 版本号 以及linux的 更新按钮
 - 重写 AI生成插件部分
@@ -1056,6 +1061,24 @@ void MainWindow::setupUi()
     stackedWidget->addWidget(forbidden);         // 8 违禁词
     stackedWidget->addWidget(aiPluginPage);      // 9 AI 写插件（左：动作/历史；右：动作标签流）
 
+    // 「模型配置」从 AI 面板的标签栏里取出来，单独做一个顶部导航项（排在「AI插件」后面）。
+    // 页面本身（三列表格）还是 AiWidget 建的，直接挂到这个新页里，逻辑不用改。
+    QWidget *modelCfgPage = new QWidget;
+    modelCfgPage->setObjectName("modelCfgPage");           // 样式见 styleSheet 里的 QWidget#modelCfgPage
+    modelCfgPage->setAttribute(Qt::WA_StyledBackground, true);
+    {
+        QVBoxLayout *modelCfgLayout = new QVBoxLayout(modelCfgPage);
+        // 边距收到 0：这页组件本来就铺满，留白一律由内部表格自己撑（用户 16:48 要求）
+        modelCfgLayout->setContentsMargins(0, 0, 0, 0);
+        modelCfgLayout->setSpacing(0);
+        if (QWidget *mc = ai_ui->modelConfigPage()) {
+            modelCfgLayout->addWidget(mc);
+            mc->show();      // addWidget 换父窗口时 Qt 会把控件隐掉，这里显式亮一下
+        }
+    }
+    // 索引记下来给导航按钮用（以后谁在前面插一页也不会错位）
+    const int modelCfgStackIndex = stackedWidget->addWidget(modelCfgPage);   // 10 模型配置
+
     stackedWidget->setObjectName("contentStack");
 
 
@@ -1096,6 +1119,7 @@ void MainWindow::setupUi()
     QPushButton *btnCfgBuiltin = createNavButton("内置",   QIcon());
     QPushButton *btnCfgForbid  = createNavButton("违禁词", QIcon());
     QPushButton *btnCfgHelp    = createNavButton("AI插件", QIcon());
+    QPushButton *btnCfgModel   = createNavButton("模型配置", QIcon());   // 从 AI 面板的标签栏挪到这儿
 
     btnGroup = new QButtonGroup(this);
     btnGroup->setExclusive(true);
@@ -1109,6 +1133,7 @@ void MainWindow::setupUi()
     btnGroup->addButton(btnCfgBuiltin, 7);
     btnGroup->addButton(btnCfgForbid, 8);
     btnGroup->addButton(btnCfgHelp, 9);
+    btnGroup->addButton(btnCfgModel, modelCfgStackIndex);
 
     connect(btnGroup, QOverload<int>::of(&QButtonGroup::idClicked),
             [this](int id) {
@@ -1151,6 +1176,7 @@ void MainWindow::setupUi()
     navLayout->addWidget(btnCfgBuiltin);
     navLayout->addWidget(btnCfgForbid);
     navLayout->addWidget(btnCfgHelp);
+    navLayout->addWidget(btnCfgModel);
     navLayout->addStretch();
 
     // 顶部这条「机器人 [下拉]」已删除：标题栏左侧那个机器人选择器就是唯一的切号入口
@@ -2750,6 +2776,13 @@ void MainWindow::applyStyleSheet()
             border-radius: 6px;
             background: #FFFFFF;
             top: -1px;
+        }
+        /* 「模型配置」已从 AI 面板的标签栏搬成顶部导航的独立页：
+           原来白底+描边是 QTabWidget::pane 给的，摘出来之后在这儿补一份 */
+        QWidget#modelCfgPage {
+            background: #FFFFFF;
+            border: 1px solid #E0E0E0;
+            border-radius: 6px;
         }
         QTabBar::tab {
             background: #F3EADF;

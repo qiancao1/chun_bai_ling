@@ -1304,6 +1304,7 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
 
         MessageLogContext ctx;
         ctx.recallSec = qBound(0, toInt(_8), QQBotClient::kRecallMaxSec);
+        ctx.isReply = !msgid.isEmpty();      // 主动消息（没有要回复的 msgid）不撤
         if (Callback cb = pluginAsyncCb(_7)) { ctx.cb = cb; ctx.openid = openid; }
         QString ret = client->send_messages_ark(type, openid,pname, ark, msgid, is_wakeup, 0, ctx);
         result = ret.toStdString();
@@ -6645,6 +6646,8 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
     if(recallSec==1) recallSec=2;
     MessageLogContext mctx;
     mctx.recallSec = recallSec;
+    // 主动消息（没有要回复的 msgid）不自动撤回 —— 撤回只针对被动回复
+    mctx.isReply = !msgid.isEmpty();
 
     if(text.contains("#python"))
     {
@@ -6678,7 +6681,7 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
     if(newtext.isEmpty() && mbise)
     {
         QString response = R"({"message":"发送内容不能为空"})";
-        addmsglog(response,index,pname,text,now_us,type,openid,st,true,recallSec);
+        addmsglog(response,index,pname,text,now_us,type,openid,st,true,recallSec, mctx.isReply);
         return response;
     }
     int seq_index=0;
@@ -6710,7 +6713,7 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
             QString textA = forbidden->filterText(newtext);
             response = send_messages_mb(type, openid, textA, prompt_keyboard,keyboard,message_reference, realMsgId, is_wakeup,seq_index,mctx,noref);
             st->addSend();
-            addmsglog(response,index,pname,text,now_us,type,openid,st,true,recallSec);
+            addmsglog(response,index,pname,text,now_us,type,openid,st,true,recallSec, mctx.isReply);
             return response;
         }
         if(!mode && m_info->markdown_pd_mb || mode && sendType==2) //模板
@@ -6738,7 +6741,7 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
             response = send_messages_pd(url,realMsgId,textA,fileinfo,message_reference,seq_index,mctx,noref);
             st->addSend();
         }
-        addmsglog(response,index,pname,newtext,now_us,type,openid,st,true,recallSec);
+        addmsglog(response,index,pname,newtext,now_us,type,openid,st,true,recallSec, mctx.isReply);
         return response;
     }
     if(!mbise)
@@ -6820,6 +6823,8 @@ QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, cons
     // 自动撤回秒数跟着 ctx 走：所有 ctx 拷贝（含媒体链 ctxNoCb / ctxT）都带着它，
     // 最终由 addmsglog 统一登记。多段媒体 = 多条独立消息 → 每段各登记各的，不会只撤正文。
     ctx.recallSec = recallSec;
+    // 主动消息（msgid 为空）不自动撤回；被动回复才撤。
+    ctx.isReply = !msgid.isEmpty();
     auto [index, realMsgId] = splitWrappedMsgId(msgid, type);
     ctx.index = index;
     QJsonValue keyboard = kbIn;

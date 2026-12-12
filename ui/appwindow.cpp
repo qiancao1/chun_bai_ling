@@ -34,6 +34,7 @@
 #include <QCheckBox>
 #include <QDesktopServices>
 #include <QPixmap>
+#include <QPainter>
 #include <QScreen>
 #include <future>
 #include <chrono>
@@ -41,6 +42,7 @@
 #include <qjsonobject.h>
 #include <qscrollbar.h>
 #include <QSlider>
+#include <QCloseEvent>
 
 #include <QDialog>
 #include <QInputDialog>
@@ -69,17 +71,6 @@
 bool g_不审核=false;
 
 QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
-发送消息的文本 排版
-
-#标题
->其他文本
->其他文本
-
----
-
-**加粗**
-
-每行都需要> 不然渲染可能有问题 会导致断行 并且两个换行才能跳出> 为什么多用> 可以明显区分 文本 并且 缩小文本大小更容易观察
 =======重要提示
 1.请分多个py文件 写出 因为 当某个文件需要修改 像ui 这种可能频繁修改添加ui的 如果内容太多就很麻烦 这个由你决定
 2.由于环境是 q.qq.com腾讯官方机器人 开放给qq所有人使用 用户可能比较多 你可能需要使用数据库来存数据 你可以用sqlite 以及其他数据库
@@ -977,6 +968,62 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
     if (zdgd) scrollToBottom();
 }
 
+// ── 缩略图缓存 ──
+// UI 里显示图（对话流 / 工具弹窗）千万别直接喂原图：QLabel 富文本的 <img> 会先把整张图
+// **解码出来**再缩到 360 —— 8K 的 PNG 一张几十 MB，界面能停两秒，而且每次重渲染都重来一遍。
+// 这里按「路径 + 大小 + 修改时间 + 目标边长」生成一份小图，落在 <exe>/data/thumbs/，
+// 第一次生成、之后直接命中缓存（换图/改图哈希变了才会重做）。
+// 返回缩略图路径；做不出来就退回原路径（宁可慢一点，也不能把图弄丢）。
+static QString thumbFor(const QString &srcIn, int maxSide)
+{
+    QString src = srcIn;
+    if (src.isEmpty() || maxSide <= 0) return srcIn;
+    if (src.startsWith(QLatin1String("file://"), Qt::CaseInsensitive))
+        src = QUrl(src).toLocalFile();
+    if (src.contains(QLatin1String("://"))
+        || src.startsWith(QLatin1String("data:"), Qt::CaseInsensitive))
+        return srcIn;                                  // 网络图 / 内联图不掺和
+
+    const QFileInfo fi(src);
+    if (!fi.exists() || !fi.isFile()) return srcIn;
+
+    const QString key = QStringLiteral("%1|%2|%3|%4")
+                            .arg(QDir::toNativeSeparators(fi.absoluteFilePath()))
+                            .arg(fi.size())
+                            .arg(fi.lastModified().toSecsSinceEpoch())
+                            .arg(maxSide);
+    const QString stem = QString::fromLatin1(
+        QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex().left(20));
+    const QString dir = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(QStringLiteral("data/thumbs"));
+    const QString hit = QDir(dir).filePath(stem + QStringLiteral(".jpg"));
+    if (QFileInfo::exists(hit)) return hit;            // 命中缓存
+
+    QImageReader r(src);
+    r.setAutoTransform(true);
+    const QSize sz = r.size();
+    if (!sz.isValid() || sz.width() <= 0 || sz.height() <= 0) return srcIn;
+    if (sz.width() <= maxSide && sz.height() <= maxSide) return srcIn;   // 本来就不大，没必要再存一份
+
+    QSize t = sz;
+    t.scale(QSize(maxSide, maxSide), Qt::KeepAspectRatio);
+    r.setScaledSize(t);                                // JPEG 走 DCT 快速缩放，不用整张解
+    QImage im = r.read();
+    if (im.isNull()) return srcIn;
+
+    if (im.hasAlphaChannel()) {                        // JPEG 没 alpha，透明区会变黑 → 先铺白底
+        QImage flat(im.size(), QImage::Format_RGB32);
+        flat.fill(Qt::white);
+        QPainter pp(&flat);
+        pp.drawImage(0, 0, im);
+        pp.end();
+        im = flat;
+    }
+    if (!QDir().mkpath(dir)) return srcIn;
+    if (!im.save(hit, "JPG", 85) || !QFileInfo::exists(hit)) return srcIn;
+    return hit;
+}
+
 // 图片类工具的结果（draw_image 画的、loadimg 看的）直接贴进对话流：
 // 以前只有一个「🖼 看 xxx.png」标签，画完想看一眼效果还得点开弹窗。
 // 出图走和正文同一条路（<a href="img:.."><img></a> + attachRichLabel），
@@ -1007,12 +1054,15 @@ void AppWindow::addToolImage(const QStringList &images)
             h = qMax(1, qRound(h * k));
         }
 
-        const QString url = QUrl::fromLocalFile(p).toString();
+        // src 用缩略图（最多 680，够 HiDPI 两倍），href 保留原图 —— 点开才是原尺寸
+        // ⚠ 变量别叫 small：rpcndr.h 里 `#define small char`，会变成 QString char。
+        const QString url      = QUrl::fromLocalFile(p).toString();
+        const QString thumbUrl = QUrl::fromLocalFile(thumbFor(p, 680)).toString();
         QLabel *img = new QLabel(row);
         img->setTextFormat(Qt::RichText);
         img->setText(QStringLiteral("<a href=\"img:%1\" style=\"text-decoration:none;\">"
-                                    "<img src=\"%1\" width=\"%2\" height=\"%3\"></a>")
-                         .arg(url.toHtmlEscaped()).arg(w).arg(h));
+                                    "<img src=\"%2\" width=\"%3\" height=\"%4\"></a>")
+                         .arg(url.toHtmlEscaped(), thumbUrl.toHtmlEscaped()).arg(w).arg(h));
         img->setStyleSheet(QStringLiteral("background:#FFFFFF; border:1px solid #EFE2D2;"
                                           " border-radius:8px; padding:4px;"));
         img->setCursor(Qt::PointingHandCursor);
@@ -1117,7 +1167,8 @@ void AppWindow::showDetailDialog(const QString &title, const QString &html, cons
     QStringList shownImgs;
     for (const QString &p : images) {
         if (shownImgs.size() >= 4) break;
-        if (QImage(p).isNull()) continue;          // 路径没了/格式不支持就跳过，别弹个破图
+        // 只读文件头判断能不能开，别为了「这条路是不是破图」把整张 8K 解出来
+        if (!QImageReader(p).size().isValid()) continue;
         shownImgs << p;
     }
     if (!shownImgs.isEmpty()) {
@@ -1130,18 +1181,24 @@ void AppWindow::showDetailDialog(const QString &title, const QString &html, cons
         bv->setContentsMargins(0, 0, 0, 0);
         bv->setSpacing(8);
         for (const QString &p : shownImgs) {
-            const QImage im(p);
-            const QPixmap px = QPixmap::fromImage(
-                (im.width() > 760 || im.height() > 360)
-                    ? im.scaled(760, 360, Qt::KeepAspectRatio, Qt::SmoothTransformation)
-                    : im);
+            // setScaledSize 之后只解出小图（JPEG 更快）；以前 QImage(p) 是先整张解再 scaled，
+            // 一张 8K 图弹窗要愣两秒。
+            QImageReader rr(p);
+            rr.setAutoTransform(true);
+            const QSize osz = rr.size();                 // 原图尺寸：只读头，用来写标题
+            QSize t = osz;
+            t.scale(760, 360, Qt::KeepAspectRatio);
+            if (t.width() < osz.width() || t.height() < osz.height()) rr.setScaledSize(t);
+            const QImage im = rr.read();
+            if (im.isNull()) continue;
+            const QPixmap px = QPixmap::fromImage(im);
             QLabel *cap = new QLabel(QStringLiteral("<span style='color:#8A8172; font-size:12px;'>%1　%2×%3</span>")
                                          .arg(QFileInfo(p).fileName().toHtmlEscaped())
-                                         .arg(im.width()).arg(im.height()), box);
+                                         .arg(osz.width()).arg(osz.height()), box);
             QLabel *lb = new QLabel(box);
             lb->setPixmap(px);
             lb->setAlignment(Qt::AlignCenter);
-            lb->setToolTip(QStringLiteral("原图：%1\n%2×%3").arg(p).arg(im.width()).arg(im.height()));
+            lb->setToolTip(QStringLiteral("原图：%1\n%2×%3").arg(p).arg(osz.width()).arg(osz.height()));
             lb->setCursor(Qt::PointingHandCursor);
             lb->setContextMenuPolicy(Qt::CustomContextMenu);
             connect(lb, &QWidget::customContextMenuRequested, &dlg, [&dlg, lb, p](const QPoint &pos) {
@@ -1998,9 +2055,14 @@ QString AppWindow::inlineImages(const QString &html) const
 
         // 图片包一层 img: 链接 —— QLabel 里没法给 <img> 直接加点击事件，
         // 但能用 linkActivated 接住（单击图片 = 放大）。
+        // src 指向缩略图（本地图直接喂原图，8K 那张一渲染就卡），href 留原图。
+        const QString smallUrl = local
+                                     ? QUrl::fromLocalFile(thumbFor(absPath, 680)).toString()
+                                     : url;
         const QString tag = QStringLiteral("<br><a href=\"img:%1\" style=\"text-decoration:none;\">"
-                                           "<img src=\"%1\"%2 alt=\"%3\"></a><br>")
-                                .arg(url.toHtmlEscaped(), dim, alt.toHtmlEscaped());
+                                           "<img src=\"%2\"%3 alt=\"%4\"></a><br>")
+                                .arg(url.toHtmlEscaped(), smallUrl.toHtmlEscaped(),
+                                     dim, alt.toHtmlEscaped());
         if (s_imgTags.size() > 200) s_imgTags.clear();      // 别无限长
         s_imgTags.insert(ck, tag);
         out += tag;
@@ -2483,6 +2545,12 @@ AppWindow::AppWindow(const QString &path,QWidget *parent) : QWidget(parent), m_d
 
     reloadHistory();
     if(!m_dir.isEmpty()) Folder();
+
+    // 程序退出（主窗口关掉 → 事件循环结束）时再补一次落盘。
+    // 用一个「快照」变量：退出阶段控件已经在拆，别再碰别的成员。
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() {
+        if (!m_dir.isEmpty()) saveSessionNow();
+    });
 }
 
 AppWindow::~AppWindow() {}
@@ -3036,12 +3104,6 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     sendBtn->setMinimumWidth(72);
     sendBtn->setToolTip(QStringLiteral("Ctrl+Enter 发送"));
     connect(sendBtn, &QPushButton::clicked, this, [this]() {
-        // 画图等待中：只取消等图，不动整轮对话
-        if (m_drawing) {
-            m_drawCancel = true;
-            return;
-        }
-
         // 先把输入框内容取出来（带图片时把 64px 的占位换成 ![img](路径)）
         QString text = messageInput->toPlainText().trimmed();
         if (m_inputHasImage) {          // 没插过图片就不做整篇 toHtml，长文时省一大截
@@ -3053,8 +3115,15 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
             text.remove(QChar(0xFFFC));     // 占位符比图多（极少见）：别把它当正文发出去
         }
 
+        // 画图等待中：空着才是「取消画图」；打了字就走下面的排队逻辑 ——
+        // 以前这里无条件 return，用户画图时打的字点发送会被直接吞掉（还顺手取消了画图）。
+        if (m_drawing && text.isEmpty()) {
+            m_drawCancel = true;
+            return;
+        }
+
         // 忙不忙看状态，不看按钮文字 —— 文字会跟着输入框有没有字变
-        const bool busy = (m_stream != nullptr) || m_run;
+        const bool busy = (m_stream != nullptr) || m_run || m_drawing;
         if (busy) {
             if (!text.isEmpty()) {
                 // 有字 → 排队，不打断这一轮；跑完自动接着发（addmsg 在 stream 收尾时消费）
@@ -3063,8 +3132,8 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
                 m_inputHasImage = false;
                 updateSendBtn();
                 addTextEvent(MessageType::AI, QStringLiteral(
-                    "已排队：等这一轮结束会自动发出去。\n"
-                    "想立刻打断就先清空输入框，按钮会变回「中断」。"));
+                    "已排队：等这一轮（或画图）结束会自动发出去。\n"
+                    "想立刻打断就先清空输入框，按钮会变回「中断」/「取消画图」。"));
                 return;
             }
             // 空着 → 真中断
@@ -3173,7 +3242,7 @@ void AppWindow::updateSendBtn()
     const bool typed = messageInput
                     && (!messageInput->toPlainText().trimmed().isEmpty() || m_inputHasImage);
 
-    if (m_drawing) {
+    if (m_drawing && !typed) {
         sendBtn->setText(QStringLiteral("取消画图"));
         sendBtn->setToolTip(QStringLiteral("正在等画图结果，点一下取消等待（不影响这一轮对话）"));
     } else if (!busy) {
@@ -3181,8 +3250,11 @@ void AppWindow::updateSendBtn()
         sendBtn->setToolTip(QStringLiteral("Ctrl+Enter 发送"));
     } else if (typed) {
         sendBtn->setText(QStringLiteral("发送"));
-        sendBtn->setToolTip(QStringLiteral("正在回复中：点一下先把这段排队，这一轮结束自动发出去\n"
-                                           "（想立刻打断就先清空输入框，按钮会变成「中断」）"));
+        sendBtn->setToolTip(m_drawing
+            ? QStringLiteral("正在等画图结果：点一下先把这段排队，画完会自动发出去\n"
+                             "（想取消画图就先清空输入框，按钮会变回「取消画图」）")
+            : QStringLiteral("正在回复中：点一下先把这段排队，这一轮结束自动发出去\n"
+                             "（想立刻打断就先清空输入框，按钮会变成「中断」）"));
     } else {
         sendBtn->setText(QStringLiteral("中断"));
         sendBtn->setToolTip(QStringLiteral("正在回复中：输入框空着，点一下中断这一轮"));
@@ -3230,6 +3302,14 @@ void AppWindow::updateTokenStatus()
                 .arg(hitTok).arg(inTok).arg(rateTxt)
                 .arg(m_lastUsageRaw));
     }
+}
+
+void AppWindow::closeEvent(QCloseEvent *e)
+{
+    // 关窗 / 被 delete 前补一次：正在生成还没收尾的那段正文会随 _streaming 一起存下来，
+    // 下次打开 Folder() 会把它接回历史（以前直接关掉，最后跑的那一段就白跑了）。
+    saveSessionNow();
+    QWidget::closeEvent(e);
 }
 
 void AppWindow::resizeEvent(QResizeEvent *e)
@@ -3312,6 +3392,22 @@ void AppWindow::Folder()
         }
     }
 
+    // 上次崩了 / 直接关掉时，_streaming 里留着「已经生成但还没收尾」的那段正文。
+    // 接回 messages 末尾（不加标记字段 —— 消息里多出未知字段，严格的网关会 400），
+    // 至少那几十分钟吐出来的字不会白费。
+    auto recoverHalfStream = [](QJsonObject &o) {
+        const QString half = o.value(QStringLiteral("_streaming")).toString();
+        o.remove(QStringLiteral("_streaming"));
+        if (half.trimmed().isEmpty()) return;
+        QJsonObject a;
+        a[QStringLiteral("role")] = QStringLiteral("assistant");
+        a[QStringLiteral("content")] = half;
+        QJsonArray ms = o.value(QStringLiteral("messages")).toArray();
+        ms.append(a);
+        o[QStringLiteral("messages")] = ms;
+        AppendEventLog(QStringLiteral("[会话] 接回上次中断的 %1 字正文").arg(half.size()));
+    };
+
     bool loadedFromSession = false;
     if (!sid.isEmpty() && !sessFile.isEmpty()) {
         QFile sf(sessFile);
@@ -3323,6 +3419,9 @@ void AppWindow::Folder()
                 sxw.remove(QStringLiteral("title"));
                 sxw.remove(QStringLiteral("dir"));
                 sxw.remove(QStringLiteral("updated"));
+
+                recoverHalfStream(sxw);
+
                 m_sessionTitle = so.value(QStringLiteral("title")).toString();
                 m_sessionId = sid;
                 loadedFromSession = true;
@@ -3336,6 +3435,9 @@ void AppWindow::Folder()
         if (sxw.value(QStringLiteral("messages")).toArray()
             != sxwInDir.value(QStringLiteral("messages")).toArray())
             W_file(m_dir + QStringLiteral("ai对话.json"), QJsonDocument(sxw).toJson());
+    } else if (sxw.contains(QStringLiteral("_streaming"))) {
+        // 会话文件没了、退回目录里那份 ai对话.json 的路径：里面同样可能有半截正文
+        recoverHalfStream(sxw);
     }
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
@@ -4071,12 +4173,40 @@ void AppWindow::renameSessionFile(const QString &file)
     reloadHistory();
 }
 
-void AppWindow::saveSession()
+// 落盘前的「内容指纹」：只取条数和各段长度，不拼内容（几 MB 的 base64 拼一次就够贵了）。
+// 流式期间每 5 秒排一次落盘，靠它把「内容没变」的写盘直接跳过。
+static QString sessionSign(const QJsonObject &o)
+{
+    const QJsonArray msgs = o.value(QStringLiteral("messages")).toArray();
+    QString sig = QString::number(msgs.size());
+    sig += QLatin1Char('|');
+    sig += QString::number(o.value(QStringLiteral("_streaming")).toString().size());
+    for (const QJsonValue &v : std::as_const(msgs)) {
+        const QJsonObject m = v.toObject();
+        sig += QLatin1Char(',');
+        sig += QString::number(m.value(QStringLiteral("content")).toString().size());
+        const QJsonArray tc = m.value(QStringLiteral("tool_calls")).toArray();
+        if (!tc.isEmpty()) {
+            sig += QLatin1Char('/');
+            for (const QJsonValue &t : std::as_const(tc))
+                sig += QString::number(t.toObject().value(QStringLiteral("function")).toObject()
+                                           .value(QStringLiteral("arguments")).toString().size());
+        }
+    }
+    return sig;
+}
+
+void AppWindow::saveSession(bool quiet)
 {
     if (m_dir.isEmpty()) return;
+    if (m_savingNow) return;                     // 信号重入就别套娃
+    m_savingNow = true;
+    struct Reset { bool *b; ~Reset() { *b = false; } } reset{&m_savingNow};
+
     QDir().mkpath(sessionsDir());
 
-    if (m_sessionId.isEmpty())
+    const bool newSession = m_sessionId.isEmpty();   // 这条会话是这一轮才建出来的
+    if (newSession)
         m_sessionId = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
 
     if (m_sessionTitle.isEmpty()) {
@@ -4095,6 +4225,27 @@ void AppWindow::saveSession()
     out[QStringLiteral("title")] = m_sessionTitle;
     out[QStringLiteral("dir")] = m_dir;
     out[QStringLiteral("updated")] = QDateTime::currentMSecsSinceEpoch();
+
+    // 正在生成、还没写进 messages 的那段正文：存到 _streaming 里（**不进 messages** ——
+    // 消息里多出未知字段，严格的网关会直接 400）。重开时由 Folder() 接回历史。
+    // 已经落地过（收起时 onStreamFinished 把它 append 进 messages 了）就不再重复存一份。
+    QString draft;
+    if (m_stream && !m_stream->accumulatedContent.isEmpty()) {
+        const QJsonArray ms = sxw.value(QStringLiteral("messages")).toArray();
+        bool already = false;
+        if (!ms.isEmpty()) {
+            const QJsonObject last = ms.at(ms.size() - 1).toObject();
+            already = last.value(QStringLiteral("role")).toString() == QLatin1String("assistant")
+                      && last.value(QStringLiteral("content")).toString() == m_stream->accumulatedContent;
+        }
+        if (!already) draft = m_stream->accumulatedContent;
+    }
+    if (draft.isEmpty()) out.remove(QStringLiteral("_streaming"));
+    else                 out[QStringLiteral("_streaming")] = draft;
+
+    // 内容一模一样就别再写一遍（一轮收尾会被 saveSession + callback 各调一次）
+    const QString sign = sessionSign(out);
+    if (quiet && !newSession && sign == m_saveSign) return;
 
     const QString sessPath = sessionsDir() + QLatin1Char('/') + m_sessionId + QStringLiteral(".json");
 
@@ -4122,15 +4273,24 @@ void AppWindow::saveSession()
         }
     }
 
-    W_file(sessPath, QJsonDocument(out).toJson(QJsonDocument::Indented));
+    const QByteArray bytes = QJsonDocument(out).toJson(QJsonDocument::Indented);
+    W_file(sessPath, bytes);
+    m_saveSign = sign;
 
-    // 插件目录里那份照旧写：换机器 / 重装框架时还能拿回来
-    W_file(m_dir + QStringLiteral("ai对话.json"), QJsonDocument(sxw).toJson());
+    // 插件目录里那份照旧写：换机器 / 重装框架时还能拿回来（同一份字节，不重复序列化）
+    W_file(m_dir + QStringLiteral("ai对话.json"), bytes);
 
     // 记住「这个插件写到哪个会话文件」，重启后接着覆盖它，不再新建同名副本
     rememberSessionId(m_dir, m_sessionId);
 
-    reloadHistory();
+    // 左栏历史树不跟着每轮重建（会打断用户正在点的东西）；新建会话时必须刷一次，不然列表里没有它
+    if (!quiet || newSession) reloadHistory();
+}
+
+// 排完活立刻落盘（AI 每轮回复落地时、退出时用）
+void AppWindow::saveSessionNow()
+{
+    saveSession(true);
 }
 
 void AppWindow::openSession(const QString &file)
@@ -4256,6 +4416,8 @@ void AppWindow::内置函数()
 
     内置函数("write_note", "写工作笔记（插件目录下的 AI笔记.md）。笔记不会自动进上下文 但清空上下文也不丢 下次开工用 read_file 读它接进度；用来记住：已确认的需求、接口/数据约定、踩过的坑、下一步。只记结论 别记过程", {"笔记内容 一行一条 建议 - 开头", "模式 可空=追加；replace=整份重写（笔记太长时整理）；clear=清空"});
     内置函数("draw_image", "画图：生成插件要用的图标/插图/海报，图直接存进插件目录，返回相对路径。需要图片资产时用它，别自己编 base64。"
+                         "失败时会把接口的原始返回（截 256 字符）一并给你，照它判断原因（内容审核/模型不支持出图/key 没权限），"
+                         "该换模型或改提示词就改，别拿同一句硬重试；"
                          "① 尺寸 p3：填 16:9 / 9:16 / 1:1 / 方图 / 横图 / 竖图（这个模型只认比例，像素只作参考）；"
                          "② 改图/图生图 p4：给参考图路径（相对插件目录，可用逗号分隔多张，也可 http 链接），"
                          "提示词里直接写「把这张图改成…」「去掉背景，只保留人物」这种要求 —— 有 p4 就是改图，没有就是新画",
@@ -5163,6 +5325,87 @@ static QByteArray waitFutureUi(std::shared_future<QByteArray> fut, int timeoutMs
 // 反而会让「命令早跑完了」也要干等到超时。后台线程只能用 QProcess 自带的
 // waitForStarted / waitForReadyRead / waitForFinished（内部等待，不依赖事件循环）。
 
+// 压缩成一行再截断 —— 错误/返回内容要进上下文，一整页 HTML 塞进去既没用又费 token。
+static QString drawErrBrief(const QString &s, int max = 256)
+{
+    QString t = s.simplified();
+    if (t.size() > max) t = t.left(max) + QStringLiteral("…");
+    return t;
+}
+
+// GUI 线程等一个 RawReply（转事件循环 + 超时）。超时时把 future 丢掉即可 ——
+// shared_future 的析构不阻塞，后台线程跑完自己回收（换成普通 future 会 join 回去）。
+static RawReply waitRawUi(std::shared_future<RawReply> fut, int timeoutMs)
+{
+    RawReply r;
+    QElapsedTimer tick;
+    tick.start();
+    const qint64 hardStop = qint64(timeoutMs) + 5000;
+    for (;;) {
+        if (fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready) return fut.get();
+        if (tick.elapsed() > hardStop) break;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
+        QThread::msleep(4);
+    }
+    r.timedOut = true;
+    r.errorString = QStringLiteral("等了 %1 秒没结果").arg(qMax(1, timeoutMs / 1000));
+    return r;
+}
+
+// 一批请求一起等（多连接分段下载用）。和 waitRawUi 一样在 GUI 线程转事件循环，
+// 区别是**同时**等所有 future：一条一条等就把并发又等成串行了。
+static QVector<RawReply> waitRawSet(const QVector<std::shared_future<RawReply>> &futs, int hardMs)
+{
+    QVector<RawReply> out(futs.size());
+    QVector<bool> done(futs.size(), false);
+    QElapsedTimer tick;
+    tick.start();
+    int remain = futs.size();
+    while (remain > 0 && tick.elapsed() <= hardMs) {
+        for (int i = 0; i < futs.size(); ++i) {
+            if (done.at(i)) continue;
+            if (futs.at(i).wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+                out[i] = futs.at(i).get();
+                done[i] = true;
+                --remain;
+            }
+        }
+        if (remain <= 0) break;
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
+        QThread::msleep(4);
+    }
+    for (int i = 0; i < futs.size(); ++i) {
+        if (done.at(i)) continue;
+        out[i].timedOut = true;
+        out[i].errorString = QStringLiteral("等了 %1 秒没结果").arg(qMax(1, hardMs / 1000));
+    }
+    return out;
+}
+
+// 把 RawReply 的空 body 翻译成一句能定位问题的话：状态码 / Qt 错误 / 最终地址
+static QString rawReplyBrief(const RawReply &r, const QString &askedUrl)
+{
+    if (r.timedOut) return r.errorString;
+    QString why = r.httpStatus > 0
+                      ? QStringLiteral("HTTP %1").arg(r.httpStatus)
+                      : QStringLiteral("没收到响应（连接没建起来 / 被拒绝 / 被拦）");
+    if (!r.errorString.isEmpty()) why += QStringLiteral("，") + r.errorString;
+    // 收到一半被打断：说清「收了多少」——不然「HTTP 200 + Operation canceled」看着像防盗链，
+    // 实际往往只是慢 / 被我们自己掐了。
+    if (r.bytesReceived > 0) {
+        // 206 的 Content-Length 只是本段长度，别写成「已收 551 / 538 KB」这种鬼话
+        const QString got = (r.contentLength > 0 && r.httpStatus != 206)
+                                ? QStringLiteral("%1 / %2 KB").arg(r.bytesReceived / 1024)
+                                      .arg(r.contentLength / 1024)
+                                : QStringLiteral("%1 KB").arg(r.bytesReceived / 1024);
+        why += QStringLiteral("（已收 %1%2）").arg(got,
+                    r.aborted ? QStringLiteral("，传输被中断") : QString());
+    }
+    if (!r.finalUrl.isEmpty() && r.finalUrl != askedUrl)
+        why += QStringLiteral("，最终地址 %1").arg(drawErrBrief(r.finalUrl, 120));
+    return why;
+}
+
 static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs = 25000)
 {
     QString url = urlIn.trimmed();
@@ -5182,16 +5425,21 @@ static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs
 
     // 请求走后台线程，GUI 线程转事件循环等 —— 直接 .get() 会把窗口卡到「未响应」
     const QString urlStr = u.toString();
-    std::shared_future<QByteArray> fut =
-        std::async(std::launch::async, [urlStr, headers, timeoutMs]() -> QByteArray {
-            try { return NetManager::instance()->get(urlStr, headers, timeoutMs).get(); }
-            catch (...) { return QByteArray(); }
-        }).share();
+    const RawReply r = waitRawUi(
+        std::async(std::launch::async, [urlStr, headers, timeoutMs]() -> RawReply {
+            try { return NetManager::instance()->getRaw(urlStr, headers, timeoutMs).get(); }
+            catch (...) {
+                RawReply e;
+                e.errorString = QStringLiteral("请求抛出异常");
+                return e;
+            }
+        }).share(), timeoutMs + 3000);
 
-    const QByteArray body = waitFutureUi(fut, timeoutMs + 3000);
-    if (body.isEmpty())
-        err = QStringLiteral("没拿到内容：可能超时、域名不通、被 WAF 拦了，或对方返回非 200（重定向到空页也会这样）");
-    return body;
+    // 以前只有一句「没拿到内容：可能超时、域名不通、被 WAF 拦了…」——
+    // 那等于把四种原因糊在一起，用户没法判断。现在带状态码和 Qt 的错误描述。
+    if (r.body.isEmpty())
+        err = QStringLiteral("没拿到内容：") + rawReplyBrief(r, urlStr);
+    return r.body;
 }
 
 static QString htmlToMarkdown(const QString &rawHtml, const QString &baseUrl)
@@ -5545,6 +5793,221 @@ static QStringList splitRefImages(const QString &in)
     return out;
 }
 
+// 下载图片（二进制）。**不复用 fetchRawBody**：它的 Accept 是 text/html（抓网页用的），
+// 少数 CDN 见「要网页却来拿图」会直接 403；这里按图片偏好要，并把状态码 / Qt 错误 /
+// 最终地址一起带出来。
+static QByteArray fetchImageBytes(const QString &urlIn, QString *err, int timeoutMs = 60000,
+                                  const QHash<QString, QString> &extraHeaders = QHash<QString, QString>())
+{
+    QString url = urlIn.trimmed();
+    if (url.isEmpty()) { if (err) *err = QStringLiteral("链接是空的"); return QByteArray(); }
+    if (!url.contains(QStringLiteral("://"))) url.prepend(QStringLiteral("https://"));
+
+    const QUrl u(url);
+    if (!u.isValid() || u.host().isEmpty()) {
+        if (err) *err = QStringLiteral("链接不合法：%1").arg(drawErrBrief(urlIn, 160));
+        return QByteArray();
+    }
+
+    QHash<QString, QString> headers = extraHeaders;
+    headers.insert(QStringLiteral("Accept"),
+                   QStringLiteral("image/avif,image/webp,image/png,image/jpeg,image/*,*/*;q=0.8"));
+    // 续传按字节偏移接，中间层要是又压一遍就对不上了
+    headers.insert(QStringLiteral("Accept-Encoding"), QStringLiteral("identity"));
+
+    const QString urlStr = u.toString();
+    // 多久「没新数据」算卡死。慢不算失败，卡住才算 ——
+    // 以前是 60 秒硬上限，2.2MB 的图在 35KB/s 的线路上收到 1.7MB 就被自己 abort，
+    // 报出来是「HTTP 200，Operation canceled」，看着像防盗链，其实只是没下完。
+    const int idleMs = qBound(8000, timeoutMs / 4, 20000);
+    const int perTry = qMax(timeoutMs, 120000);           // 单次总时长硬上限
+
+    // 单发一个请求（内部自带「卡住才算超时」）
+    auto oneShot = [&](const QHash<QString, QString> &h, bool http11) -> RawReply {
+        return waitRawUi(
+            std::async(std::launch::async, [urlStr, h, perTry, idleMs, http11]() -> RawReply {
+                try { return NetManager::instance()->getRaw(urlStr, h, perTry, idleMs, http11).get(); }
+                catch (...) {
+                    RawReply e;
+                    e.errorString = QStringLiteral("请求抛出异常");
+                    return e;
+                }
+            }).share(), perTry + 5000);
+    };
+
+    QString lastWhy;
+    QElapsedTimer wall;
+    wall.start();
+
+    // ── ① 探一下：认不认 Range、整份多大。bytes=0-0 只花一个来回 ──
+    QHash<QString, QString> probeH = headers;
+    probeH.insert(QStringLiteral("Range"), QStringLiteral("bytes=0-0"));
+    // 探测就走 HTTP/1.1：这条连接后面能直接被某个分段复用，少一次 TLS 握手
+    const RawReply probe = oneShot(probeH, true);
+    if (probe.httpStatus == 200) {
+        // 服务器压根不认 Range：它已经把整份（或大半份）甩回来了
+        if (probe.error == QNetworkReply::NoError && !probe.body.isEmpty())
+            return probe.body;
+        lastWhy = rawReplyBrief(probe, urlStr);       // 下到一半断了 → 后面串行重下
+    } else if (probe.httpStatus != 206) {
+        if (err) *err = rawReplyBrief(probe, urlStr);
+        return QByteArray();
+    }
+    const qint64 total = (probe.httpStatus == 206)
+                             ? (probe.rangeTotal > 0 ? probe.rangeTotal : -1)
+                             : probe.contentLength;
+
+    // ── ② 多连接分段 ──
+    // 这个图床是**按单连接**限速的。同一张 2.2MB 的图实测：
+    //   4 路 27s / 8 路 22s / 12 路 7.3s / 16 路 6.9s / 24 路 9.4s（段太小，握手开销反而变大）
+    // → 每段目标 ~200KB、最多 16 段；段数再往上只会白花 RTT。
+    // 分段请求一律强制 HTTP/1.1：h2 的多路复用会把分段挤回同一条 TCP，等于没分。
+    // 8K 那种几十 MB 的图会自然变成 16 段（每段 2MB 上下），不用改代码。
+    if (probe.httpStatus == 206 && total >= (512 * 1024)) {
+        const qint64 kChunk = 200 * 1024;
+        int want = int((total + kChunk - 1) / kChunk);
+        want = qBound(2, want, 16);
+
+        // 一次尝试：拿 segs 段拼一份完整的回来。有段 4xx/5xx/连不上就返回 false，
+        // 外层换更少的段数再来 —— 连接开太多被服务器限流时，减半往往就通了。
+        auto fetchSegs = [&](int segs, QByteArray *out) -> bool {
+            const qint64 per = (total + segs - 1) / segs;
+            QVector<qint64> base(segs), expect(segs);
+            QVector<QByteArray> part(segs);
+            for (int i = 0; i < segs; ++i) {
+                base[i]   = i * per;
+                expect[i] = qMin(per, total - base.at(i));
+            }
+
+            for (int round = 0; round < 3; ++round) {
+                QVector<int> todo;
+                for (int i = 0; i < segs; ++i)
+                    if (qint64(part.at(i).size()) < expect.at(i)) todo.append(i);
+                if (todo.isEmpty()) break;
+
+                QVector<std::shared_future<RawReply>> futs;
+                futs.reserve(todo.size());
+                for (int i : todo) {
+                    QHash<QString, QString> h = headers;
+                    const qint64 s = base.at(i) + part.at(i).size();   // 这段已收多少就从哪接
+                    const qint64 e = base.at(i) + expect.at(i) - 1;
+                    h.insert(QStringLiteral("Range"), QStringLiteral("bytes=%1-%2").arg(s).arg(e));
+                    futs.append(std::async(std::launch::async,
+                                           [urlStr, h, perTry, idleMs]() -> RawReply {
+                        try { return NetManager::instance()->getRaw(urlStr, h, perTry, idleMs, true).get(); }
+                        catch (...) {
+                            RawReply e2;
+                            e2.errorString = QStringLiteral("请求抛出异常");
+                            return e2;
+                        }
+                    }).share());
+                }
+
+                const QVector<RawReply> rs = waitRawSet(futs, perTry + 5000);
+                bool bad = false;
+                for (int k = 0; k < todo.size(); ++k) {
+                    const int i = todo.at(k);
+                    const RawReply &r = rs.at(k);
+                    lastWhy = rawReplyBrief(r, urlStr);
+                    if (r.httpStatus == 206) {
+                        if (r.body.isEmpty()) continue;            // 这轮没进展，下一轮再来
+                        part[i].append(r.body);
+                        if (qint64(part.at(i).size()) > expect.at(i))
+                            part[i].truncate(int(expect.at(i)));
+                    } else if (r.httpStatus == 200 && r.error == QNetworkReply::NoError
+                               && qint64(r.body.size()) >= total) {
+                        *out = r.body;                             // 嘴上说不认 Range、其实给了整份
+                        return true;
+                    } else {
+                        bad = true;                                // 4xx/5xx/连不上，别硬撑
+                    }
+                }
+                if (bad) return false;                             // 交给外层降并发重试
+            }
+
+            qint64 got = 0;
+            for (int i = 0; i < segs; ++i) got += part.at(i).size();
+            if (got != total) return false;
+            out->clear();
+            out->reserve(int(total));
+            for (int i = 0; i < segs; ++i) out->append(part.at(i));
+            return out->size() == total;
+        };
+
+        QByteArray full;
+        for (int segs = want; segs >= 2; segs = (segs > 2 ? qMax(2, segs / 2) : 0)) {
+            if (fetchSegs(segs, &full)) return full;
+        }
+        lastWhy = QStringLiteral("多连接分段没成，改单连接：") + lastWhy;
+    }
+
+    // ── ③ 串行兜底：单连接 + 断点续传 ──
+    QByteArray acc;                                       // 已收到的字节（跨尝试累积）
+    qint64 gotTotal = total;                              // 服务器声明的总长度
+    qint64 prevSize = -1;
+    int stall = 0;
+
+    const int maxTry = 4;
+    for (int attempt = 0; attempt < maxTry && wall.elapsed() < 200000; ++attempt) {
+        QHash<QString, QString> h = headers;
+        if (!acc.isEmpty())
+            h.insert(QStringLiteral("Range"), QStringLiteral("bytes=%1-").arg(acc.size()));
+        // 前两次照默认走（能 h2 就 h2），之后强制 HTTP/1.1：
+        // Qt 5.15 的 HTTP/2 在部分 CDN 上会「200 + 零字节 + Operation canceled」，换协议就正常。
+        const RawReply r = oneShot(h, attempt >= 2);
+
+        if (r.httpStatus != 200 && r.httpStatus != 206) {
+            // 0 = 连不上；401/403/404/5xx = 服务器拒绝。这些重试也没用，直接收工。
+            lastWhy = rawReplyBrief(r, urlStr);
+            // 已经收满、只是这段「续传请求」被回 416 之类的：算成功，别把好数据丢掉
+            if (gotTotal > 0 && acc.size() >= gotTotal) break;
+            acc.clear();
+            break;
+        }
+        if (r.httpStatus == 206 && !acc.isEmpty()) {
+            acc.append(r.body);                 // 续传：接着上一段往下拼
+        } else {
+            acc = r.body;                       // 200 = 服务器没理 Range，这份就是完整开头
+            if (r.contentLength > 0) gotTotal = r.contentLength;
+        }
+        if (gotTotal <= 0 && r.contentLength > 0) gotTotal = r.contentLength;
+        lastWhy = rawReplyBrief(r, urlStr);
+
+        if (r.error == QNetworkReply::NoError) {          // 正常收完
+            if (gotTotal <= 0) gotTotal = acc.size();
+            break;
+        }
+        if (acc.isEmpty()) break;                          // 一个字节都没拿到，别死循环
+        // 连着两轮一个字节都没多出来 → 这链接真下不动了
+        if (acc.size() == prevSize) { if (++stall >= 2) break; } else stall = 0;
+        prevSize = acc.size();
+    }
+
+    if (acc.isEmpty()) {
+        if (err) *err = lastWhy.isEmpty() ? QStringLiteral("没拿到任何数据") : lastWhy;
+        return QByteArray();
+    }
+    if (gotTotal > 0 && acc.size() < gotTotal) {
+        if (err) *err = QStringLiteral("只收到 %1 KB / 共 %2 KB，%3 秒后放弃（%4）")
+                            .arg(acc.size() / 1024).arg(gotTotal / 1024)
+                            .arg(wall.elapsed() / 1000).arg(lastWhy);
+        return QByteArray();
+    }
+    return acc;
+}
+
+// 魔数判断「这真的是图片吗」。HTML 错误页/登录页也会 200 + 一大段正文，
+// 以前会原样存成 .png，然后「已生成图片」地报成功。
+static bool looksLikeImageBytes(const QByteArray &b)
+{
+    if (b.startsWith(QByteArray("\x89PNG", 4)))      return true;
+    if (b.startsWith(QByteArray("\xFF\xD8\xFF", 3))) return true;
+    if (b.startsWith("GIF8"))                        return true;
+    if (b.size() > 12 && b.startsWith("RIFF") && b.mid(8, 4) == "WEBP") return true;
+    if (b.startsWith("BM"))                          return true;   // BMP
+    return false;
+}
+
 QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNameIn,
                                 const QString &sizeIn, const QString &refIn)
 {
@@ -5691,6 +6154,8 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
     QString errText;
     QJsonObject resp;
     bool got = false;
+    QString okIfaceUrl;      // 成功那个接口的 URL：图片给相对路径时靠它拼 origin
+    QString okIfaceKey;      // 成功那个 key：图片 URL 挂在中转自己的域名上时，下载也要带
     // size/width/height 不是 chat/completions 的标准字段，个别直连接口会拿它当非法参数报错；
     // image_url 有的网关只认字符串、不认 {url:...}。碰到对应的报错就降级重试一次。
     const auto looksLikeSizeReject = [](const QString &msg) {
@@ -5714,15 +6179,35 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                 if (qxzd) return QStringLiteral("错误：用户中断了");
                 if (m_drawCancel)
                     return QStringLiteral("已取消等待画图（请求还在后台跑，出来的图不会保存）。");
-                if (raw.isEmpty()) { errText = QStringLiteral("接口返回空"); break; }
+                if (raw.isEmpty()) {
+                    // 空正文 = 网络层就没通（超时 / 被墙 / 网关掐断），带上域名好判断是哪个接口
+                    errText = QStringLiteral("接口没有返回任何内容（%1）：网络不通、超时，或被网关断开")
+                                  .arg(QUrl(iface.url).host());
+                    break;
+                }
                 QJsonParseError pe;
                 const QJsonDocument d = QJsonDocument::fromJson(raw, &pe);
-                if (pe.error != QJsonParseError::NoError) { errText = QStringLiteral("返回不是 JSON"); break; }
+                if (pe.error != QJsonParseError::NoError) {
+                    // 网关错误页 / 反代 502 常是 HTML，原文留着（后面统一截 256）才好定位
+                    errText = QStringLiteral("返回不是 JSON（%1）：%2")
+                                  .arg(QUrl(iface.url).host(), QString::fromUtf8(raw));
+                    break;
+                }
+                if (!d.isObject()) {
+                    // 合法 JSON 但不是对象（数组 / 裸字符串）：不是能抠图的结构，原文交回去
+                    errText = QStringLiteral("返回结构不对（%1）：%2")
+                                  .arg(QUrl(iface.url).host(), QString::fromUtf8(raw));
+                    break;
+                }
                 resp = d.object();
                 if (resp.contains(QStringLiteral("error"))) {
-                    errText = resp.value(QStringLiteral("error")).toObject()
-                                  .value(QStringLiteral("message")).toString();
-                    if (errText.isEmpty()) errText = QStringLiteral("接口报错");
+                    const QJsonValue ev = resp.value(QStringLiteral("error"));
+                    errText = ev.toObject().value(QStringLiteral("message")).toString();
+                    // 有些网关整段错误就一个字符串，或者压根没 message 字段（只有 code/type）
+                    if (errText.isEmpty())
+                        errText = ev.isString() ? ev.toString()
+                                                : QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact));
+                    if (errText.isEmpty()) errText = QStringLiteral("接口报错（没有给出信息）");
                     if (hasSize && !(variant & 1) && looksLikeSizeReject(errText)) {
                         variant |= 1;
                         continue;
@@ -5734,15 +6219,22 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                     break;
                 }
                 got = true;
+                okIfaceUrl = iface.url;
+                okIfaceKey = k.key;
                 break;
             }
             if (got) break;
         }
         if (got) break;
     }
-    if (!got)
-        return QStringLiteral("错误：画图失败（模型「%1」）%2")
-            .arg(model, errText.isEmpty() ? QString() : QStringLiteral("：") + errText);
+    if (!got) {
+        // 把接口的原始返回（截 256）交回去，比一句「画图失败」有用得多：
+        // 内容审核会直接给一句中文理由，模型不支持出图会回「我是文本模型」，
+        // key 没这个模型权限会回 401 的 message —— AI 看得到才有得改。
+        return QStringLiteral("错误：画图失败（模型「%1」）：%2")
+            .arg(model, errText.isEmpty() ? QStringLiteral("接口没有返回任何信息")
+                                          : drawErrBrief(errText));
+    }
 
     // ── 从返回里抠图片：① chat content 里的 data:image base64 / http 链接
     //                    ② 直出格式 data[0].b64_json / data[0].url
@@ -5779,14 +6271,59 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
     }
 
     QString fetchErr;
+    // 有的接口把 data URI 直接塞进 url 字段，或者给个 /files/xxx.png 的相对路径 ——
+    // 直接拿去当 http 链接下，必然「没拿到内容」。
     if (imgBytes.isEmpty() && !imgUrl.isEmpty()) {
-        imgBytes = fetchRawBody(imgUrl, fetchErr, 60000);
-        if (imgBytes.isEmpty()) return QStringLiteral("错误：图片链接下载失败 %1").arg(fetchErr);
+        if (imgUrl.startsWith(QLatin1String("data:image"), Qt::CaseInsensitive)) {
+            const int comma = imgUrl.indexOf(QLatin1Char(','));
+            if (comma > 0) imgBytes = QByteArray::fromBase64(imgUrl.mid(comma + 1).toLatin1());
+            imgUrl.clear();
+        } else if (imgUrl.startsWith(QLatin1Char('/')) && !okIfaceUrl.isEmpty()) {
+            const QUrl base(okIfaceUrl);
+            if (base.isValid() && !base.host().isEmpty()) {
+                imgUrl = base.scheme() + QStringLiteral("://") + base.host()
+                         + (base.port() > 0 ? QStringLiteral(":%1").arg(base.port()) : QString())
+                         + imgUrl;
+            }
+        }
+    }
+    if (imgBytes.isEmpty() && !imgUrl.isEmpty()) {
+        const QString shown = drawErrBrief(imgUrl, 160);
+        imgBytes = fetchImageBytes(imgUrl, &fetchErr, 60000);
+        // 有些中转把图放在自己的域名下（/files/xxx.png），下载同样要鉴权 ——
+        // 匿名拿就是 401/403/空 body，看起来像"链接坏了"。用成功的那个 key 再试一次。
+        if (imgBytes.isEmpty() && !okIfaceKey.isEmpty()
+            && (fetchErr.contains(QStringLiteral("401")) || fetchErr.contains(QStringLiteral("403"))
+                || fetchErr.contains(QStringLiteral("没收到响应"))
+                || fetchErr.contains(QStringLiteral("等待超时")))) {
+            QHash<QString, QString> h;
+            h.insert(QStringLiteral("Authorization"), QStringLiteral("Bearer ") + okIfaceKey);
+            QString e2;
+            imgBytes = fetchImageBytes(imgUrl, &e2, 60000, h);
+            if (!imgBytes.isEmpty()) fetchErr.clear();
+            else fetchErr += QStringLiteral("；带 key 重试也失败：") + e2;
+        }
+        if (imgBytes.isEmpty())
+            return QStringLiteral("错误：图片链接下载失败（%1）：%2\n"
+                                  "（这是接口返回的图地址，本机拉不下来。已经试过多连接分段、断点续传和 "
+                                  "HTTP/1.1：如果是「只收到 X / 共 Y」就是线路太慢，可以让用户直接打开链接保存；"
+                                  "如果是 403/404/HTML 页面，才是防盗链或链接失效。"
+                                  "无论如何，把链接原样发给用户，他那边用浏览器通常能打开）")
+                .arg(shown, fetchErr);
+    }
+    // 200 但返回错误页/登录页：以前会原样存成 .png，然后「已生成图片」地报成功
+    if (!imgBytes.isEmpty() && !looksLikeImageBytes(imgBytes)) {
+        QString head = QString::fromUtf8(imgBytes.left(512));
+        if (head.trimmed().isEmpty()) head = QStringLiteral("（不是文本，也不是已知图片格式）");
+        return QStringLiteral("错误：链接返回的不是图片：%1\n"
+                              "（多半是防盗链 / 登录页 / 403 页面，不是真正的图片数据）")
+            .arg(drawErrBrief(head, 200));
     }
     if (imgBytes.isEmpty()) {
-        QString hint = rawText.trimmed().left(300);
-        if (hint.isEmpty()) hint = QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact)).left(300);
-        return QStringLiteral("错误：模型「%1」没返回图片。返回内容是：%2\n"
+        QString hint = drawErrBrief(rawText);
+        if (hint.isEmpty())
+            hint = drawErrBrief(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact)));
+        return QStringLiteral("错误：模型「%1」没返回图片。实际返回：%2\n"
                               "（如果这是纯文本模型，请在左栏「画图」里换成真正的绘图模型）")
             .arg(model, hint);
     }
@@ -5820,20 +6357,21 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
         return QStringLiteral("错误：图片只写入 %1/%2 字节（%3），文件不完整，重画一次")
                    .arg(wroteImg).arg(imgBytes.size()).arg(full);
 
-    const QImage im(full);
-    const QString sizeTxt = im.isNull() ? QString()
-                                        : QStringLiteral("，%1x%2").arg(im.width()).arg(im.height());
+    // 只读文件头拿宽高：8K 的图整张解码好几秒，只为拼一句「，7680x4320」不值
+    const QSize isz = QImageReader(full).size();
+    const bool imgOk = isz.isValid() && isz.width() > 0 && isz.height() > 0;
+    const QString sizeTxt = imgOk ? QStringLiteral("，%1x%2").arg(isz.width()).arg(isz.height())
+                                  : QString();
     // 这类绘图模型只吃「比例」，像素数只能算建议 —— 所以只核对宽高比，别拿像素差吓唬自己
     QString reqTxt;
     if (hasSize) {
         const double want = double(sizeW) / double(sizeH);
-        const double gotR = (im.isNull() || im.height() == 0) ? 0.0
-                                                             : double(im.width()) / double(im.height());
+        const double gotR = imgOk ? double(isz.width()) / double(isz.height()) : 0.0;
         const bool off = gotR > 0.0 && qAbs(gotR - want) / want > 0.10;
         reqTxt = off
             ? QStringLiteral("；⚠ 要 %1 的比例，实际出来是 %2x%3，比例差得多"
                              "（把「%4」写进提示词再画一次，或换个支持该比例的模型）")
-                  .arg(sizeDesc).arg(im.width()).arg(im.height()).arg(sizeDesc)
+                  .arg(sizeDesc).arg(isz.width()).arg(isz.height()).arg(sizeDesc)
             : QStringLiteral("；比例 %1 已对上").arg(sizeDesc);
     }
     if (hasImg)
@@ -8360,6 +8898,16 @@ void AppWindow::tryNextStreamEndpoint(StreamSession *s)
 
 void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const QString &key)
 {
+    // 每次发请求都是一条**全新的流**：上一轮失败重试时留下的半截事件、累到一半的工具参数
+    // 必须丢掉。以前没清 —— 重试时同一批 arguments 会往上叠，参数一大，parseSSE 里的
+    // 「读对象→改 arguments→写回」就是 O(n²)（Qt5 的 QJsonObject 是 CBOR 容器，写一次
+    // 就 resize + memmove 整块），主线程能烧到窗口无响应。2026-12-12 实机栈：
+    // memmove ← QByteArray::reallocData ← QJsonObject::setValueAt ← AppWindow::parseSSE。
+    s->buffer.clear();
+    s->toolCallsMap.clear();
+    s->toolArgs.clear();
+    s->dyc = false;
+
     // 构建请求体
     QJsonObject obj;
     obj["completion_tokens"] =m_completion_tokens;
@@ -8369,7 +8917,9 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     // ⚠ 这里**不能** removeimg()：工具循环里 loadimg 刚把图追加进 messages，
     // 紧接着就要发下一次请求 —— 一剥模型永远看不到图（用户实测「载入了立刻被卸载」）。
     // 图片不再每轮全剥：单次 loadimg 最多 4 张，总量由 removeimg() 的滑动窗口（保留最近 kImgKeep 张）在轮末压回。
-    W_file(m_dir + "/ai对话.json", QJsonDocument(sxw).toJson());
+    // 工具轮之间也落一次盘：这一轮的工具调用/返回已经在 sxw 里了，先写下去。
+    // （以前只写插件目录那份，会话文件等到全部跑完才写 —— 中途崩了整个任务就没了）
+    saveSessionNow();
     sxw.remove("usage");
     if (!addmsg.isEmpty()) {
         // 用户中途插话：只把这句话追加上去。别走 init_system(addmsg) ——
@@ -8733,14 +9283,26 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
 
     // 处理工具调用
     if (delta.contains("tool_calls")) {
+        // 参数超过这个量级就不是正常工具调用了，收下去只会把内存吃穿
+        static const int kMaxToolArgs = 6 * 1024 * 1024;
         QJsonArray calls = delta["tool_calls"].toArray();
         for (const QJsonValue &v : std::as_const(calls)) {
             QJsonObject call = v.toObject();
             int index = call["index"].toInt();
             QJsonObject newFunc = call["function"].toObject();
+            const QString newArgs = newFunc["arguments"].toString();
+
             if (!s->toolCallsMap.contains(index)) {
 
-                s->toolCallsMap[index] = call;
+                // 只存「壳」：arguments 单独按字符串攒（见 toolArgs 的注释）。
+                // 对象里那个 arguments 会一直是空的，所以后面任何写值都是 O(1)。
+                QJsonObject shell = call;
+                QJsonObject shFn = shell["function"].toObject();
+                s->toolArgs[index] = shFn["arguments"].toString();
+                shFn["arguments"] = QString();
+                shell["function"] = shFn;
+                s->toolCallsMap[index] = shell;
+
                 if(!s->dyc){
                     s->dyc =true;
                     liu_text.clear();
@@ -8756,14 +9318,16 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
                 }
 
             } else {
-                QJsonObject existing = s->toolCallsMap[index];
-                QJsonObject existingFunc = existing["function"].toObject();
-                QString existingArgs = existingFunc["arguments"].toString();
-
-
-                QString newArgs = newFunc["arguments"].toString();
-                if (!newArgs.isEmpty()) {
-                    existingArgs += newArgs;
+                // ⚠ 这里曾经是「取出整个 QJsonObject → 拼 arguments → 写回去」，
+                // 每来一个增量就 memmove 一遍整块（Qt5 的 QJsonObject 底层是 CBOR 容器）。
+                // 参数一大就是 O(n²)，实机抓到主线程在 memmove 里烧了 4 分钟、窗口无响应。
+                // 现在参数只往字符串里追加（摊销 O(1)），最后收尾时再合成一次对象。
+                QString &acc = s->toolArgs[index];
+                if (!newArgs.isEmpty() && acc.size() < kMaxToolArgs) {
+                    // 有的中转每块都甩**完整**参数而不是增量：整体替换，不然会一直叠加
+                    if (newArgs.size() > acc.size() && newArgs.startsWith(acc)) acc = newArgs;
+                    else acc += newArgs;
+                    if (acc.size() > kMaxToolArgs) acc.truncate(kMaxToolArgs);
                 }
 
                 // 工具参数本来就不边生成边显示（appendToolCallChunk 是空实现），
@@ -8771,14 +9335,16 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
                 appendToolCallChunk(s, newArgs);
                 liu_text.clear();
                 liu_text.reserve(64);
-                existingFunc["arguments"] = existingArgs;
-                if (!newFunc["name"].isNull() && !newFunc["name"].toString().isEmpty()) {
-                    existingFunc["name"] = newFunc["name"];
-                }
-                existing["function"] = existingFunc;
-                if (!call["id"].isNull() && !call["id"].toString().isEmpty()) {
-                    existing["id"] = call["id"];
-                }
+
+                QJsonObject existing = s->toolCallsMap[index];
+                QJsonObject exFn = existing["function"].toObject();
+                const QString newName = newFunc["name"].toString();
+                if (!newName.isEmpty() && exFn["name"].toString() != newName)
+                    exFn["name"] = newName;
+                existing["function"] = exFn;
+                const QString newId = call["id"].toString();
+                if (!newId.isEmpty() && existing["id"].toString() != newId)
+                    existing["id"] = newId;
                 s->toolCallsMap[index] = existing;
             }
             // 实时显示工具调用名称（只显示一次）
@@ -8852,7 +9418,12 @@ void AppWindow::onStreamFinished()
         QList<int> keys = s->toolCallsMap.keys();
         std::sort(keys.begin(), keys.end());
         for (int idx : std::as_const(keys)) {
-            toolCallsArray.append(s->toolCallsMap[idx]);
+            // 参数在 toolArgs 里单独攒，这里一次性合回对象 —— 全程只做这一次拷贝
+            QJsonObject call = s->toolCallsMap[idx];
+            QJsonObject fn = call["function"].toObject();
+            fn["arguments"] = s->toolArgs.value(idx);
+            call["function"] = fn;
+            toolCallsArray.append(call);
         }
         assistantMsg["tool_calls"] = toolCallsArray;
     }
@@ -8860,6 +9431,9 @@ void AppWindow::onStreamFinished()
     msgs.append(assistantMsg);
     sxw["messages"] = msgs;
 
+    // 这一轮回复已经落地 → 立刻存一次。任务能跑几十分钟，中途崩了 / 直接关窗，
+    // 至少已完成的每一轮都在盘上（只剩「当前正在生成的那段」会丢，那段存在 _streaming 里）。
+    saveSessionNow();
 
 
     // 正文收尾：流式块转富文本，token 统计挪到底部状态条
@@ -8877,21 +9451,9 @@ void AppWindow::onStreamFinished()
 
     if (s->userAborted) {
 
-        if (!s->accumulatedContent.isEmpty() || !s->toolCallsMap.isEmpty()) {
-            QJsonObject assistantMsg;
-            assistantMsg["role"] = "assistant";
-            assistantMsg["content"] = s->accumulatedContent;  // 中断时已有的正文
-            if (!s->toolCallsMap.isEmpty()) {
-                QJsonArray toolCallsArray;
-                assistantMsg["tool_calls"] = toolCallsArray;
-            }
-            QJsonArray msgs = sxw["messages"].toArray();
-            msgs.append(assistantMsg);
-
-
-            sxw["messages"] = msgs;
-        }
-
+        // 中断时已有的正文在上面（函数开头）已经无条件 append 进 messages 了，这里不能再加一条：
+        // 以前这块又拼了一遍同样的 assistantMsg（而且 tool_calls 给的是空数组），
+        // 结果是每中断一次上下文里就多一份重复回复。现在只补回调就走。
         if (s->callback) s->callback("用户中断");
         finishStreamSession(s, false);
         return;
@@ -9095,6 +9657,7 @@ void AppWindow::onStreamFinished()
         s->accumulatedReasoning.clear();
         s->accumulatedContent.clear();
         s->toolCallsMap.clear();
+        s->toolArgs.clear();
         startStreamRequest(s, s->currentUrl, s->currentKey);
         return;
     }
@@ -9103,6 +9666,7 @@ void AppWindow::onStreamFinished()
         s->accumulatedReasoning.clear();
         s->accumulatedContent.clear();
         s->toolCallsMap.clear();
+        s->toolArgs.clear();
         startStreamRequest(s, s->currentUrl, s->currentKey);
         return;
     }

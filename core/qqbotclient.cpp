@@ -1549,7 +1549,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
         QJsonObject author = d.value("author").toObject();
         ev.user = author.value("union_openid").toString();
         if (ev.user.isEmpty()) ev.user = author.value("id").toString();
-        ev.groupId = ev.user;
+        ev.groupId =  author.value("id").toString(); //unid不支持发送消息
         ev.nickname = author.value("username").toString();
         ev.msgId = d.value("id").toString();
         ev.msg = d.value("content").toString();

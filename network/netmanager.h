@@ -24,6 +24,28 @@ struct NetReplyInfo {
 };
 using CallbackEx = std::function<void(const NetReplyInfo&)>;
 
+// 一次 GET 的完整结果，**二进制安全**（NetReplyInfo 的 body 是 QString，下载图片会被
+// UTF-8 解码毁掉，所以另立一个）。
+//
+// 为什么需要：get() 只回 QByteArray，失败时全是空 —— 分不清「403 防盗链」「DNS 没解析」
+// 「超时 abort」「302 到 http 被策略拦」。draw_image 下载生成图时就卡在这里，只能报
+// 「没拿到内容」，根本没法排查。
+struct RawReply {
+    QByteArray body;
+    int httpStatus = 0;                                  // 0 = 根本没收到 HTTP 响应
+    QNetworkReply::NetworkError error = QNetworkReply::NoError;
+    QString errorString;                                 // Qt 的网络错误描述
+    QString finalUrl;                                    // 跟完重定向后的地址（和请求的不一样就是被转过）
+    bool timedOut = false;                               // 调用方自己加的等待超时（不是协议层的）
+    // 下载诊断：只收了一半就说「下载失败」最误导。2~3MB 的图在慢线路上本来就要一分钟以上，
+    // 以前一到 60 秒就被自己 abort，报出来是「HTTP 200，Operation canceled」，看着像防盗链。
+    qint64 bytesReceived = 0;                            // 实际收到多少（被 abort 也照样有）
+    qint64 contentLength = -1;                           // 服务器给的总长度，-1 = 没给
+    qint64 rangeTotal    = -1;                           // 206 时从 Content-Range 尾部读出的**整份**长度
+    bool   aborted       = false;                        // 是我们自己 abort 的（超时/取消），不是链接坏
+};
+
+
 class NetManager : public QObject {
     Q_OBJECT
 public:
@@ -89,6 +111,17 @@ public:
     std::future<QByteArray> post(const QString &url, const QByteArray &jsonData,
                               const QHash<QString, QString> &headers, int timeoutMs);
     std::future<QByteArray> get(const QString &url,const QHash<QString, QString> &headers=QHash<QString, QString>(), int timeoutMs=30000) ;
+    // 同 get()，但把状态码 / Qt 错误 / 最终 URL 一起带回来（下载图片、文件时用，排查靠它）
+    //
+    // idleMs > 0：改成「卡住才算超时」—— 每收到新数据就把计时器重置，慢但不卡的传输不会被打断
+    //            （大图/慢线路必需），timeoutMs 此时退化成「单次总时长硬上限」。
+    // disableHttp2：强制走 HTTP/1.1。Qt 5.15 的 HTTP/2 在部分 CDN 上会莫名
+    //            报 Operation canceled（200 + 零字节），换协议就正常。
+    std::future<RawReply> getRaw(const QString &url,
+                                 const QHash<QString, QString> &headers = QHash<QString, QString>(),
+                                 int timeoutMs = 30000,
+                                 int idleMs = 0,
+                                 bool disableHttp2 = false);
 
     // ── 异步下载（带体积上限），复用连接池 ──
     // 与 get()/getAsync() 的差别：

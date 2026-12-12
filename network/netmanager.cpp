@@ -522,6 +522,98 @@ std::future<QByteArray> NetManager::get(const QString &url,const QHash<QString, 
     return future; // 毫秒级返回
 }
 
+// 带诊断信息的 GET（二进制安全）。get() 的失败路径什么都留不下，下载图片/文件时
+// 「403 防盗链」和「DNS 没解析」都表现成空字符串 —— 这个方法把 status / Qt error /
+// 最终 URL 全带回来，调用方才有得报。
+std::future<RawReply> NetManager::getRaw(const QString &url,
+                                         const QHash<QString, QString> &headers,
+                                         int timeoutMs, int idleMs, bool disableHttp2) {
+    auto promise = std::make_shared<std::promise<RawReply>>();
+    std::future<RawReply> future = promise->get_future();
+
+    NetManager *self = this;
+    QNetworkAccessManager *mgr = pickManager(url);
+    if (!mgr) {
+        RawReply r;
+        r.errorString = QStringLiteral("没有可用的 QNetworkAccessManager");
+        promise->set_value(r);
+        return future;
+    }
+
+    QMetaObject::invokeMethod(mgr, [=]() {
+        QNetworkRequest request;
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        request.setAttribute(QNetworkRequest::Http2AllowedAttribute,
+                             s_http2Enabled && !disableHttp2);
+        request.setUrl(QUrl(url));
+        applyHeaders(request, headers, /*allowContentType=*/false);
+
+        QNetworkReply *reply = mgr->get(request);
+
+        // 边收边自己攒一份：超时 abort 之后 reply->readAll() 未必还拿得到已经收到的字节，
+        // 而「断点续传」（Range: bytes=N-）恰恰就靠这段半截图接下去。
+        auto acc = std::make_shared<QByteArray>();
+        QObject::connect(reply, &QNetworkReply::readyRead, reply, [reply, acc]() {
+            acc->append(reply->readAll());
+        });
+
+        // 总时长硬上限（老行为：一个计时器到底）
+        QTimer *timer = new QTimer(reply);
+        timer->setSingleShot(true);
+        QObject::connect(timer, &QTimer::timeout, reply, [reply]() { reply->abort(); });
+        timer->start(timeoutMs);
+
+        // idleMs > 0：再挂一个「没新数据」计时器，每来一批就重置。
+        // 只慢不卡就不该被杀 —— 2~3MB 的图在 30KB/s 的线路上要 70 秒以上。
+        if (idleMs > 0) {
+            QTimer *idle = new QTimer(reply);
+            idle->setSingleShot(true);
+            QObject::connect(idle, &QTimer::timeout, reply, [reply]() { reply->abort(); });
+            QObject::connect(reply, &QNetworkReply::downloadProgress, idle,
+                             [idle, idleMs](qint64 got, qint64 total) {
+                                 Q_UNUSED(total);
+                                 if (got > 0) idle->start(idleMs);
+                             });
+            idle->start(idleMs);
+        }
+
+        QObject::connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &) {
+            reply->ignoreSslErrors();
+        });
+
+        QObject::connect(reply, &QNetworkReply::finished, [self, url, promise, reply, acc]() {
+            self->notifyFinished(url);
+            acc->append(reply->readAll());
+            RawReply r;
+            r.body        = *acc;
+            r.bytesReceived = r.body.size();
+            r.contentLength = reply->header(QNetworkRequest::ContentLengthHeader).toLongLong();
+            if (r.contentLength <= 0) r.contentLength = -1;   // 没给 / chunked
+            // 206 的 Content-Length 只是本段长度，整份长度要从 Content-Range 尾部拿：
+            //   Content-Range: bytes 0-0/2205811   →  2205811
+            const QByteArray cr = reply->rawHeader("Content-Range");
+            if (!cr.isEmpty()) {
+                const int slash = cr.lastIndexOf('/');
+                if (slash > 0) {
+                    const QByteArray tail = cr.mid(slash + 1).trimmed();
+                    if (tail != "*") r.rangeTotal = tail.toLongLong();
+                }
+            }
+            r.httpStatus  = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            r.error       = reply->error();
+            r.errorString = reply->errorString();
+            r.finalUrl    = reply->url().toString();
+            // Operation canceled 基本只有一种来源：我们自己 abort（超时 / 取消）——
+            // 它不是「链接坏了」，而是「时间到了」。调用方要区别对待。
+            r.aborted     = (r.error == QNetworkReply::OperationCanceledError);
+            promise->set_value(r);
+            reply->deleteLater();
+        });
+    }, Qt::QueuedConnection);
+
+    return future;
+}
+
 // 把「下载完成」回调交出去执行。分发规则与 dispatchCallback 完全一致（见上），
 // 只是携带的是二进制 data + tooBig。必须在网络线程里调用。
 void NetManager::dispatchDownloadCallback(CallbackThread where,

@@ -130,6 +130,11 @@ AiWidget::~AiWidget()
 }
 
 
+// 注意：「模型配置」这页**没有**走「先 addTab 再 removeTab」的路子。
+// QTabWidget::removeTab 会把页面 hide 掉（QStackedLayout 移除时 hide，setParent 也会 hide），
+// 之后即使挂到别的窗口上，隐藏标记还在 —— 表现就是点进去一片空白（2026-12-11 踩过）。
+// 所以它从一开始就不进标签栏，构造完只留给 modelConfigPage() 取。
+
 void AiWidget::setupUi()
 {
     // ---------- 主布局 ----------
@@ -318,14 +323,18 @@ void AiWidget::setupUi()
 
     grid1->addLayout(rightLayout, 0, 0);
 
-    // ==================== 模型配置 (tab 2) ====================
+    // ==================== 模型配置（原 tab 2，现在不占标签位）====================
+    // 这页由顶部导航的「模型配置」单独显示，所以构造完不 addTab ——
+    // 进了标签栏再摘出来会被 hide，点进去就是空白（见 setupUi 上方那句注释）。
     QWidget *tab2 = new QWidget(this);
-    tabWidget->addTab(tab2, "模型配置");
 
-    // 使用水平布局分三列
+    m_modelConfigPage = tab2;
+
+    // 使用水平布局分三列（边距显式 0：QLayout 默认会带 9px 的样式边距，那也算"空白"）
     QHBoxLayout *hLayoutTab2 = new QHBoxLayout(tab2);
     hLayoutTab2->setSpacing(2);
-    hLayoutTab2->setContentsMargins(2, 2, 2, 2);
+    hLayoutTab2->setContentsMargins(0, 0, 0, 0);
+
 
     // ----- 左侧：模型名列表 -----
     QVBoxLayout *vLayoutLeft = new QVBoxLayout();
@@ -337,16 +346,17 @@ void AiWidget::setupUi()
     modelListTable->verticalHeader()->setVisible(false);
     modelListTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     modelListTable->setMaximumWidth(180);
+    modelListTable->setMinimumWidth(180);   // 固定 180：左列宽度别跟着窗口乱涨，下面两个按钮才好平分
     modelListTable->setColumnWidth(0, 160);
     // 只有一列，让它跟着控件宽度走 —— 否则列宽 160 而控件 180，右边留 20px 空白
     modelListTable->horizontalHeader()->setStretchLastSection(true);
     vLayoutLeft->addWidget(modelListTable);
 
     QHBoxLayout *hBtnLeft = new QHBoxLayout();
+
     modelListAddBtn = new QPushButton("添加新行", tab2);
     modelListDelBtn = new QPushButton("删除选中", tab2);
-    modelListAddBtn->setMaximumWidth(100);
-    modelListDelBtn->setMaximumWidth(100);
+    // 不再卡 100 宽：两个按钮直接平分左列（180），按钮右边就不会空一小条
     hBtnLeft->addWidget(modelListAddBtn);
     hBtnLeft->addWidget(modelListDelBtn);
     vLayoutLeft->addLayout(hBtnLeft);
@@ -394,9 +404,10 @@ void AiWidget::setupUi()
     keyTable->verticalHeader()->setVisible(false);
     keyTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     keyTable->horizontalHeader()->setStretchLastSection(true);
-    keyTable->setColumnWidth(0, 150);
-    keyTable->setColumnWidth(1, 100);
-    keyTable->setColumnWidth(2, 300);
+    keyTable->setColumnWidth(0, 190);   // key 长，190 才不至于全打成省略号
+    keyTable->setColumnWidth(1, 90);
+    keyTable->setColumnWidth(2, 300);   // 被 stretchLastSection 覆盖，留着当最小宽度参考
+    keyTable->setMinimumWidth(320);     // 再窄就放不下「key + 次数」两列了
     vLayoutRight->addWidget(keyTable);
 
     QHBoxLayout *hBtnRight = new QHBoxLayout();
@@ -406,10 +417,19 @@ void AiWidget::setupUi()
     hBtnRight->addWidget(keyDelBtn);
     vLayoutRight->addLayout(hBtnRight);
 
-    // 将三列按比例加入布局 (为了确保左边不拉伸，也可以在这里写死)
-    hLayoutTab2->addLayout(vLayoutLeft, 0); // 权重 0，不拉伸
-    hLayoutTab2->addLayout(vLayoutMid, 1);  // 权重 1
-    hLayoutTab2->addLayout(vLayoutRight, 1); // 权重 1
+    // 嵌套布局默认带 9px 的样式边距（没调过 setContentsMargins 的 QBoxLayout 就是这德行），
+    // 三个表格四周各叠一层，再加外层，看着就是一大片空白 —— 这里全部清零，只留 spacing 2 的列间距。
+    vLayoutLeft->setContentsMargins(0, 0, 0, 0);
+    hBtnLeft->setContentsMargins(0, 0, 0, 0);
+    vLayoutMid->setContentsMargins(0, 0, 0, 0);
+    hBtnMid->setContentsMargins(0, 0, 0, 0);
+    vLayoutRight->setContentsMargins(0, 0, 0, 0);
+    hBtnRight->setContentsMargins(0, 0, 0, 0);
+
+    // 将三列按比例加入布局
+    hLayoutTab2->addLayout(vLayoutLeft, 0);   // 权重 0：左列固定 180，不参与拉伸
+    hLayoutTab2->addLayout(vLayoutMid, 5);    // 中间「接口」列地址最长，多分一点宽度
+    hLayoutTab2->addLayout(vLayoutRight, 4);  // 右侧 key 列够用就行
 
     // 设置表格选择模式
     modelListTable->setSelectionMode(QAbstractItemView::SingleSelection);

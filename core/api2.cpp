@@ -17,7 +17,7 @@ QList<CosPutPoolEntry> takeCosPutPending();
 
 
 void QQBotClient::addmsglog(const QString &response,int index,QString pname,const QString &text,qint64 now_us, int type,const QString &openid,
-                            std::shared_ptr<MsgTimeStat> tstat, bool recordErr, int recallSec)
+                            std::shared_ptr<MsgTimeStat> tstat, bool recordErr, int recallSec, bool isReply)
 {
 
     QString label = pname;
@@ -50,8 +50,10 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     QString ref = obj2["ref_idx"].toString();
 
 
+    // 插件（或调用方）显式传了秒数 = 明确要求撤这条，优先且不受"被动回复"限制
+    const bool recallByPlugin = recallSec > 0;
     int effRecallSec = recallSec;
-    if (effRecallSec <= 0 && m_info && m_info->auto_recall > 0) {
+    if (!recallByPlugin && m_info && m_info->auto_recall > 0) {
         auto git = g_botdb.find(m_info->appid_int);
         if (git != g_botdb.end() && git.value()) {
             GroupRecord2 gr;                       // getGroupInfo 先查内存缓存，不每条都打 LMDB
@@ -64,7 +66,11 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
             }
         }
     }
-    if (effRecallSec > 0 && !deleteid.isEmpty())
+    // ⚠ 主动消息（入参 msgid 为空 = 没在回任何人）只拦**账号级自动撤回**：
+    //   自动撤回想撤的是"回复"，主动推送/播报撤掉等于自己把消息删了。
+    //   但插件显式传了撤回秒数（_8 > 0）= 明确要求撤这条，照撤，不受 isReply 影响。
+    //   isReply 由各发送入口按 `!msgid.isEmpty()` 设进 ctx 带下来。
+    if ((recallByPlugin || isReply) && effRecallSec > 0 && !deleteid.isEmpty())
         scheduleAutoRecall(type, openid, deleteid, effRecallSec);
 
     auto fillUserText = [&](Message &m) {
@@ -726,7 +732,7 @@ QString QQBotClient::send_Media(int type,const QString &openid,const QString &pn
     if(ctx.openid.isEmpty()){
         QString response= PostSync(url, json,QString(), 30000);
 
-        addmsglog(response,index,pname,logInfo,now_us,type,openid, nullptr, true, ctx.recallSec);
+        addmsglog(response,index,pname,logInfo,now_us,type,openid, nullptr, true, ctx.recallSec, ctx.isReply);
 
         return response;
 
@@ -736,7 +742,7 @@ QString QQBotClient::send_Media(int type,const QString &openid,const QString &pn
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
                   addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,
-                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec);
+                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec, ctx.isReply);
                   if(ctx.cb)
                       ctx.cb(resp,err);
               });
@@ -770,7 +776,7 @@ QString QQBotClient::send_messages(int type, const QString &openid, const QStrin
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
                   addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,
-                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec);
+                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec, ctx.isReply);
                   if(ctx.cb) ctx.cb(resp,err);
               });
     return QString();
@@ -803,11 +809,11 @@ QString QQBotClient::send_messages_ark(int type, const QString &openid,const QSt
         QString openidCopy = openid;
         PostAsync(url, json, "", 30000,
                   [this, pnameCopy, jsonString, indexCopy, now_us_copy,
-                   typeCopy, openidCopy,cb = ctx.cb, recallSec = ctx.recallSec]
+                   typeCopy, openidCopy,cb = ctx.cb, recallSec = ctx.recallSec, isReply = ctx.isReply]
                   (const QString &resp, QNetworkReply::NetworkError err) {
                       // 如果担心 this 被销毁，可以用 QPointer 检查（可选）
                       addmsglog(resp, indexCopy, pnameCopy, jsonString,
-                                now_us_copy, typeCopy, openidCopy, nullptr, true, recallSec);
+                                now_us_copy, typeCopy, openidCopy, nullptr, true, recallSec, isReply);
                       if(cb) cb(resp,err);
                   });
         return QString();   // 立即返回，结果通过回调处理
@@ -817,7 +823,7 @@ QString QQBotClient::send_messages_ark(int type, const QString &openid,const QSt
         QString response = PostSync(url, json, QString(), 30000);
         QJsonDocument doc(ark);
         QString jsonString = doc.toJson(QJsonDocument::Compact);
-        addmsglog(response, index, pname, jsonString, now_us, type, openid, nullptr, true, ctx.recallSec);
+        addmsglog(response, index, pname, jsonString, now_us, type, openid, nullptr, true, ctx.recallSec, ctx.isReply);
         return response;
     }
 }
@@ -876,7 +882,7 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
                   addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,
-                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec);
+                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec, ctx.isReply);
                   if(ctx.cb) ctx.cb(resp,err);
               });
     return QString();
@@ -964,7 +970,7 @@ QString QQBotClient::send_messages_pd(const QString &url,const QString &msgId, c
         postRawAsync(url, postData, headers2, 30000,
                      [this, ctx](const QString &resp, QNetworkReply::NetworkError err) {
                          addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,
-                                   ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec);
+                                   ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec, ctx.isReply);
                      });
         return QString();
     }
@@ -1022,7 +1028,7 @@ QString QQBotClient::send_messages_mb(int type, const QString &openid,const QStr
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
                   addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,
-                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec);
+                            ctx.now_us, ctx.type, ctx.openid, ctx.tstat, true, ctx.recallSec, ctx.isReply);
                   if(ctx.cb) ctx.cb(resp,err);
 
               });

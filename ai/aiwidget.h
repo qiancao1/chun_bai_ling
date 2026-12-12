@@ -171,6 +171,9 @@ public:
     // 免得桌面端还显示旧数据。分别对应「模型配置」和「附加模型」两个标签页。
     void webuiReloadModelConfig();
     void webuiReloadFujia();
+    // 「模型配置」页。这页**不在**标签栏里（构造时就没 addTab），由顶部导航单独显示
+    // （mainwindow.cpp 把它挂进独立的 stack 页）。
+    QWidget *modelConfigPage() const { return m_modelConfigPage; }
     // 注意：m_sessions 会被线程池线程访问（flushPendingMessages / ...Tail），
     // 主线程（onNewMessage / onCleanupTimer / onAsyncReply / 析构 / aisxw 界面）也在读写。
     // 任何一次访问都必须持 m_sessionsMutex，否则 QMap 和 SessionContext 里的
@@ -258,6 +261,7 @@ private:
 
     // --- UI 控件指针 ---
     QTabWidget *tabWidget;
+    QWidget *m_modelConfigPage = nullptr;   // 「模型配置」页（原 tab2），可能被顶部导航取走
     Aifujia *ai_fujia;
     QCheckBox *feibaimd,*chkGroupChat, *chkGroupPersonal, *chkPrivateChat;
     QCheckBox *chkChannel, *chkAtTrigger, *chkChannelPersonal, *chkImageRec,*chkniren,*向量数据库,*juece;//决策

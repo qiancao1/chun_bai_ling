@@ -143,6 +143,7 @@ signals:
 
 protected:
     void resizeEvent(QResizeEvent *e) override;    // 路径太长时按宽度省略中间
+    void closeEvent(QCloseEvent *e) override;      // 关窗/被 delete 前补一次落盘
 
 private slots:
     void openFolder();
@@ -217,6 +218,13 @@ private:
     // ── 新版界面（左：模板+历史；右：动作标签流） ──
     QScrollArea *m_scroll = nullptr;        // 右栏滚动区
     QTimer      *m_scrollTimer = nullptr;   // 延后贴底（刚插进去的块还没参与布局，立刻滚不到底）
+
+    // ── 落盘 ──
+    // 一个任务能跑几十分钟，只在全部结束才 saveSession 一次的话，崩了 / 直接关窗就全丢。
+    // 所以：每轮 AI 回复（assistant 消息落地，含工具轮）都存一次；内容没变不重复写盘。
+    QString      m_saveSign;                // 上次落盘时的内容签名
+    bool         m_savingNow = false;       // 防重入
+    void saveSessionNow();                  // 立刻落盘（收尾 / 退出时用）
     QWidget     *m_streamHost = nullptr;    // 事件流宿主（放在 m_scroll 里）
     QVBoxLayout *m_streamLayout = nullptr;  // 事件流的垂直布局
     QWidget     *m_chipRow = nullptr;       // 当前这一行 chip 容器（自动换行）
@@ -267,7 +275,7 @@ private:
     void onHistContextMenu(const QPoint &pos);                   // 左栏会话树右键菜单
     void deleteSessionFiles(const QStringList &files);           // 会话移到 _trash（不物理删，可回退）
     void renameSessionFile(const QString &file);                 // 改会话标题
-    void saveSession();                                          // 把 sxw 落到 data/ai_sessions/<id>.json
+    void saveSession(bool quiet = false);                        // 把 sxw 落到 data/ai_sessions/<id>.json
     void openSession(const QString &file);                       // 载入某个历史会话
     static QString sessionsDir();
     void rememberSessionId(const QString &dir, const QString &id);   // 记住「这个插件上次写到哪个会话文件」
@@ -294,7 +302,11 @@ private:
         QByteArray buffer;
         QString accumulatedReasoning;   // 累积的思考文本
         QString accumulatedContent;     // 累积的正文文本
-        QMap<int, QJsonObject> toolCallsMap; // index -> tool call 对象
+        QMap<int, QJsonObject> toolCallsMap; // index -> tool call 对象（**不含 arguments**）
+        // 工具参数单独按字符串攒。以前每来一个增量就把整个 QJsonObject 拆开、改 arguments、
+        // 再写回去 —— Qt5 的 QJsonObject 是 CBOR 容器，写一次就要 resize + memmove 整块，
+        // 参数一大就是 O(n²)：几十 MB 的参数每块搬几遍，主线程直接烧到无响应（2026-12-12 实机抓到）。
+        QHash<int, QString> toolArgs;   // index -> 累积的 arguments 文本
         QTextCursor uiCursor;           // 流式 UI 占位光标
         QString reasoningPlaceholderId; // 思考占位块的唯一 ID
         QString contentPlaceholderId;   // 正文占位块的唯一 ID

@@ -178,6 +178,10 @@ struct MessageLogContext {
     // 真正发 HTTP 的那几个函数，最后交给 addmsglog（**唯一的登记点**）。
     // ⚠ 只用拷贝传递（ctxNoCb / ctxT / lambda 捕获都是拷贝）→ 值会一路跟着走，不用额外参数。
     int recallSec = 0;
+    // 是否被动回复：入参 msgid 非空 = 在回某条消息；空 = 主动消息（主动推送 / 定时播报 / 进群欢迎）。
+    // 主动消息**不参与自动撤回** —— 那种消息撤了自己就没了，没人会指望它消失。
+    // 默认 true：老路径 / 漏设置的地方行为不变（照旧按 recallSec 撤）。
+    bool isReply = true;
     // 发送耗时账本（addmsglog 收尾时把统计拼进 pname 方括号）。用 shared_ptr：异步回调和账本
     // 得一起活着，ctx 被拷进 PostAsync 的 lambda 后原 lambda 早就没了。
     std::shared_ptr<MsgTimeStat> tstat;
@@ -516,8 +520,11 @@ private:
     // recallSec：发送后 N 秒自动撤回（0 = 不撤）。**自动撤回的唯一登记点就在这里** ——
     //   所有发送路径最后都要过 addmsglog，发送函数只负责把这个秒数带进来，不用自己判断。
     //   回执里没有 "id"（没真发出去）时自然不登记。
+    // isReply：这次是不是被动回复（入参 msgid 非空）。主动消息传 false → **不登记撤回**
+    //   （连插件显式传的 recallSec 也不撤：主动消息撤掉等于自己删自己的播报）。
     void addmsglog(const QString &response, int index, QString pname, const QString &text, qint64 now_us, int type, const QString &openid,
-                   std::shared_ptr<MsgTimeStat> tstat = nullptr, bool recordErr = true, int recallSec = 0);
+                   std::shared_ptr<MsgTimeStat> tstat = nullptr, bool recordErr = true, int recallSec = 0,
+                   bool isReply = true);
     void bianl(int type, int log, QString &text, QJsonValue &keyboard, QJsonArray &prompt_keyboard, const QString &openid, QString &mb);
     // WebSocket 协议
     void sendIdentify();
