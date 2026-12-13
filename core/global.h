@@ -57,6 +57,8 @@
 #include "lmdbkv.h"
 #include "memkv.h"
 #include <QPointer>
+#include <functional>        // g_aiQqRouter（AI 工作台 QQ 对话模式的路由回调）
+#include <atomic>            // g_aiQqOwning（工作台是否接管私聊，botnomsg 只读）
 
 #include "set.h"
 #include "websocketserver.h"
@@ -203,6 +205,22 @@ extern QHash<int, QQBotClient*> m_botClients;
 extern QHash<int, BotDB*> g_botdb;
 extern QHash<int, CardWidget*> g_CW;
 extern QString g_sandboxuuid;
+
+// ── AI 工作台「QQ 对话模式」路由 ──────────────────────────────────────
+// ui/appwindow.cpp 在设置里填了 appid + openid 并打开开关时，把回调挂到这里。
+// Messages()（core/global.cpp）在**内置指令之前**先问它一句：返回 true = 这条消息
+// 归工作台处理，调用方直接 return —— 内置指令 / 关键词 / 插件 / AI 兜底全都不碰。
+// 参数：appid、事件类型（私聊=2）、user(union_openid)、sendId(私聊可直接发送的目标)、正文、msgid。
+// 空 = 没有工作台接管（默认）。回调内部自己判 appid/openid/对话模式，不匹配就 return false。
+extern std::function<bool(int appid, int type, const QString &user,
+                          const QString &sendId, const QString &text,
+                          const QString &msgid)> g_aiQqRouter;
+
+// 工作台是否正在接管私聊（开关打开 + appid/openid 都填了）。AppWindow 负责写，别人只读。
+// botnomsg 用它兜住「未命中兜底」：工作台接管后私聊里的一句普通聊天本来就不该被算成
+// 「没听懂指令」，更不能在 5 秒后补一句「找不到指令」—— 这是那句提示唯一还剩的漏口。
+extern std::atomic_bool g_aiQqOwning;
+
 extern bool 强制审核昵称;
 extern double totalMemMB;
 extern qint64 g_totalRuntime;

@@ -22,6 +22,7 @@
 
 class FlowLayout;
 class QSplitter;
+class QLineEdit;        // 左栏 QQ 转发的 appid / openid 输入框（成员是指针，前向声明够）
 
 
 class PythonHighlighter : public QSyntaxHighlighter
@@ -190,7 +191,8 @@ private:
     QJsonArray m_fun;
     QLabel *pathLabel = nullptr;
     QString m_dir;
-    QCheckBox *nosh = nullptr;
+    QCheckBox *nosh = nullptr;      // 不审核（ai_confirm_mode = off）
+    QCheckBox *autosh = nullptr;    // 自动审核（ai_confirm_mode = auto，只放行安全的）
     QJsonObject sxw;
     int model_index=0;
     bool m_run=false;
@@ -225,6 +227,44 @@ private:
     QString      m_saveSign;                // 上次落盘时的内容签名
     bool         m_savingNow = false;       // 防重入
     void saveSessionNow();                  // 立刻落盘（收尾 / 退出时用）
+
+    // ── QQ 转发：把工作台搬到手机 QQ 私聊里用 ──────────────────────────
+    // 设置项（g_config）：ai_qq_forward 开关 / ai_qq_appid 机器人号 / ai_qq_openid 对方 id /
+    //                    ai_qq_mode 对话模式（用户在 QQ 里发「切换对话模式」开或关，重启保留）。
+    // 绑定：谁打开这个开关，谁就接管（全局唯一，后开的顶掉先开的）；关掉或关窗就交还。
+    // 收取：私聊 + appid 对 + id 对 + 对话模式开着 → 这条消息整条交给工作台，
+    //       不走内置指令 / 插件（钩子在 core/global.cpp 的 Messages 里）。
+    // 回发：只有「这一串请求是 QQ 发起」时才发（m_qqFromQq），UI 里发的回复不上 QQ。
+    QCheckBox   *qqChk = nullptr;           // 「转发到 QQ」
+    QLineEdit   *qqAppidEdit = nullptr;     // 机器人号
+    QLineEdit   *qqOpenidEdit = nullptr;    // 对方 openid
+    QLabel      *qqStateLabel = nullptr;    // 状态小字：对话模式开/关、目标 id
+    int          m_qqAppid = 0;             // 绑定的机器人号（打开开关时落定）
+    QString      m_qqOpenid;                // 绑定的用户（union_openid 或私聊 author.id，任一都认）
+    QString      m_qqSendId;                // 可发送目标（私聊 ev.groupId），收到消息时刷新
+    bool         m_qqFromQq = false;        // 这一串请求是 QQ 发起的 → 回复要发回 QQ
+    bool         m_qqQueued = false;        // 排着队的那条来自 QQ
+    // QQ 那边没有人在电脑前点「确定」，所以它调 openSession 时不弹框：
+    // 置位后出问题只把原因写进 m_qqNoDialogErr，由调用方发回 QQ。
+    bool         m_qqNoDialog = false;
+    QString      m_qqNoDialogErr;
+    QStringList  m_qqTools;                 // 本轮工具摘要（"✏ 改 ui.py +18 −15"）
+    QStringList  m_qqImages;                // 本轮画成功的图（要发回 QQ）
+    void qqBindRouter();                                        // 按设置把自己挂到 g_aiQqRouter
+    void qqUpdateState();                                       // 刷新左栏那行状态文字
+    void qqSendText(const QString &text, bool split = true);    // 发一条（长了自动按行分段）
+    // 分两段发：qqFlushSay 在**执行工具之前**（否则画图几十秒，思考/正文拖到画完才到）；
+    // qqFlushTools 在工具跑完之后（摘要要等 diff/图片出来）。
+    void qqFlushSay(const QString &reason, const QString &content);    // 思考 + 正文
+    void qqFlushTools();                                              // 工具摘要 + 画好的图
+    void qqFlushTurn(const QString &reason, const QString &content);   // = Say + Tools（无工具的收尾轮）
+    bool qqOnIncoming(int appid, int type, const QString &user,
+                      const QString &sendId, const QString &text);     // 收到 QQ 消息（线程安全）
+    // 审核（要执行命令前的确认框）转到 QQ：只有 QQ 发起的任务才接管，返回 true = 已处理
+    bool qqAskForCommand(const QString &title, const QString &body, bool *ok);
+    // 下面两个是 QQ 指令用的「不弹框」版本：onNewSession / openFolder 共用同一段核心逻辑
+    bool newPluginNamed(const QString &name, QString *err = nullptr);
+    bool switchDirTo(const QString &nameOrPath, QString *err = nullptr);
     QWidget     *m_streamHost = nullptr;    // 事件流宿主（放在 m_scroll 里）
     QVBoxLayout *m_streamLayout = nullptr;  // 事件流的垂直布局
     QWidget     *m_chipRow = nullptr;       // 当前这一行 chip 容器（自动换行）
@@ -301,6 +341,10 @@ private:
         QNetworkReply *reply = nullptr;
         QByteArray buffer;
         QString accumulatedReasoning;   // 累积的思考文本
+        // 整轮（含多个工具轮）的思考原文。accumulatedReasoning 会在「正文开始」和
+        // 「开始调工具」这两处被清掉（那是给流式 UI 收尾用的），所以 QQ 转发不能读它
+        // —— 否则正文一开头思考就没了，QQ 上永远看不到「🧠 思考」。
+        QString allReasoning;
         QString accumulatedContent;     // 累积的正文文本
         QMap<int, QJsonObject> toolCallsMap; // index -> tool call 对象（**不含 arguments**）
         // 工具参数单独按字符串攒。以前每来一个增量就把整个 QJsonObject 拆开、改 arguments、

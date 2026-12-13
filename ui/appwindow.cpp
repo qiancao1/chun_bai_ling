@@ -14,6 +14,7 @@
 #include <QDateTime>
 #include <QCryptographicHash>
 #include <QMutex>
+#include <QWaitCondition>
 #include <QEventLoop>
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -37,6 +38,7 @@
 #include <QPainter>
 #include <QScreen>
 #include <future>
+#include <algorithm>   // std::reverse（备份版本列表最新的排最上面）
 #include <chrono>
 #include <qjsondocument.h>
 #include <qjsonobject.h>
@@ -69,6 +71,27 @@
 #  include <windows.h>          // 覆盖文件时降级用 CopyFileW（见 replaceFileByTemp）
 #endif
 bool g_不审核=false;
+
+// 命令确认的三档（存在 g_config["ai_confirm_mode"]：ask / auto / off）
+//   ask  = 每次都问（电脑弹窗；QQ 发起的任务转手机）
+//   auto = 自动审核：规则判「不危险」直接放行，危险命令照旧问人（不额外调 AI，快且不花钱）
+//   off  = 不审核，全放行（g_不审核）
+// 两个 bool 是给 confirmCommandExecution 用的（那是全局函数，读不到 AppWindow 成员）。
+bool g_自动审核=false;
+
+// ── QQ 转发的「接管者」──────────────────────────────────────────────────
+// 同一时刻只让一个工作台窗口接管 QQ 消息（设置里配 appid+openid 的那个）；
+// 后开开关的顶掉先开的。用 QPointer：窗口销毁时自动变空，钩子那条线程
+// 不会拿着一个已经没了的 QWidget 去 invokeMethod。
+static QPointer<AppWindow> g_qqOwner;
+
+// ── 「要你拍板」的请求（审核弹窗）转 QQ ─────────────────────────────────
+// 目前只有一处：AI 要 exec_cmd / run_python 时的确认框（confirmCommandExecution）。
+// 手机上看不到那个弹窗，所以 QQ 发起的任务里改由 AppWindow 装这个钩子接管：
+// 把要执行的内容发到 QQ、等人回「同意 / 拒绝」，期间那个工具线程就卡在等待里
+// （用户明确说过卡住线程没关系；GUI 线程用局部事件循环等，界面照常能转、网络照常收发）。
+// 返回 true = 钩子处理了（*ok 是结论）；false = 不归我管，走原来的弹窗。
+std::function<bool(const QString &title, const QString &body, bool *ok)> g_aiAskUser;
 
 QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
 =======重要提示
@@ -930,6 +953,14 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
     QString text = chipTextFor(name, args);
     if (!diffStat.isEmpty()) text += QStringLiteral("  ") + diffStat;
 
+    // QQ 转发：把「调了什么」攒起来，轮末合并成一条发出去。
+    // 工具**返回的内容不发**（用户明确不要，几千字刷屏没意义）；只有画图成功才把图带走。
+    if (m_qqFromQq) {
+        m_qqTools << text;
+        if (name == QLatin1String("draw_image") && !chipImages.isEmpty())
+            m_qqImages << chipImages;
+    }
+
     QPushButton *chip = new QPushButton(text, m_chipRow);
     chip->setObjectName(bad ? QStringLiteral("chipBad") : QStringLiteral("chip"));
     chip->setCursor(Qt::PointingHandCursor);
@@ -1389,9 +1420,12 @@ static void backupScan(const QString &dir, QStringList *rels, QVector<qint64> *s
     }
 }
 
-static QJsonObject backupReadManifest(const QString &verDir)
+// 读一版的清单。参数是 versions/*.json；传目录也认（老结构兼容，读目录里的 manifest.json）
+static QJsonObject backupReadManifest(const QString &verFile)
 {
-    QFile f(verDir + QStringLiteral("/manifest.json"));
+    QString path = verFile;
+    if (QFileInfo(path).isDir()) path += QStringLiteral("/manifest.json");
+    QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return QJsonObject();
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
     f.close();
@@ -1419,22 +1453,110 @@ static QString backupObjPath(const QString &root, const QString &hash)
     return root + QStringLiteral("/objects/") + hash.left(2) + QLatin1Char('/') + hash;
 }
 
-// 这一版里某个文件的实际来源：新格式去对象池取，老格式（无 h）还在版本目录里
-static QString backupFileSrc(const QString &verDir, const QString &hash, const QString &rel)
+// 一版里某个文件的实际内容：去对象池按哈希取（对象名就是内容哈希，天然不冲突）。
+// 老格式（清单里没有 h、实体在版本目录里）由 backupMigrate 一次性搬进对象池，这里不再兜。
+static QString backupFileSrc(const QString &root, const QString &hash)
 {
-    if (hash.isEmpty()) return verDir + QLatin1Char('/') + rel;
-    return backupObjPath(QFileInfo(verDir).absolutePath(), hash);
+    if (hash.isEmpty()) return QString();
+    return backupObjPath(root, hash);
 }
 
-// 版本目录列表（目录名就是时间戳）—— 必须把对象池 objects 排掉，
-// 否则它会被当成"最新一版"，自动备份的「内容没变就不存」永远判不中。
-static QStringList backupVersionDirs(const QString &root)
+// 版本清单放在 <root>/versions/<时间戳>.json —— **一版一个 json**。
+// 目录层面只有两个子目录：objects（全部内容，一份只存一次）+ versions（全部清单）。
+static QString backupVersionsDir(const QString &root)
+{
+    return root + QStringLiteral("/versions");
+}
+
+// 版本清单文件列表（升序 = 时间序）
+static QStringList backupVersionFiles(const QString &root)
 {
     QStringList out;
-    const QStringList ds = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
-    for (const QString &d : ds)
-        if (d != QLatin1String("objects")) out << d;
+    const QDir vd(backupVersionsDir(root));
+    const QStringList names = vd.entryList(QStringList() << QStringLiteral("*.json"),
+                                           QDir::Files, QDir::Name);
+    for (const QString &n : names) out << vd.filePath(n);
     return out;
+}
+
+// 老结构迁移（只会真干活一次）：
+//   <root>/<时间戳>/ 里要么是「整份拷贝 + manifest.json」（改造前，图片每版都存一份），
+//   要么只有一份 manifest.json（上一代）。
+// 两种都收成 versions/<时间戳>.json；目录里的实际文件按内容哈希搬进 objects（已有就跳过），
+// 写成功才删目录 —— 半路出错就原地留着，下次再试，绝不先删后拷。
+static void backupMigrate(const QString &root)
+{
+    if (!QDir(root).exists()) return;
+
+    const QString verRoot = backupVersionsDir(root);
+    const QStringList dirs = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+    for (const QString &d : dirs) {
+        if (d == QLatin1String("objects") || d == QLatin1String("versions")) continue;
+
+        const QString dir = root + QLatin1Char('/') + d;
+        QJsonObject o = backupReadManifest(dir);
+        if (o.isEmpty()) continue;               // 不认识的目录原样留着，不瞎删
+
+        bool fatal = false;
+        QJsonArray out;
+        const QJsonArray files = o.value(QStringLiteral("files")).toArray();
+        for (const QJsonValue &fv : files) {
+            QJsonObject fo = fv.toObject();
+            const QString rel = fo.value(QStringLiteral("p")).toString();
+            if (rel.isEmpty()) continue;
+
+            QString h = fo.value(QStringLiteral("h")).toString();
+            if (h.isEmpty()) {
+                // 老格式：实体就在版本目录里，算一次哈希搬进对象池
+                const QString src = dir + QLatin1Char('/') + rel;
+                if (!QFileInfo::exists(src)) { fatal = true; break; }   // 缺文件 → 这版先别动
+                h = backupHashFile(src);
+                if (h.isEmpty()) { fatal = true; break; }
+
+                const QString obj = backupObjPath(root, h);
+                if (!QFileInfo::exists(obj)) {
+                    QDir().mkpath(QFileInfo(obj).absolutePath());
+                    const QString tmp = obj + QStringLiteral(".part");
+                    QFile::remove(tmp);
+                    if (!QFile::copy(src, tmp)
+                        || (!QFile::rename(tmp, obj) && !QFileInfo::exists(obj))) {
+                        QFile::remove(tmp);
+                        fatal = true;
+                        break;
+                    }
+                    QFile::remove(tmp);
+                }
+                fo[QStringLiteral("h")] = h;
+            }
+            out.append(fo);
+        }
+        if (fatal) continue;
+
+        o[QStringLiteral("files")] = out;
+        QDir().mkpath(verRoot);
+        const QString target = verRoot + QLatin1Char('/') + d + QStringLiteral(".json");
+        W_file(target, QJsonDocument(o).toJson(QJsonDocument::Indented));
+        if (!QFileInfo::exists(target)) continue;    // 清单没写成功就别删原件
+
+        // 删之前再核一遍：目录里要是有清单没列到的文件（老快照不完整 / 混进别的东西），
+        // 这份就别动，宁可留一份冗余，也不能把用户的代码删掉。
+        QSet<QString> listed;
+        for (const QJsonValue &fv : std::as_const(out))
+            listed.insert(fv.toObject().value(QStringLiteral("p")).toString());
+        bool extra = false;
+        QDirIterator chk(dir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+        while (chk.hasNext()) {
+            const QString p = chk.next();
+            const QString r = QDir(dir).relativeFilePath(p).replace(QLatin1Char('\\'), QLatin1Char('/'));
+            if (r == QLatin1String("manifest.json")) continue;
+            if (listed.contains(r)) continue;
+            if (backupSkipRel(r, chk.fileInfo().size())) continue;
+            extra = true;
+            break;
+        }
+        if (extra) continue;
+        QDir(dir).removeRecursively();
+    }
 }
 
 static QString backupSizeText(qint64 n)
@@ -1482,22 +1604,25 @@ void AppWindow::makeBackup(const QString &reason, bool autoSnap)
 
     const QString root = backupsRoot(m_dir);
     if (!QDir().mkpath(root)) return;
+    QDir().mkpath(backupVersionsDir(root));
+    // 老结构（每版一个目录、里面整份拷贝）先收进新结构，之后目录里只会有 objects + versions
+    backupMigrate(root);
 
     const QString sig = backupSigOf(m_dir);
 
-    // 已有版本（目录名就是时间戳，字典序 = 时间序；objects 不算版本）
-    QStringList vers = backupVersionDirs(root);
+    // 已有版本（versions/*.json，文件名就是时间戳，字典序 = 时间序）
+    QStringList vers = backupVersionFiles(root);
     if (!vers.isEmpty()) {
         // 自动备份：和最新一版内容一模一样就不建，免得每轮闲聊都刷一条
-        const QJsonObject last = backupReadManifest(root + QLatin1Char('/') + vers.last());
+        const QJsonObject last = backupReadManifest(vers.last());
         if (autoSnap && last.value(QStringLiteral("sig")).toString() == sig) return;
     }
 
     const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-    QString verDir = root + QLatin1Char('/') + stamp;
-    for (int n = 2; QDir(verDir).exists(); ++n)            // 同一秒存两次
-        verDir = root + QLatin1Char('/') + stamp + QStringLiteral("-%1").arg(n);
-    if (!QDir().mkpath(verDir)) return;
+    QString verFile = backupVersionsDir(root) + QLatin1Char('/') + stamp + QStringLiteral(".json");
+    for (int n = 2; QFileInfo::exists(verFile); ++n)       // 同一秒存两次
+        verFile = backupVersionsDir(root) + QLatin1Char('/') + stamp
+                + QStringLiteral("-%1.json").arg(n);
 
     QStringList rels;
     QVector<qint64> sizes;
@@ -1511,7 +1636,7 @@ void AppWindow::makeBackup(const QString &reason, bool autoSnap)
     // 免得每轮对话结束都把几十 MB 的图片从头读一遍算 SHA1。
     QHash<QString, QPair<qint64, QString>> prevH;      // rel -> (mtimeMs, hash)
     if (!vers.isEmpty()) {
-        const QJsonArray pfs = backupReadManifest(root + QLatin1Char('/') + vers.last())
+        const QJsonArray pfs = backupReadManifest(vers.last())
                                    .value(QStringLiteral("files")).toArray();
         for (const QJsonValue &fv : pfs) {
             const QJsonObject fo = fv.toObject();
@@ -1569,24 +1694,20 @@ void AppWindow::makeBackup(const QString &reason, bool autoSnap)
     man[QStringLiteral("bytes")]  = total;
     man[QStringLiteral("files")]  = files;
     if (!failed.isEmpty()) man[QStringLiteral("failed")] = failed;
-    W_file(verDir + QStringLiteral("/manifest.json"),
-           QJsonDocument(man).toJson(QJsonDocument::Indented));
+    W_file(verFile, QJsonDocument(man).toJson(QJsonDocument::Indented));
 
-    // 留最近 20 版，再多删最旧的（连目录一起）
+    // 留最近 20 版，再多删最旧的（只删 json；它的对象由下面的 GC 收）
     const int kKeep = 20;
-    vers = backupVersionDirs(root);
-    while (vers.size() > kKeep) {
-        const QString old = vers.takeFirst();
-        QDir(root + QLatin1Char('/') + old).removeRecursively();
-    }
+    vers = backupVersionFiles(root);
+    while (vers.size() > kKeep)
+        QFile::remove(vers.takeFirst());
 
-    // 对象池 GC：删掉已经没有任何版本引用的对象（否则删旧版只删了清单，实体还占着盘）。
-    // 老格式版本（整份拷贝、无 h）不参与，它们的实体在版本目录里，跟着 removeRecursively 一起走。
+    // 对象池 GC：删掉已经没有任何版本引用的对象（否则删旧版只删了清单，实体还占着盘）
     {
         QSet<QString> used;
-        const QStringList allVers = backupVersionDirs(root);
+        const QStringList allVers = backupVersionFiles(root);
         for (const QString &d : allVers) {
-            const QJsonArray fs = backupReadManifest(root + QLatin1Char('/') + d)
+            const QJsonArray fs = backupReadManifest(d)
                                       .value(QStringLiteral("files")).toArray();
             for (const QJsonValue &fv : fs) {
                 const QString h = fv.toObject().value(QStringLiteral("h")).toString();
@@ -1601,13 +1722,14 @@ void AppWindow::makeBackup(const QString &reason, bool autoSnap)
     }
 }
 
-// 把某个版本覆盖回插件目录。deleteExtra=true 时，快照里没有的文件也删掉。
-static bool backupRestore(const QString &targetDir, const QString &verDir,
+// 把某个版本覆盖回插件目录：按清单里的 h 去对象池取内容，写到 rel 那个路径。
+// deleteExtra=true 时，快照里没有的文件也删掉。
+static bool backupRestore(const QString &root, const QString &targetDir, const QString &verFile,
                           bool deleteExtra, QString *err, int *restored)
 {
-    const QJsonObject m = backupReadManifest(verDir);
+    const QJsonObject m = backupReadManifest(verFile);
     if (m.isEmpty()) {
-        if (err) *err = QStringLiteral("这一版的 manifest.json 读不了");
+        if (err) *err = QStringLiteral("这一版的清单（json）读不了");
         return false;
     }
 
@@ -1621,8 +1743,8 @@ static bool backupRestore(const QString &targetDir, const QString &verDir,
         if (rel.isEmpty()) continue;
         wanted.insert(rel);
 
-        // 新格式从对象池取内容（h = 内容哈希），老格式还在版本目录里
-        const QString src = backupFileSrc(verDir, fo.value(QStringLiteral("h")).toString(), rel);
+        // 清单里的 h = 内容哈希 → 对象池里那份就是原文，写到 rel 这个路径
+        const QString src = backupFileSrc(root, fo.value(QStringLiteral("h")).toString());
         const QString dst = QDir(targetDir).filePath(rel);
         if (!QFileInfo::exists(src)) { failed << rel; continue; }
 
@@ -1661,6 +1783,9 @@ void AppWindow::showBackupDialog()
 
     const QString root = backupsRoot(m_dir);
     QDir().mkpath(root);
+    // 打开面板就把老结构（每版一个目录）收成 versions/*.json，否则列表里看不到历史
+    QDir().mkpath(backupVersionsDir(root));
+    backupMigrate(root);
 
     QDialog dlg(this);
     dlg.setWindowTitle(QStringLiteral("代码备份 · %1")
@@ -1673,7 +1798,8 @@ void AppWindow::showBackupDialog()
 
     QLabel *tip = new QLabel(QStringLiteral(
         "每轮对话结束自动存一版（内容没变就不存）。备份放在 data/ai_backups，插件目录里不会多出文件。\n"
-        "同一份内容只存一次（按 SHA1 去重），所以图片/字体/资源不会每版重复拷贝，每版实际只多一个清单。\n"
+        "结构：objects/ 放全部内容（同一份文件只存一次，图片/字体/资源不会每版重复拷贝）；\n"
+        "versions/ 每版一个 json，里面只记「哪个文件用哪份内容」。回滚就是照这份 json 从 objects 取回来。\n"
         "回滚前会先把当前状态再存一版，所以不会丢东西。"), &dlg);
     tip->setStyleSheet(QStringLiteral("color:#8A8172;"));
     v->addWidget(tip);
@@ -1710,15 +1836,15 @@ void AppWindow::showBackupDialog()
     btns->addWidget(closeBtn);
     v->addLayout(btns);
 
-    // 选中版本的目录（空 = 没选）
+    // 选中版本的 json（空 = 没选）
     auto curVer = [list]() -> QString {
         auto *it = list->currentItem();
         return it ? it->data(Qt::UserRole).toString() : QString();
     };
 
     // 右侧：这版的文件清单
-    auto showManifest = [view](const QString &verDir) {
-        const QJsonObject m = backupReadManifest(verDir);
+    auto showManifest = [view](const QString &verFile) {
+        const QJsonObject m = backupReadManifest(verFile);
         if (m.isEmpty()) { view->setHtml(QStringLiteral("<p>这一版读不出来。</p>")); return; }
 
         QString html = QStringLiteral("<div style='font-size:10pt;'>");
@@ -1743,16 +1869,14 @@ void AppWindow::showBackupDialog()
         view->setHtml(html);
     };
 
-    // 重建版本列表
+    // 重建版本列表（versions/*.json，文件名 = 时间戳）
     auto reload = [&]() {
         const QString keep = curVer();
         list->clear();
-        QStringList vers = QDir(root).entryList(QDir::Dirs | QDir::NoDotAndDotDot,
-                                                QDir::Name | QDir::Reversed);
-        vers.removeAll(QStringLiteral("objects"));          // 对象池不是版本
-        for (const QString &d : vers) {
-            const QString vd = root + QLatin1Char('/') + d;
-            const QJsonObject m = backupReadManifest(vd);
+        QStringList vers = backupVersionFiles(root);
+        std::reverse(vers.begin(), vers.end());             // 最新的排最上面
+        for (const QString &vf : vers) {
+            const QJsonObject m = backupReadManifest(vf);
             if (m.isEmpty()) continue;
 
             const QString t = m.value(QStringLiteral("time")).toString();
@@ -1765,10 +1889,10 @@ void AppWindow::showBackupDialog()
                                                                   : QStringLiteral("手动"),
                          QString::number(n)),
                 list);
-            it->setData(Qt::UserRole, vd);
+            it->setData(Qt::UserRole, vf);
             it->setToolTip(QStringLiteral("%1\n%2")
                                .arg(t, m.value(QStringLiteral("reason")).toString()));
-            if (vd == keep) list->setCurrentItem(it);
+            if (vf == keep) list->setCurrentItem(it);
         }
         if (!list->currentItem() && list->count() > 0) list->setCurrentRow(0);
         if (list->count() == 0) {
@@ -1814,8 +1938,8 @@ void AppWindow::showBackupDialog()
             if (rel.isEmpty()) continue;
             inSnap.insert(rel);
 
-            // 内容在对象池里（新格式）或版本目录里（老格式）
-            const QString snap = backupFileSrc(vd, fo.value(QStringLiteral("h")).toString(), rel);
+            // 内容在对象池里（按清单里的 h 取）
+            const QString snap = backupFileSrc(root, fo.value(QStringLiteral("h")).toString());
             const QString cur  = QDir(m_dir).filePath(rel);
 
             if (!QFileInfo::exists(cur)) {
@@ -1896,13 +2020,13 @@ void AppWindow::showBackupDialog()
 
         QString err;
         int restored = 0;
-        if (backupRestore(m_dir, vd, delExtra->isChecked(), &err, &restored)) {
+        if (backupRestore(root, m_dir, vd, delExtra->isChecked(), &err, &restored)) {
             reload();
             QMessageBox::information(&dlg, QStringLiteral("回滚完成"),
                                      QStringLiteral("已写回 %1 个文件。").arg(restored));
             addTextEvent(MessageType::AI,
                          QStringLiteral("代码已回滚到 %1（写回 %2 个文件）")
-                             .arg(QFileInfo(vd).fileName()).arg(restored));
+                             .arg(QFileInfo(vd).completeBaseName()).arg(restored));
         } else {
             QMessageBox::warning(&dlg, QStringLiteral("回滚没完全成功"), err);
         }
@@ -2524,10 +2648,52 @@ bool confirmCommandExecutionGui(const QString &model,const QString &cmd, QWidget
     // ----- 执行并返回 -----
     return dialog.exec() == QDialog::Accepted;
 }
+// 「自动审核」用的危险命令判定：纯规则、零成本，不额外调 AI（那要多等几十秒还花钱）。
+// 只放行「看一眼就知道在干什么」的；下面这些宁可多问一句 ——
+// 删（rm / del / rd / rmtree）、格盘分区、关机、改注册表/系统目录、
+// 强推强清（git reset --hard / clean -f / push --force）、下载即执行（curl|sh）、fork 炸弹。
+static bool isDangerousCommand(const QString &cmd)
+{
+    const QString s = cmd.toLower();
+    static const QStringList pats = {
+        QStringLiteral("rm -rf"), QStringLiteral("rm -r"), QStringLiteral("rm -f"),
+        QStringLiteral("rmdir /s"), QStringLiteral("rd /s"),
+        QStringLiteral("del /s"), QStringLiteral("del /f"), QStringLiteral("del /q"),
+        QStringLiteral("format "), QStringLiteral("mkfs"), QStringLiteral("diskpart"),
+        QStringLiteral("bcdedit"), QStringLiteral("shutdown"), QStringLiteral("reg delete"),
+        QStringLiteral("git reset --hard"), QStringLiteral("git clean -f"),
+        QStringLiteral("git push --force"), QStringLiteral("git push -f"),
+        QStringLiteral("taskkill"), QStringLiteral("cacls"), QStringLiteral("takeown"),
+        QStringLiteral("c:\\windows\\"), QStringLiteral("chmod -r 777 /"),
+        QStringLiteral("sudo rm"), QStringLiteral("rmtree"),
+        QStringLiteral("> /dev/sd"), QStringLiteral("curl | sh"), QStringLiteral("curl|sh"),
+        QStringLiteral("wget | sh"), QStringLiteral("wget|sh"), QStringLiteral(":(){")
+    };
+    for (const QString &p : pats)
+        if (s.contains(p)) return true;
+    // rm 后面带通配（rm *.log / rm *）：范围不可控，也算危险
+    static const QRegularExpression wild(QStringLiteral("\\brm\\b[^\\n]*[*?]"));
+    return wild.match(s).hasMatch();
+}
+
 bool confirmCommandExecution(const QString &model, const QString &cmd, QWidget *parent=nullptr) {
+
+    // 自动审核：规则说「不危险」就直接执行，省掉电脑弹窗 / 手机来回一趟。
+    // 危险命令照旧问人 —— 宁可多问一句，不做惊险动作。
+    if (g_自动审核 && !g_不审核 && !isDangerousCommand(cmd)) {
+        AppendEventLog(QStringLiteral("[自动审核] 放行：%1").arg(cmd.left(180)));
+        return true;
+    }
 
     if(!g_不审核)
     {
+        // 手机 QQ 发起的任务：弹窗在电脑上没人看得见 —— 转到 QQ 上问，等人回「同意/拒绝」。
+        // 钩子自己判断「这串请求是不是 QQ 发的」，不是就返回 false，照旧弹窗。
+        if (g_aiAskUser) {
+            bool asked = false;
+            if (g_aiAskUser(QStringLiteral("执行命令"), cmd, &asked)) return asked;
+        }
+
         if (QThread::currentThread() == QCoreApplication::instance()->thread()) {
             return confirmCommandExecutionGui(model, cmd, parent);
         } else {
@@ -2651,9 +2817,23 @@ AppWindow::AppWindow(const QString &path,QWidget *parent) : QWidget(parent), m_d
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this]() {
         if (!m_dir.isEmpty()) saveSessionNow();
     });
+
+    // QQ 转发：配置里开关还开着就继续接管（重启后不用再点一次）
+    qqBindRouter();
 }
 
-AppWindow::~AppWindow() {}
+AppWindow::~AppWindow()
+{
+    // 关窗就把接管权交还，否则消息还会往一个正在消失的窗口上投
+    if (g_qqOwner == this) {
+        g_qqOwner = nullptr;
+        g_aiQqOwning.store(false, std::memory_order_relaxed);
+    }
+    if (g_qqOwner.isNull()) {
+        g_aiQqRouter = nullptr;
+        g_aiQqOwning.store(false, std::memory_order_relaxed);
+    }
+}
 
 // ─────────────────────────────────────────────────────────────
 //  外观：暖色、白卡片、圆角标签。所有选择器都带 objectName，
@@ -2899,6 +3079,161 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     crow->addWidget(cval);
     v->addLayout(crow);
 
+    // ── QQ 转发：把工作台搬到手机 QQ 私聊里用 ──
+    // 填 appid + openid 后，在手机上发「切换对话模式」，之后每句话都直接交给这个工作台。
+    // 回复只发「QQ 发起的那一轮」；UI 里自己打的字不回发 QQ（见 m_qqFromQq）。
+    // 左栏只有两百来像素宽，两行 appid / openid 摆在这儿会挤成一坨 → 收进「设置」弹窗。
+    // 这两个 QLineEdit 仍然存在（配置读写都靠它们），只是不显示在左栏上。
+    qqAppidEdit = new QLineEdit(left);
+    qqOpenidEdit = new QLineEdit(left);
+    qqAppidEdit->hide();
+    qqOpenidEdit->hide();
+
+    QHBoxLayout *qqRow = new QHBoxLayout;
+    qqRow->setSpacing(6);
+    qqRow->setContentsMargins(0, 0, 0, 0);
+
+    // 开关本体（「启用转发」）已经在设置弹窗里，左栏不再露勾选框：
+    // 两百来像素宽，一个勾选框 + 一行状态就占两行。现在收成一行 —— 左边状态小字、右边「设置」。
+    // qqChk 对象必须留着：配置读写、qqUpdateState 都靠 isChecked()，只是不显示。
+    qqChk = new QCheckBox(QStringLiteral("转发到 QQ"), left);
+    qqChk->setToolTip(QStringLiteral(
+        "把工作台搬到手机 QQ 私聊：点右边「设置」填机器人 appid 和你的 openid。\n"
+        "之后：你说的话全部当 AI 对话内容（不再当指令）；AI 的思考/工具/正文会发回 QQ。"));
+    qqChk->hide();
+
+    qqStateLabel = new QLabel(QString(), left);
+    qqStateLabel->setObjectName(QStringLiteral("aiMini"));
+    qqStateLabel->setWordWrap(false);
+    qqStateLabel->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    // 只吃剩余宽度：文字长了宁可裁掉，也别把右边的「设置」顶出栏外
+    qqStateLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    qqStateLabel->setMinimumWidth(0);
+    qqRow->addWidget(qqStateLabel, 1);
+
+    QPushButton *qqCfgBtn = new QPushButton(QStringLiteral("设置"), left);
+    qqCfgBtn->setObjectName(QStringLiteral("topBtn"));
+    qqCfgBtn->setCursor(Qt::PointingHandCursor);
+    qqCfgBtn->setFocusPolicy(Qt::NoFocus);
+    qqCfgBtn->setFixedHeight(24);
+    qqCfgBtn->setToolTip(QStringLiteral("机器人 appid / 你的 openid / 启用转发"));
+    qqRow->addWidget(qqCfgBtn, 0);
+    v->addLayout(qqRow);
+
+    // 初值：配置里存着的（含「上次开着的，重启后接着接管」）
+    qqChk->setChecked(g_config.value(QStringLiteral("ai_qq_forward")).toBool(false));
+    {
+        const int a = g_config.value(QStringLiteral("ai_qq_appid")).toInt(0);
+        if (a > 0) qqAppidEdit->setText(QString::number(a));
+        qqOpenidEdit->setText(g_config.value(QStringLiteral("ai_qq_openid")).toString().trimmed());
+    }
+
+    auto saveQqCfg = [this]() {
+        g_config[QStringLiteral("ai_qq_forward")] = qqChk->isChecked();
+        g_config[QStringLiteral("ai_qq_appid")] = qqAppidEdit->text().trimmed().toInt();
+        g_config[QStringLiteral("ai_qq_openid")] = qqOpenidEdit->text().trimmed();
+        // 关掉开关就把对话模式也撤了：不然下次一开开关，手机上还停在「每句话都进 AI」的状态
+        if (!qqChk->isChecked()) g_config[QStringLiteral("ai_qq_mode")] = false;
+        saveConfig();
+        qqBindRouter();
+    };
+    // 打开开关时在对话里说明一句（勾选框、弹窗保存都走这里，别两处各写一遍）
+    auto qqNotice = [this]() {
+        const int a = qqAppidEdit->text().trimmed().toInt();
+        const QString oid = qqOpenidEdit->text().trimmed();
+        if (a <= 0 || oid.isEmpty()) {
+            addTextEvent(MessageType::AI, QStringLiteral(
+                "QQ 转发已打开，但 appid / openid 还没填全，暂时不会接管消息。\n"
+                "点「设置」填好，再在手机 QQ 私聊机器人发「切换对话模式」就开始。"));
+            return;
+        }
+        addTextEvent(MessageType::AI, QStringLiteral(
+            "QQ 转发已开启（%1）。\n现在去手机 QQ 私聊机器人发「切换对话模式」，之后说话就会交给这里处理。")
+            .arg(oid.left(10)));
+        if (!m_botClients.contains(a))
+            addTextEvent(MessageType::AI, QStringLiteral(
+                "⚠ 机器人 %1 现在没在线：收得到 QQ 消息，但回复发不出去 —— 先去账号页把这个号登录上。")
+                .arg(a));
+    };
+
+    connect(qqChk, &QCheckBox::toggled, this, [this, saveQqCfg, qqNotice](bool on) {
+        Q_UNUSED(on);
+        saveQqCfg();
+        if (qqChk->isChecked()) qqNotice();
+    });
+
+    // 设置弹窗：appid / openid / 启用开关都在这儿，改完点保存才落配置
+    connect(qqCfgBtn, &QPushButton::clicked, this, [this, saveQqCfg, qqNotice]() {
+        QDialog dlg(this);
+        dlg.setWindowTitle(QStringLiteral("转发到 QQ（私聊）"));
+        dlg.setMinimumWidth(440);
+        QVBoxLayout *dv = new QVBoxLayout(&dlg);
+        dv->setSpacing(10);
+
+        QLabel *tip = new QLabel(QStringLiteral(
+            "填好机器人 appid 和你的 openid，打开开关，再在手机 QQ 私聊机器人发「切换对话模式」。\n"
+            "之后你说的每句话都当 AI 对话内容（不再当指令），AI 的思考 / 工具 / 正文会发回 QQ。\n"
+            "⚠ 私聊主动消息需要在机器人资料卡里把「主动消息」打开，否则 QQ 侧拒收。\n"
+            "同一时刻只有一个工作台能接管（后开的顶掉先开的）。"), &dlg);
+        tip->setWordWrap(true);
+        tip->setObjectName(QStringLiteral("aiMini"));
+        dv->addWidget(tip);
+
+        auto cfgRow = [&dlg, dv](const QString &label, const QString &ph,
+                                 const QString &val) -> QLineEdit * {
+            QHBoxLayout *row = new QHBoxLayout;
+            row->setSpacing(8);
+            QLabel *lab = new QLabel(label, &dlg);
+            lab->setObjectName(QStringLiteral("aiMini"));
+            lab->setFixedWidth(80);
+            // ⚠ 本文件里 QLineEdit 被宏换成了 PlaceholderLineEdit（只有 (parent) 一个构造），
+            //    所以不能写 new QLineEdit(文本, parent)，要建完再 setText
+            QLineEdit *e = new QLineEdit(&dlg);
+            e->setText(val);
+            e->setPlaceholderText(ph);
+            e->setMinimumHeight(28);
+            row->addWidget(lab);
+            row->addWidget(e, 1);
+            dv->addLayout(row);
+            return e;
+        };
+        QLineEdit *aEdit = cfgRow(QStringLiteral("机器人 appid"),
+                                  QStringLiteral("机器人号（纯数字）"), qqAppidEdit->text());
+        QLineEdit *oEdit = cfgRow(QStringLiteral("你的 openid"),
+                                  QStringLiteral("QQ 私聊对方的 openid"), qqOpenidEdit->text());
+
+        QCheckBox *onChk = new QCheckBox(QStringLiteral("启用转发"), &dlg);
+        onChk->setChecked(qqChk->isChecked());
+        dv->addWidget(onChk);
+
+        // 命令审核方式不在这里配：右栏输入框下面「自动审核 / 不审核」两个勾选框就是，
+        // 这里再放一份只会让人以为两处各管一半。
+
+        QHBoxLayout *bh = new QHBoxLayout;
+        bh->addStretch(1);
+        QPushButton *cancelBtn = new QPushButton(QStringLiteral("取消"), &dlg);
+        QPushButton *okBtn = new QPushButton(QStringLiteral("保存"), &dlg);
+        okBtn->setDefault(true);
+        bh->addWidget(cancelBtn);
+        bh->addWidget(okBtn);
+        dv->addLayout(bh);
+        connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+        connect(okBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+
+        if (dlg.exec() != QDialog::Accepted) return;
+
+        qqAppidEdit->setText(aEdit->text().trimmed());
+        qqOpenidEdit->setText(oEdit->text().trimmed());
+        {
+            // 屏蔽 toggled，避免它自己 save 一遍后又和下面重复提示
+            const QSignalBlocker blocker(qqChk);
+            qqChk->setChecked(onChk->isChecked());
+        }
+        saveQqCfg();
+        if (qqChk->isChecked()) qqNotice();
+        else addTextEvent(MessageType::AI, QStringLiteral("QQ 转发已关闭。"));
+    });
+
     splitter->addWidget(left);
 }
 
@@ -3124,9 +3459,43 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     pathLabel->setMinimumWidth(80);
 
     // 新建 / 打开 / 模型选择都在左栏底部（buildLeftPanel 里建）
+    // 命令确认方式：g_config["ai_confirm_mode"] = ask / auto / off（默认 ask）
+    // 两个勾选框互斥，且和「转发到 QQ → 设置」里那个下拉是同一份配置：
+    //   都不勾 = ask（每条都问）· 自动审核 = auto（危险的才问）· 不审核 = off（全放行）
+    {
+        const QString mode = g_config.value(QStringLiteral("ai_confirm_mode")).toString();
+        g_不审核   = (mode == QStringLiteral("off"));
+        g_自动审核 = (mode == QStringLiteral("auto"));
+    }
+    // 三档切换只走这一个入口：写配置 + 同步两个勾选框（挡住 clicked，否则互相触发写回 ask）
+    auto setConfirmMode = [this](const QString &m) {
+        g_config[QStringLiteral("ai_confirm_mode")] = m;
+        g_不审核   = (m == QStringLiteral("off"));
+        g_自动审核 = (m == QStringLiteral("auto"));
+        if (nosh)   { const QSignalBlocker b(nosh);   nosh->setChecked(g_不审核); }
+        if (autosh) { const QSignalBlocker b(autosh); autosh->setChecked(g_自动审核); }
+        saveConfig();
+    };
+
+    autosh = new QCheckBox(QStringLiteral("自动审核"), right);
+    autosh->setChecked(g_自动审核);
+    autosh->setToolTip(QStringLiteral(
+        "勾上 = 只自动放行不危险的（读文件、跑脚本、git status 这类），\n"
+        "rm / format / shutdown / git reset --hard 这些危险命令照样弹窗问你。\n"
+        "两个都不勾 = 每条都问。"));
+    connect(autosh, &QCheckBox::clicked, this, [this, setConfirmMode]() {
+        setConfirmMode(autosh->isChecked() ? QStringLiteral("auto")
+                                           : QStringLiteral("ask"));
+    });
+
     nosh = new QCheckBox(QStringLiteral("不审核"), right);
-    connect(nosh, &QCheckBox::clicked, this, [this]() {
-        g_不审核 = nosh->isChecked();
+    nosh->setChecked(g_不审核);
+    nosh->setToolTip(QStringLiteral(
+        "勾上 = AI 执行命令 / 跑 Python 不再问你，直接跑（危险，慎用）。\n"
+        "只想放行安全的，勾左边「自动审核」。"));
+    connect(nosh, &QCheckBox::clicked, this, [this, setConfirmMode]() {
+        setConfirmMode(nosh->isChecked() ? QStringLiteral("off")
+                                         : QStringLiteral("ask"));
     });
 
     clearBtn = new QPushButton(QStringLiteral("清空"), right);
@@ -3269,6 +3638,7 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     bar->addWidget(pathLabel, 1);
     bar->addWidget(m_statusLabel, 0);
     bar->addSpacing(2);
+    bar->addWidget(autosh);
     bar->addWidget(nosh);
     bar->addWidget(clearBtn);
     bar->addWidget(sendimg);
@@ -4396,13 +4766,17 @@ void AppWindow::saveSessionNow()
 void AppWindow::openSession(const QString &file)
 {
     if (m_stream) {
+        if (m_qqNoDialog) { m_qqNoDialogErr = QStringLiteral("当前还有请求在跑，等这一轮结束再切会话"); return; }
         QMessageBox::information(this, QStringLiteral("稍等"),
                                  QStringLiteral("当前还有请求在跑，先点「中断」再切会话。"));
         return;
     }
 
     QFile f(file);
-    if (!f.open(QIODevice::ReadOnly)) return;
+    if (!f.open(QIODevice::ReadOnly)) {
+        if (m_qqNoDialog) m_qqNoDialogErr = QStringLiteral("会话文件打不开：%1").arg(QFileInfo(file).fileName());
+        return;
+    }
     const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
     f.close();
 
@@ -4413,6 +4787,11 @@ void AppWindow::openSession(const QString &file)
     if (!dir.isEmpty()) {
         const QString nd = aiDirReBase(dir);   // 老会话里的绝对路径可能指向别的构建目录
         if (!QDir(nd).exists()) {
+            if (m_qqNoDialog) {
+                m_qqNoDialogErr = QStringLiteral("这条会话的插件目录不在了：%1")
+                                      .arg(QDir::toNativeSeparators(nd));
+                return;
+            }
             QMessageBox::warning(this, QStringLiteral("目录找不到了"),
                                  QStringLiteral("这条会话属于：\n%1\n\n但这个文件夹现在不存在"
                                                 "（换过构建目录、或插件被删了）。\n"
@@ -8494,6 +8873,1015 @@ void AppWindow::newChat()
     if (messageInput) messageInput->setFocus();
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  QQ 转发：把这个工作台搬到手机 QQ 私聊里用
+//
+//  收：私聊 + appid 对 + id 对 + 对话模式开着 → **整条消息**交给工作台
+//      （钩子在 core/global.cpp 的 Messages()，内置指令/插件一个都不走）
+//  发：只有「这一串请求是 QQ 发起」时才发回 QQ（m_qqFromQq）；UI 里发的回复不上 QQ
+//  内容：思考截断 1k / 工具只报「调了什么」（写改带行数）/ 工具返回不发 / 画图成功发图 / 正文分段
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ── 审核转 QQ 的门：把「要你拍板」的内容发到手机，等人回「同意 / 拒绝」──
+//   · 同时只允许一个在等（再来的直接拒掉，免得一条答复被两处抢走）
+//   · GUI 线程等 = 局部 QEventLoop（200ms 轮询锁里的 done）。**绝不能干等** ——
+//     界面要刷新、NetManager 要收发，主线程一堵，消息根本发不出去，用户永远收不到
+//   · 工具线程等 = QWaitCondition（exec_cmd / run_python 跑在 m_execThread，那是个没有事件循环的裸线程）
+//   · 答复由 qqOnIncoming 在**切 GUI 线程之前**写进来（GUI 正在等，切过去就是死锁）
+namespace {
+
+struct QqAskGate {
+    QMutex          mtx;
+    QWaitCondition  cond;
+    bool            active   = false;      // 有请求在等
+    bool            done     = false;      // 已经有答复
+    bool            accepted = false;
+    // 正在等的那条原文（`#ai审核` 重发卡片用；只在锁内读写）
+    QString         title;
+    QString         body;
+};
+QqAskGate g_qqAsk;
+
+// 有没有请求在等（qqOnIncoming 在 bot 线程里问，纯锁）
+bool qqAskPending()
+{
+    QMutexLocker l(&g_qqAsk.mtx);
+    return g_qqAsk.active && !g_qqAsk.done;
+}
+
+// 记答复（bot 线程调；只动锁里的标量，不碰任何界面）
+void qqAskReply(bool ok)
+{
+    QMutexLocker l(&g_qqAsk.mtx);
+    if (!g_qqAsk.active || g_qqAsk.done) return;
+    g_qqAsk.done     = true;
+    g_qqAsk.accepted = ok;
+    g_qqAsk.cond.wakeAll();
+}
+
+// 等答复；超时（人没回）= 拒绝。timedOut 用来区分「他自己点了拒绝」和「压根没回」
+bool qqAskWait(int timeoutMs, bool *timedOut = nullptr)
+{
+    if (timedOut) *timedOut = false;
+
+    if (QThread::currentThread() == qApp->thread()) {
+        QEventLoop loop;
+        QTimer poll;
+        QObject::connect(&poll, &QTimer::timeout, &loop, [&loop]() {
+            QMutexLocker l(&g_qqAsk.mtx);
+            if (g_qqAsk.done) loop.quit();
+        });
+        poll.start(200);
+        QTimer::singleShot(timeoutMs, &loop, [&loop]() { loop.quit(); });
+        loop.exec();
+    } else {
+        QElapsedTimer t;
+        t.start();
+        {
+            QMutexLocker l(&g_qqAsk.mtx);
+            while (!g_qqAsk.done && t.elapsed() < timeoutMs)
+                g_qqAsk.cond.wait(&g_qqAsk.mtx, 200);
+        }
+    }
+
+    QMutexLocker l(&g_qqAsk.mtx);
+    const bool ok = g_qqAsk.done && g_qqAsk.accepted;
+    if (timedOut) *timedOut = !g_qqAsk.done;
+    g_qqAsk.active = false;
+    g_qqAsk.done   = false;
+    return ok;
+}
+
+// 审核卡片：正文（命令包在代码块里）+ 底部 QQ 按钮组。
+// 按钮组写成 `#b:#{...}#b:#`，QQ 端会把 action.data 里的「同意 / 拒绝」画成两个按钮，
+// 点一下就把 data 当一条消息发回来 —— 正好走 qqAskIsYes / qqAskIsNo，不用手打。
+// ⚠ 这段一旦被 qqSendText 的 1600 字分段拆开，按钮就废了 → 调用方必须 split=false。
+static QString qqAskCardText(const QString &title, const QString &body, int minutes)
+{
+    QString cmd = body;
+    if (cmd.size() > 800)          // 800 字符 ≈ 2.4KB（中文），给按钮组和固定文案留够余量
+        cmd = cmd.left(800)
+              + QStringLiteral("\n…（后面还有 %1 字，完整内容在电脑上的工作台里）")
+                    .arg(body.size() - 800);
+
+    // 内容里本来就有 ``` 时改用 ~~~ 围栏，别让代码块提前闭合（审核要看的就是原文，不能删改）
+    const QString fence = cmd.contains(QStringLiteral("```")) ? QStringLiteral("~~~")
+                                                              : QStringLiteral("```");
+    const QString block = fence + QStringLiteral("code\n") + cmd + QLatin1Char('\n') + fence;
+
+    static const QString kKeyboard = QStringLiteral(
+        "#b:#{\"keyboard\":{\"content\":{\"rows\":[{\"buttons\":["
+        "{\"action\":{\"data\":\"同意\",\"enter\":true,\"permission\":{\"type\":2},\"type\":2,"
+        "\"unsupport_tips\":\"QQ版本不支持\"},\"id\":\"1\","
+        "\"render_data\":{\"label\":\"同意\",\"style\":1,\"visited_label\":\"同意\"}},"
+        "{\"action\":{\"data\":\"拒绝\",\"permission\":{\"type\":2},\"type\":2,"
+        "\"unsupport_tips\":\"QQ版本不支持\"},\"id\":\"2\","
+        "\"render_data\":{\"label\":\"拒绝\",\"style\":1,\"visited_label\":\"拒绝\"}}]}]}}}#b:#");
+
+    // 全用 + 拼接（不用 arg）：命令里可能有 %1 %2 这种，被后面的 arg 误替换就把内容改坏了
+    return QStringLiteral("🛑 ") + title
+           + QStringLiteral("\nAI 想执行下面的内容：\n\n") + block
+           + QStringLiteral("\n\n回「同意」执行，「拒绝」取消（")
+           + QString::number(minutes)
+           + QStringLiteral(" 分钟内有效，不回 = 取消）。\n") + kKeyboard;
+}
+
+// 「同意」「是」「ok」这类；和否定分开判 —— 「不同意」里也含「同意」，必须先看否定。
+bool qqAskIsNo(const QString &t)
+{
+    const QString s = t.trimmed().toLower();
+    if (s.isEmpty()) return false;
+    static const QStringList words = {
+        QStringLiteral("拒绝"), QStringLiteral("不同意"), QStringLiteral("不确认"),
+        QStringLiteral("不执行"), QStringLiteral("不批准"), QStringLiteral("不行"),
+        QStringLiteral("不可以"), QStringLiteral("不要"), QStringLiteral("算了"),
+        QStringLiteral("取消"), QStringLiteral("否"), QStringLiteral("停"),
+        QStringLiteral("no"), QStringLiteral("stop"), QStringLiteral("cancel"), QStringLiteral("n")
+    };
+    for (const QString &w : words)
+        if (s.contains(w)) return true;
+    return false;
+}
+
+bool qqAskIsYes(const QString &t)
+{
+    QString s = t.trimmed().toLower();
+    while (!s.isEmpty() && QStringLiteral("。！!.~～，, ").contains(s.at(s.size() - 1)))
+        s.chop(1);
+    static const QStringList words = {
+        QStringLiteral("同意"), QStringLiteral("确认"), QStringLiteral("执行"), QStringLiteral("批准"),
+        QStringLiteral("可以"), QStringLiteral("好"), QStringLiteral("是"), QStringLiteral("行"),
+        QStringLiteral("ok"), QStringLiteral("yes"), QStringLiteral("y")
+    };
+    for (const QString &w : words)
+        if (s == w) return true;
+    return false;
+}
+
+// 下载下来的图按内容/url 命名，扩展名靠魔数猜（QQ 的 url 常常没有后缀）
+QString qqImgExt(const QByteArray &b)
+{
+    if (b.startsWith(QByteArray::fromHex("89504e47"))) return QStringLiteral(".png");
+    if (b.startsWith(QByteArray::fromHex("ffd8ff")))   return QStringLiteral(".jpg");
+    if (b.startsWith(QByteArray("GIF8")))              return QStringLiteral(".gif");
+    if (b.startsWith(QByteArray("RIFF")) && b.mid(8, 4) == QByteArray("WEBP"))
+        return QStringLiteral(".webp");
+    if (b.startsWith(QByteArray("BM")))                return QStringLiteral(".bmp");
+    return QStringLiteral(".png");
+}
+
+// QQ 发来的图：[image,name=xx,url=https://...]（官方机器人就是这个标签）
+// → 下到 tmp/ai_qq/，换成 ![](本地绝对路径)，后面的 climg 会把它压成 image_url 塞进上下文。
+// 下不下来的把标签删掉（留着那一串 url 只会让模型当成正文乱猜）。
+QString qqLocalizeImages(const QString &text, QStringList *notes)
+{
+    if (!text.contains(QStringLiteral("[image"))) return text;
+    static const QRegularExpression reImg(QStringLiteral(R"(\[image([^\]]*)\])"));
+    static const QRegularExpression reSrc(QStringLiteral(R"((?:url|path)=([^,\]\|]+))"));
+
+    const QString dir = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(QStringLiteral("tmp/ai_qq"));
+    QDir().mkpath(dir);
+
+    QString out = text;
+    QVector<QPair<QString, QString>> subs;
+    QRegularExpressionMatchIterator it = reImg.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QRegularExpressionMatch um = reSrc.match(m.captured(1));
+        if (!um.hasMatch()) continue;
+
+        const QString src = um.captured(1).trimmed();
+        QString local;
+        if (src.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            QString err;
+            const QByteArray bytes = fetchImageBytes(src, &err, 60000);
+            if (!bytes.isEmpty() && looksLikeImageBytes(bytes)) {
+                const QString name = QString::fromLatin1(
+                    QCryptographicHash::hash(src.toUtf8(), QCryptographicHash::Sha1)
+                        .toHex().left(16)) + qqImgExt(bytes);
+                const QString p = QDir(dir).filePath(name);
+                QFile f(p);
+                if (f.open(QIODevice::WriteOnly)) {
+                    f.write(bytes);
+                    f.close();
+                    local = QFileInfo(p).absoluteFilePath();
+                }
+            } else if (notes) {
+                *notes << QStringLiteral("⚠ 有张图没下下来") + (err.isEmpty() ? QString()
+                                                                          : QStringLiteral("：") + err);
+            }
+        } else if (QFileInfo::exists(src)) {
+            local = QFileInfo(src).absoluteFilePath();
+        }
+
+        subs.append({m.captured(0),
+                     local.isEmpty() ? QString()
+                                     : QStringLiteral("![QQ图片](%1)").arg(local)});
+    }
+    for (const auto &kv : subs) out.replace(kv.first, kv.second);
+    return out;
+}
+
+// ── QQ 里「对话列表 / 切换对话」共用：扫一遍会话文件 ──
+// onlyDir 非空 = 只看这个插件目录的会话；limit<=0 表示不限。
+struct QqSessRow { QString file; QString title; QString dir; QDateTime t; int count = 0; };
+
+static QVector<QqSessRow> qqSessionRows(const QString &sessionsPath, const QString &onlyDir,
+                                       int limit = 0)
+{
+    QVector<QqSessRow> out;
+    QDir dir(sessionsPath);
+    if (!dir.exists()) return out;
+
+    const QString key = normPlugDir(onlyDir);
+    const QFileInfoList files = dir.entryInfoList(QStringList() << QStringLiteral("*.json"),
+                                                  QDir::Files, QDir::Time);
+    for (const QFileInfo &fi : files) {
+        if (fi.fileName().startsWith(QLatin1Char('_'))) continue;    // _state.json 不是会话
+        QFile f(fi.absoluteFilePath());
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        const QJsonObject o = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+
+        const QString d = o.value(QStringLiteral("dir")).toString();
+        if (!key.isEmpty() && normPlugDir(d) != key) continue;
+
+        QqSessRow r;
+        r.file  = fi.absoluteFilePath();
+        r.title = o.value(QStringLiteral("title")).toString().trimmed();
+        if (r.title.isEmpty()) r.title = QStringLiteral("(未命名会话)");
+        r.dir   = d;
+        r.t     = fi.lastModified();
+        r.count = o.value(QStringLiteral("messages")).toArray().size();
+        out.append(r);
+        if (limit > 0 && out.size() >= limit) break;
+    }
+    return out;
+}
+
+// 命令清单：方括号里写指令、括号留空 —— QQ 端会把 [x]() 画成能点的命令样式，
+// 比一坨「发xx可以如何如何」的散文好认。指令统一带 #，不带 # 的文字一律当对话内容。
+static QString qqCmdHelp()
+{
+    return QStringLiteral(
+        "指令都以 # 开头（不带 # 的一律当对话内容交给 AI）：\n"
+        "[#中断]()  [#ai审核]()  [#新对话]()  [#对话列表]()\n"
+        "[#切换对话 2]()  [#文件夹列表]()  [#指定文件夹 名字]()\n"
+        "[#新建插件 名字]()  [#退出对话模式]()");
+}
+
+// 标题放进 [x]() 之前先洗一遍：里面再来个 ] 或 ) 会把整行 markdown 截断
+static QString qqMdSafe(QString s)
+{
+    s.replace(QLatin1Char('['), QChar(0xFF3B));     // ［
+    s.replace(QLatin1Char(']'), QChar(0xFF3D));     // ］
+    s.replace(QLatin1Char('('), QChar(0xFF08));     // （
+    s.replace(QLatin1Char(')'), QChar(0xFF09));     // ）
+    s.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    return s.trimmed();
+}
+
+// 可切换的插件文件夹：查找范围和 switchDirTo 完全一致
+// （exe/plugins、exe/plugin，以及当前目录的上一级 —— 用户在别处建的插件也能列出来）。
+// 返回绝对路径，去重后按名字排序；序号直接用这个顺序。
+static QStringList qqPluginDirPaths(const QString &curDir)
+{
+    QStringList roots;
+    roots << QCoreApplication::applicationDirPath() + QStringLiteral("/plugins")
+          << QCoreApplication::applicationDirPath() + QStringLiteral("/plugin");
+    if (!curDir.isEmpty())
+        roots << QFileInfo(QDir(curDir).absolutePath()).absolutePath();
+
+    QStringList out;
+    for (const QString &r : roots) {
+        QDir d(r);
+        if (!d.exists()) continue;
+        const QFileInfoList ls = d.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo &fi : ls) {
+            const QString p = QDir::cleanPath(fi.absoluteFilePath());
+            if (!out.contains(p, Qt::CaseSensitive)) out << p;
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const QString &a, const QString &b) {
+        return QFileInfo(a).fileName().compare(QFileInfo(b).fileName(), Qt::CaseInsensitive) < 0;
+    });
+    return out;
+}
+
+} // namespace
+
+// 按配置把自己挂到 g_aiQqRouter 上（开 → 接管；关 → 交还）
+void AppWindow::qqBindRouter()
+{
+    const bool on = g_config.value(QStringLiteral("ai_qq_forward")).toBool(false);
+    const int  appid = g_config.value(QStringLiteral("ai_qq_appid")).toInt(0);
+    const QString oid = g_config.value(QStringLiteral("ai_qq_openid")).toString().trimmed();
+
+    if (on && appid > 0 && !oid.isEmpty()) {
+        g_qqOwner = this;                    // 后开的顶掉先开的（同一时刻只一个人接管）
+        m_qqAppid  = appid;
+        m_qqOpenid = oid;
+        // 告诉框架「私聊已被接管」：botnomsg 据此不再补「找不到指令」那种未命中兜底。
+        // **只在对话模式已开时**才这么说 —— 光开着开关、还没进对话模式时，
+        // 私聊发「你好」照旧该由机器人自己回兜底，不能被我们悄悄吞掉。
+        g_aiQqOwning.store(g_config.value(QStringLiteral("ai_qq_mode")).toBool(false),
+                           std::memory_order_relaxed);
+        g_aiQqRouter = [](int a, int t, const QString &u, const QString &sid,
+                          const QString &tx, const QString &mid) -> bool {
+            Q_UNUSED(mid);
+            AppWindow *w = g_qqOwner.data();
+            if (!w) return false;
+            return w->qqOnIncoming(a, t, u, sid, tx);
+        };
+        // 审核（要执行命令前那个确认框）也转到 QQ：钩子里再判断是不是 QQ 发起的任务
+        g_aiAskUser = [](const QString &title, const QString &body, bool *ok) -> bool {
+            AppWindow *w = g_qqOwner.data();
+            if (!w) return false;
+            return w->qqAskForCommand(title, body, ok);
+        };
+    } else {
+        if (g_qqOwner == this) {
+            g_qqOwner = nullptr;
+            g_aiQqOwning.store(false, std::memory_order_relaxed);
+        }
+        if (g_qqOwner.isNull()) {
+            g_aiQqRouter = nullptr;
+            g_aiAskUser  = nullptr;
+            g_aiQqOwning.store(false, std::memory_order_relaxed);
+        }
+        m_qqAppid = 0;
+        m_qqOpenid.clear();
+    }
+    qqUpdateState();
+}
+
+void AppWindow::qqUpdateState()
+{
+    if (!qqStateLabel || !qqChk) return;
+
+    const QString tip = QStringLiteral(
+        "打开开关、填好机器人 appid 和你的 openid 后，在手机 QQ 私聊机器人发「切换对话模式」，\n"
+        "之后你说的每句话都会交给这个工作台（不再当指令处理）。\n"
+        "注意：私聊主动消息需要你在机器人资料卡里把「主动消息」打开，否则 QQ 侧会拒收。");
+    qqStateLabel->setToolTip(tip);
+
+    if (!qqChk->isChecked()) {
+        qqStateLabel->setText(QStringLiteral("未开启"));
+        return;
+    }
+    if (m_qqAppid <= 0 || m_qqOpenid.isEmpty()) {
+        qqStateLabel->setText(QStringLiteral("待填 appid / openid"));
+        return;
+    }
+    const bool mode = g_config.value(QStringLiteral("ai_qq_mode")).toBool(false);
+    // 一行就这点宽度，说清状态就行；完整说明在 tooltip 里
+    qqStateLabel->setText(mode ? QStringLiteral("✓ 对话模式已开")
+                               : QStringLiteral("待机 · 发「切换对话模式」"));
+}
+
+// 发一条到 QQ（长了按行分段；split=false 用于图片标签那种不能切的）
+void AppWindow::qqSendText(const QString &text, bool split)
+{
+    if (text.trimmed().isEmpty()) return;
+    if (m_qqAppid <= 0) return;
+
+    QQBotClient *c = m_botClients.value(m_qqAppid, nullptr);
+    if (!c) return;
+    const QString target = m_qqSendId;       // 私聊里可直接发送的目标（收到消息时记下的 ev.groupId）
+    if (target.isEmpty()) return;
+
+    auto sendOne = [c, target](const QString &s) {
+        if (s.trimmed().isEmpty()) return;
+        QString t = s;                       // send_msgAsync 第 4 参是非 const 引用（里面会改写正文）
+        // type=2 私聊；msgid 留空 = 主动消息（不是被动回复，不需要用户刚发过话）
+        // pname 用方括号开头 = 框架自己发的，不参与签到聚合那套改写
+        c->send_msgAsync(2, target, QStringLiteral("[AI工作台]"), t, QString());
+    };
+
+    if (!split || text.size() <= 1600) { sendOne(text); return; }
+
+    // 长正文按行凑（QQ 单条有长度上限，超了会整条被拒）。
+    // 单行本身就超长（代码块那种）才硬切 —— 硬切前尽量找个换行/标点，别把 markdown 切断。
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    QString buf;
+    for (const QString &ln : lines) {
+        if (!buf.isEmpty() && buf.size() + ln.size() + 1 > 1600) {
+            sendOne(buf);
+            buf.clear();
+        }
+        QString rest = ln;
+        while (rest.size() > 1600) {
+            sendOne(rest.left(1600));
+            rest = rest.mid(1600);
+        }
+        buf += rest;
+        buf += QLatin1Char('\n');
+    }
+    if (!buf.trimmed().isEmpty()) sendOne(buf);
+}
+
+// 审核钩子：只有「这一串请求是 QQ 发起的」才接管；否则返回 false，照旧在电脑上弹窗。
+// 等待方式见 qqAskWait：GUI 线程转事件循环、工具线程用条件变量，两边都能被
+// qqOnIncoming 从 bot 线程写进来的答复唤醒。
+bool AppWindow::qqAskForCommand(const QString &title, const QString &body, bool *ok)
+{
+    if (ok) *ok = false;
+    if (!m_qqFromQq || m_qqSendId.isEmpty() || m_qqAppid <= 0) return false;   // UI 发起的：正常弹窗
+    if (!g_config.value(QStringLiteral("ai_qq_mode")).toBool(false)) return false;
+
+    auto post = [this](const QString &s) {
+        // split=false：审核卡片末尾挂着 #b:#{...}#b:# 按钮组，被分段拆开就废了
+        if (QThread::currentThread() == qApp->thread())
+            qqSendText(s, false);
+        else
+            QMetaObject::invokeMethod(this, [this, s]() { qqSendText(s, false); }, Qt::QueuedConnection);
+    };
+
+    {
+        QMutexLocker l(&g_qqAsk.mtx);
+        if (g_qqAsk.active) {
+            // 已经有一条在等：这条按「拒绝」处理 —— 安全方向，也避免一条答复被两处抢走
+            l.unlock();
+            post(QStringLiteral("⚠ 同时有多个确认请求，这条先按「拒绝」处理了。"));
+            return true;
+        }
+        g_qqAsk.active   = true;
+        g_qqAsk.done     = false;
+        g_qqAsk.accepted = false;
+        g_qqAsk.title    = title;      // #ai审核 重发卡片用
+        g_qqAsk.body     = body;
+    }
+
+    const int kMinutes = 10;
+    post(qqAskCardText(title, body, kMinutes));
+
+    // 电脑这边也留一条记录：不然界面上看不出它为什么停住了
+    if (QThread::currentThread() == qApp->thread())
+        addTextEvent(MessageType::AI, QStringLiteral("📱 已把要执行的内容发到 QQ，等对方确认…"));
+    else
+        QMetaObject::invokeMethod(this, [this]() {
+            addTextEvent(MessageType::AI, QStringLiteral("📱 已把要执行的内容发到 QQ，等对方确认…"));
+        }, Qt::QueuedConnection);
+
+    bool timedOut = false;
+    const bool accepted = qqAskWait(kMinutes * 60 * 1000, &timedOut);
+
+    if (timedOut)
+        post(QStringLiteral("⏰ 等了 %1 分钟没回，这条按「拒绝」处理了。").arg(kMinutes));
+
+    if (ok) *ok = accepted;
+    return true;
+}
+
+// 正文里 AI 可能会写 ![说明](assets/x.png)（工作台里能直接显示），
+// 但 QQ 不认 markdown 图片 —— 把**本地存在**的换成框架的 [image,path=绝对路径]，
+// http 链接原样留着（腾讯自己的 markdown 认链接图，认不出也只是不出图，不会发错）。
+static QString qqInlineImages(const QString &md, const QString &dir)
+{
+    if (md.isEmpty()) return md;
+    static const QRegularExpression re(QStringLiteral(R"(!\[[^\]]*\]\(([^)]+)\))"));
+    QString out = md;
+    QRegularExpressionMatchIterator it = re.globalMatch(md);
+    QVector<QPair<QString, QString>> subs;      // 先收集再替换，避免边匹配边改串
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString raw = m.captured(1).trimmed();
+        if (raw.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) continue;
+        QString p = QDir(dir).filePath(raw);
+        p = QFileInfo(p).absoluteFilePath();
+        if (!QFileInfo::exists(p)) continue;
+        subs.append({m.captured(0), QStringLiteral("[image,path=%1]").arg(p)});
+    }
+    for (const auto &kv : subs) out.replace(kv.first, kv.second);
+    return out;
+}
+
+// 一轮回复落地后，把「思考 / 工具 / 图 / 正文」发回 QQ。
+// ⚠ 有工具调用时**不能**用这个：工具（画图、跑命令）可能几十秒，用户会先看到一片空白，
+// 画完才收到「🧠 思考」和「我打算画个…」。所以那种情况拆成两次调用：
+//   工具**前** qqFlushSay（思考 + 正文）→ 工具跑 → 工具**后** qqFlushTools（🔧 摘要 + 图）。
+void AppWindow::qqFlushTurn(const QString &reason, const QString &content)
+{
+    qqFlushSay(reason, content);
+    qqFlushTools();
+}
+
+// 思考 + 正文：工具执行前就发，别让人干等
+void AppWindow::qqFlushSay(const QString &reason, const QString &content)
+{
+    if (!m_qqFromQq || m_qqSendId.isEmpty()) return;   // UI 里发起的对话：一个字都不上 QQ
+
+    // 1) 深度思考：包在代码块里（QQ 的 markdown 会按原文显示，不会被它自己解析坏；
+    //    以前直接甩裸文本，带 * _ ` 的思考很容易被吃掉/整条发不出去）。
+    //    上限 2048 字节：QQ 单条 1600 字左右会被拒，中文 682 字 ≈ 2048 字节，留足余量。
+    //    短于 50 字的不发 —— 工具轮一轮一条「嗯，先看看文件」会刷屏，没信息量。
+    const QString r = reason.trimmed();
+    if (r.size() >= 50) {
+        const int kMaxBytes = 2048;
+        QString head;
+        int used = 0;
+        bool cut = false;
+        for (const QChar &ch : r) {
+            const int n = QString(ch).toUtf8().size();      // UTF-8 字节数（中文 3）
+            if (used + n > kMaxBytes || head.size() >= 1500) { cut = true; break; }
+            head += ch;
+            used += n;
+        }
+        QString body = QStringLiteral("🧠 思考\n```\n") + head;
+        if (cut)
+            body += QStringLiteral("\n…（思考到这儿截断了，完整内容在电脑上的工作台里）");
+        body += QStringLiteral("\n```");
+        // split=false：代码块的三根反引号不能被按行拆到两条消息里，否则 QQ 上就是两截
+        qqSendText(body, false);
+    }
+
+    // 正文（里面的本地图片换成能发到 QQ 的标签）
+    if (!content.trimmed().isEmpty()) qqSendText(qqInlineImages(content, m_dir));
+}
+
+// 工具摘要 + 画好的图：工具**跑完之后**才发（摘要里的 diff / 图片这时才齐）
+void AppWindow::qqFlushTools()
+{
+    const QStringList tools = m_qqTools;
+    const QStringList imgs  = m_qqImages;
+    m_qqTools.clear();
+    m_qqImages.clear();
+
+    if (!m_qqFromQq || m_qqSendId.isEmpty()) return;
+
+    // 工具：只报「调了什么」；写/改文件顺带带改了几行（+18 −15 那种）。
+    // **工具返回的内容一律不发** —— 用户明确不要，几千字刷屏没意义。
+    if (!tools.isEmpty()) {
+        QStringList shown = tools.mid(0, 8);
+        QString s = QStringLiteral("🔧 ") + shown.join(QStringLiteral("、"));
+        if (tools.size() > shown.size()) s += QStringLiteral(" 等 %1 个").arg(tools.size());
+        qqSendText(s);
+    }
+
+    // 画成功的图：直接甩给 QQ（[image,path=本地绝对路径] 框架会自己上传）
+    if (!imgs.isEmpty()) {
+        QString s;
+        for (const QString &p : imgs) s += QStringLiteral("[image,path=%1]").arg(p);
+        qqSendText(s, false);                // 图标签不能按长度切
+    }
+}
+
+// 收到 QQ 消息（钩子跑在 bot 线程池里，这里自己切回 GUI 线程）
+bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
+                             const QString &sendId, const QString &text)
+{
+    if (type != 2) return false;                       // 只接管私聊；群聊照旧走指令
+    if (appid != m_qqAppid || m_qqAppid <= 0) return false;
+
+    // 认人：union_openid 或私聊 author.id 任一等于配置值都算（有人从 WebUI 抄的是其中一个）
+    const bool sameUser = !m_qqOpenid.isEmpty()
+                          && (user.compare(m_qqOpenid, Qt::CaseInsensitive) == 0
+                              || sendId.compare(m_qqOpenid, Qt::CaseInsensitive) == 0);
+    if (!sameUser) return false;
+
+    // 指令一律 # 开头：# 后面的才是指令体，其余任何文字（哪怕长得像指令）都当对话内容 ——
+    // 「新对话」这种话在聊天里完全可能出现，不 # 化就会误吞。
+    const QString t = text.trimmed();
+    const bool hashed = t.startsWith(QLatin1Char('#')) || t.startsWith(QChar(0xFF03));   // # 或 ＃
+    const QString c = hashed ? t.mid(1).trimmed() : QString();      // 指令体（非 # 开头 = 空）
+    const bool modeNow = g_config.value(QStringLiteral("ai_qq_mode")).toBool(false);
+    // 入口命令留个宽容：没进对话模式时直接发「切换对话模式」（不带 #）也认，
+    // 那时它不可能是对话内容（没进模式，非 # 消息本来就被放行给内置指令）
+    const bool isToggle = (c == QStringLiteral("切换对话模式"))
+                          || (!modeNow && t == QStringLiteral("切换对话模式"));
+    const bool isExit   = (c == QStringLiteral("退出对话模式") || c == QStringLiteral("结束对话模式"));
+
+    // 这条分支里还可能在 bot 线程上：发消息一律投回 GUI 线程
+    auto postAny = [this](const QString &s) {
+        QMetaObject::invokeMethod(this, [this, s]() { qqSendText(s); }, Qt::QueuedConnection);
+    };
+
+    // ── 中断：# 开头所以不会被当成对话内容发下去 ──
+    // 审核等待中也认（顺带当成「拒绝」，不然命令线程还要白等 10 分钟）
+    if (c == QStringLiteral("中断") || c == QStringLiteral("停止")
+        || c == QStringLiteral("停止任务")) {
+        if (qqAskPending()) qqAskReply(false);
+        QMetaObject::invokeMethod(this, [this]() {
+            if (m_stream) {
+                m_stream->userAborted = true;
+                if (m_stream->reply) m_stream->reply->abort();
+                m_stream.reset();      // 收尾那条「⏹ 已中断」由 onStreamFinished 发，这里别重复
+            } else if (m_drawing) {
+                m_drawCancel = true;
+                qqSendText(QStringLiteral("⏹ 已取消画图。"));
+            } else if (m_run) {
+                qxzd = true;
+                qqSendText(QStringLiteral("⏹ 已中断命令执行。"));
+            } else {
+                qqSendText(QStringLiteral("现在没在跑，不用中断。"));
+            }
+            updateSendBtn();
+            addTextEvent(MessageType::AI, QStringLiteral("📱 QQ 发来「中断」"));
+        }, Qt::QueuedConnection);
+        return true;
+    }
+
+    // ── #ai审核：把正在等的那张卡片再发一遍（通知滑走了 / 消息被删了时用）──
+    // 必须放在「审核等待中」判定**之前**：否则它会被人当成一条既非同意也非拒绝的答复，
+    // 只会得到「正在等你确认上一句」那句，卡片永远调不出来。
+    if (c == QStringLiteral("ai审核") || c == QStringLiteral("AI审核")
+        || c == QStringLiteral("待审核") || c == QStringLiteral("查看审核")) {
+        QString ttl, bdy;
+        bool waiting = false;
+        {
+            QMutexLocker l(&g_qqAsk.mtx);
+            waiting = g_qqAsk.active && !g_qqAsk.done;
+            if (waiting) { ttl = g_qqAsk.title; bdy = g_qqAsk.body; }
+        }
+        if (waiting) {
+            QMetaObject::invokeMethod(this, [this, ttl, bdy]() {
+                qqSendText(qqAskCardText(ttl, bdy, 10), false);
+            }, Qt::QueuedConnection);
+        } else {
+            const QString mode = g_config.value(QStringLiteral("ai_confirm_mode")).toString();
+            const QString mname = (mode == QStringLiteral("off"))  ? QStringLiteral("不审核（直接执行）")
+                                : (mode == QStringLiteral("auto")) ? QStringLiteral("自动审核（只放行不危险的）")
+                                                                   : QStringLiteral("每次都问");
+            postAny(QStringLiteral("现在没有等你确认的内容。\n"
+                                   "命令审核方式：") + mname
+                    + QStringLiteral("\n（在电脑右栏输入框下面勾「自动审核 / 不审核」，两个都不勾=每条都问）"));
+        }
+        return true;
+    }
+
+    // ── 审核等待中：这条消息就是答复 ──
+    // **必须在这个位置判**（还没切 GUI 线程）：GUI 线程正卡在等答复里，
+    // 这时候再 invokeMethod 过去就谁也等不到谁。答复只动锁里的标量，纯数据，线程安全。
+    if (qqAskPending()) {
+        const QString ans = hashed ? c : t;          // #同意 / 同意 都认
+        if (qqAskIsNo(ans)) {
+            qqAskReply(false);
+            postAny(QStringLiteral("❌ 已拒绝，这条不执行。"));
+        } else if (qqAskIsYes(ans)) {
+            qqAskReply(true);
+            postAny(QStringLiteral("✅ 已同意，继续跑。"));
+        } else {
+            postAny(QStringLiteral("⏳ 正在等你确认上一条：回「同意」执行，「拒绝」取消（或发 #中断）。"));
+        }
+        return true;
+    }
+
+
+    // 指令（# 开头，或那个宽容的入口）任何时候都收；普通文字只有进了对话模式才拦
+    if (!hashed && !isToggle && !isExit && !modeNow)
+        return false;
+
+    // 下面要动界面和上下文 —— 必须回 GUI 线程
+    if (QThread::currentThread() != qApp->thread()) {
+        const QString u = user, sid = sendId, body = text;
+        QMetaObject::invokeMethod(this, [this, appid, type, u, sid, body]() {
+            qqOnIncoming(appid, type, u, sid, body);
+        }, Qt::QueuedConnection);
+        return true;                                   // 已收下（回包在 GUI 线程里做）
+    }
+
+    m_qqSendId = sendId;                               // 主动消息的目标，先记下来
+
+    // ── 开关 ──
+    if (isToggle || isExit) {
+        const bool now = isExit ? false : !g_config.value(QStringLiteral("ai_qq_mode")).toBool(false);
+        g_config[QStringLiteral("ai_qq_mode")] = now;
+        // 对话模式一开，私聊的「未命中兜底」就该彻底让路（botnomsg 读它）
+        g_aiQqOwning.store(now, std::memory_order_relaxed);
+        saveConfig();
+        qqUpdateState();
+        if (now) {
+            // 进来先把「现在在哪个对话 + 能发什么指令」交代清楚，省得手机上全靠猜
+            QString reply = QStringLiteral(
+                "已进入对话模式 ✅ 之后你发的每句话都直接交给 AI。\n"
+                "当前对话：%1\n\n");
+            reply = reply.arg(m_sessionId.isEmpty()
+                                  ? QStringLiteral("(还没开，发 [#新对话]() 建一条)")
+                                  : QStringLiteral("[%1]()").arg(qqMdSafe(
+                                        m_sessionTitle.isEmpty() ? m_sessionId : m_sessionTitle)));
+            qqSendText(reply + qqCmdHelp());
+        } else {
+            qqSendText(QStringLiteral("已退出对话模式，消息恢复按指令处理。\n"
+                                      "想再进来就发 [#切换对话模式]()"));
+        }
+        addTextEvent(MessageType::AI,
+                     now ? QStringLiteral("📱 QQ 进入对话模式（%1）").arg(sendId.left(10))
+                         : QStringLiteral("📱 QQ 退出对话模式"));
+        return true;
+    }
+
+    // ── 工作台指令（这几个不弹框，直接做）──
+    // 全部从 c（# 后面那截）里取参数，t 只给「当对话内容」那条路用
+    auto argAfter = [&c](const QString &head) {
+        return c.mid(head.size()).trimmed();
+    };
+
+    if (c == QStringLiteral("新对话") || c == QStringLiteral("新会话")
+        || c == QStringLiteral("新建对话")) {
+        if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再开新对话。")); return true; }
+        if (m_dir.isEmpty()) { qqSendText(QStringLiteral("⚠ 还没选插件目录，先发 [#指定文件夹 插件名]()")); return true; }
+        newChat();
+        qqSendText(QStringLiteral("✅ 新对话开好了（目录不变），接着说要做什么就行。"));
+        return true;
+    }
+
+    // ── 会话：列出来 / 切过去 ──
+    // 手机上点不到左栏那棵树，只能给序号；序号按「最近改过的排前面」现算，
+    // 所以 [#对话列表]() 里看到的 N 和 [#切换对话 N]() 用的是同一套顺序，不会错位。
+    if (c == QStringLiteral("对话列表") || c == QStringLiteral("会话列表")
+        || c == QStringLiteral("列出对话")) {
+        const QVector<QqSessRow> rows = qqSessionRows(sessionsDir(), m_dir, 12);
+        if (rows.isEmpty()) {
+            qqSendText(m_dir.isEmpty()
+                           ? QStringLiteral("还没选插件目录，也没有历史对话。\n先发 [#指定文件夹 插件名]()")
+                           : QStringLiteral("这个插件还没有历史对话。\n发 [#新对话]() 或直接说要做什么。"));
+            return true;
+        }
+        QString s = QStringLiteral("最近的对话%1：")
+                        .arg(m_dir.isEmpty() ? QString()
+                                             : QStringLiteral("（%1）").arg(sessionFolderName(m_dir, QString())));
+        for (int i = 0; i < rows.size(); ++i) {
+            const bool cur = QFileInfo(rows[i].file).completeBaseName() == m_sessionId;
+            QString tail = rows[i].count > 0
+                               ? QStringLiteral(" · %1 条").arg(rows[i].count) : QString();
+            if (cur) tail += QStringLiteral("  ← 当前");
+            s += QStringLiteral("\n[%1 %2]()%3").arg(i + 1).arg(qqMdSafe(rows[i].title), tail);
+        }
+        s += QStringLiteral("\n\n发 [#切换对话 2]() 切过去（也可以直接发 #切换对话 标题里的字）。"
+                            "换插件用 [#文件夹列表]()。");
+        qqSendText(s);
+        return true;
+    }
+
+    if (c.startsWith(QStringLiteral("切换对话")) || c.startsWith(QStringLiteral("选对话"))
+        || c.startsWith(QStringLiteral("打开对话"))) {
+        if (m_stream || m_run || m_drawing) {
+            qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再切会话（发 [#中断]() 可以打断）。"));
+            return true;
+        }
+        QString arg = c;
+        for (const QString &head : {QStringLiteral("切换对话"), QStringLiteral("选对话"),
+                                    QStringLiteral("打开对话")})
+            if (arg.startsWith(head)) { arg = arg.mid(head.size()).trimmed(); break; }
+
+        const QVector<QqSessRow> rows = qqSessionRows(sessionsDir(), m_dir, 0);
+        QString file, hit;
+        if (!arg.isEmpty()) {
+            bool okNum = false;
+            const int idx = arg.toInt(&okNum);
+            if (okNum) {
+                if (idx >= 1 && idx <= rows.size()) {
+                    file = rows[idx - 1].file;
+                    hit  = rows[idx - 1].title;
+                }
+            } else {
+                for (const QqSessRow &r : rows) {
+                    if (r.title.contains(arg, Qt::CaseInsensitive)) { file = r.file; hit = r.title; break; }
+                }
+            }
+        }
+        if (file.isEmpty()) {
+            qqSendText(arg.isEmpty() ? QStringLiteral("发 [#对话列表]() 看序号，或 [#切换对话 2]()")
+                                     : QStringLiteral("没找到「%1」。发 [#对话列表]() 看看现有的").arg(arg));
+            return true;
+        }
+        if (QFileInfo(file).completeBaseName() == m_sessionId) {
+            qqSendText(QStringLiteral("已经是这条了：[%1]()").arg(qqMdSafe(hit)));
+            return true;
+        }
+
+        // QQ 那边没人点「确定」：让 openSession 别弹框，出问题把原因发回去
+        m_qqNoDialog = true;
+        m_qqNoDialogErr.clear();
+        openSession(file);
+        m_qqNoDialog = false;
+        if (!m_qqNoDialogErr.isEmpty()) {
+            qqSendText(QStringLiteral("⚠ ") + m_qqNoDialogErr);
+            m_qqNoDialogErr.clear();
+            return true;
+        }
+        QString ok = QStringLiteral("✅ 已切到对话：[%1]()").arg(qqMdSafe(m_sessionTitle.isEmpty() ? hit : m_sessionTitle));
+        if (!m_dir.isEmpty())
+            ok += QStringLiteral("\n📁 %1").arg(QDir::toNativeSeparators(aiDirToStore(m_dir)));
+        qqSendText(ok);
+        return true;
+    }
+
+    // ── 文件夹列表 ──
+    // 和 [#指定文件夹 N]() 共用同一份清单/同一套顺序（都是 qqPluginDirPaths）。
+    if (c == QStringLiteral("文件夹列表") || c == QStringLiteral("列出文件夹")
+        || c == QStringLiteral("目录列表") || c == QStringLiteral("插件列表")
+        || c == QStringLiteral("文件夹")) {
+        const QStringList paths = qqPluginDirPaths(m_dir);
+        if (paths.isEmpty()) {
+            qqSendText(QStringLiteral("没找到插件文件夹（exe 下的 plugins / plugin 都没有子目录）。\n"
+                                      "发 [#新建插件 名字]() 建一个。"));
+            return true;
+        }
+        const QString key = normPlugDir(m_dir);
+        QString s = QStringLiteral("插件文件夹（发 [#指定文件夹 2]() 或 [#指定文件夹 名字]() 切过去）：");
+        for (int i = 0; i < paths.size(); ++i) {
+            const bool cur = !key.isEmpty() && normPlugDir(paths[i]) == key;
+            s += QStringLiteral("\n[%1 %2]()%3")
+                     .arg(i + 1)
+                     .arg(qqMdSafe(QFileInfo(paths[i]).fileName()),
+                          cur ? QStringLiteral("  ← 当前") : QString());
+        }
+        if (!m_dir.isEmpty() && !paths.contains(QDir::cleanPath(QDir(m_dir).absolutePath())))
+            s += QStringLiteral("\n（当前用的是列表外的目录：%1）")
+                     .arg(QDir::toNativeSeparators(aiDirToStore(m_dir)));
+        qqSendText(s);
+        return true;
+    }
+
+    if (c.startsWith(QStringLiteral("新建插件"))) {
+        if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再建。")); return true; }
+        const QString name = argAfter(QStringLiteral("新建插件"));
+        if (name.isEmpty()) {
+            qqSendText(QStringLiteral("用法：[#新建插件 文件夹名]()\n（建在当前插件所在目录下，然后切过去）"));
+            return true;
+        }
+        QString err;
+        if (!newPluginNamed(name, &err)) {
+            qqSendText(QStringLiteral("⚠ 没建成：") + err);
+            return true;
+        }
+        qqSendText(QStringLiteral("✅ 建好了并切过去了：%1\n直接说要做什么，我在这写代码。")
+                       .arg(QDir::toNativeSeparators(aiDirToStore(m_dir))));
+        return true;
+    }
+
+    // 三个别名长度不同（4/5/5 字），必须按**真正命中的那个头**去截，否则少一个字就切歪
+    QString dirHead;
+    if (c.startsWith(QStringLiteral("指定文件夹")))      dirHead = QStringLiteral("指定文件夹");
+    else if (c.startsWith(QStringLiteral("切换插件")))   dirHead = QStringLiteral("切换插件");
+    else if (c.startsWith(QStringLiteral("打开文件夹"))) dirHead = QStringLiteral("打开文件夹");
+
+    if (!dirHead.isEmpty()) {
+        if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再切目录。")); return true; }
+        QString name = c.mid(dirHead.size()).trimmed();
+        // 给的是序号就按 [#文件夹列表]() 那套顺序取（手机上手打中文太费劲）
+        if (!name.isEmpty()) {
+            bool okNum = false;
+            const int idx = name.toInt(&okNum);
+            if (okNum) {
+                const QStringList paths = qqPluginDirPaths(m_dir);
+                if (idx < 1 || idx > paths.size()) {
+                    qqSendText(QStringLiteral("没有第 %1 个。发 [#文件夹列表]() 看看序号。").arg(idx));
+                    return true;
+                }
+                name = paths[idx - 1];
+            }
+        }
+        if (name.isEmpty()) {
+            // 没给名字：把现有插件文件夹列出来（带序号），省得用户猜
+            const QStringList paths = qqPluginDirPaths(m_dir);
+            QString hint = QStringLiteral("用法：[#指定文件夹 2]()（序号）或 [#指定文件夹 名字]()");
+            if (!paths.isEmpty()) {
+                const QString key = normPlugDir(m_dir);
+                hint += QStringLiteral("\n\n插件文件夹：");
+                for (int i = 0; i < paths.size(); ++i) {
+                    const bool cur = !key.isEmpty() && normPlugDir(paths[i]) == key;
+                    hint += QStringLiteral("\n[%1 %2]()%3")
+                                .arg(i + 1)
+                                .arg(qqMdSafe(QFileInfo(paths[i]).fileName()),
+                                     cur ? QStringLiteral("  ← 当前") : QString());
+                }
+            }
+            qqSendText(hint);
+            return true;
+        }
+        QString err;
+        if (!switchDirTo(name, &err)) {
+            qqSendText(QStringLiteral("⚠ 没切过去：") + err);
+            return true;
+        }
+        qqSendText(QStringLiteral("✅ 切到：%1").arg(QDir::toNativeSeparators(aiDirToStore(m_dir))));
+        return true;
+    }
+
+    // ── 到这里还是 # 开头的 = 指令没认出来（打错了 / 记混了）──
+    // 不能顺手当对话内容发给 AI —— 那既费钱又容易让模型去"解释"指令，直接回清单。
+    if (hashed) {
+        qqSendText(QStringLiteral("没这条指令：%1\n"
+                                  "（想把这句当对话内容发给 AI，去掉开头的 # 就行）\n\n")
+                       .arg(qqMdSafe(c)) + qqCmdHelp());
+        return true;
+    }
+
+    // ── 其余都当 AI 对话内容 ──
+    if (m_dir.isEmpty()) {
+        qqSendText(QStringLiteral("还没选插件目录。先发 [#指定文件夹 插件名]() 或 [#新建插件 名字]()。"));
+        return true;
+    }
+    if (t.isEmpty()) return true;
+
+    // QQ 发来的图：[image,name=xx,url=https://...] → 下到 tmp/ai_qq/ 换成 ![](本地路径)，
+    // 后面 climg 会把它压成 image_url 放进上下文（跟粘贴/加图片走同一条路）。
+    // 下载过程不吱声（用户要求：别回「收到图片正在下载」这种话），只有真下不下来才说一句。
+    QString say = t;
+    if (say.contains(QStringLiteral("[image"))) {
+        QStringList notes;
+        say = qqLocalizeImages(say, &notes);
+        if (!notes.isEmpty()) qqSendText(notes.join(QLatin1Char('\n')));
+        if (say.trimmed().isEmpty()) return true;
+    }
+
+    if (m_stream || m_run || m_drawing) {
+        // 忙 → 排队（沿用输入框那套 addmsg，下一轮请求自动带上）
+        addmsg += say + QLatin1Char('\n');
+        m_qqQueued = true;
+        qqSendText(QStringLiteral("⏳ 上一轮还在跑，这条已排队，跑完自动接着处理。"));
+        return true;
+    }
+
+    m_qqFromQq = true;                              // 这一串请求的回复要发回 QQ
+    m_qqTools.clear();
+    m_qqImages.clear();
+    onSendMessage_stream(say);
+    return true;
+}
+
+// QQ 指令用的「不弹框」新建插件
+bool AppWindow::newPluginNamed(const QString &rawName, QString *err)
+{
+    auto fail = [err](const QString &m) { if (err) *err = m; return false; };
+
+    const QString name = rawName.trimmed();
+    if (name.isEmpty()) return fail(QStringLiteral("名字是空的"));
+    if (name == QLatin1String(".") || name == QLatin1String(".."))
+        return fail(QStringLiteral("「%1」不能当文件夹名").arg(name));
+    const QString bad = QStringLiteral("\\/:*?\"<>|");
+    for (const QChar &c : name)
+        if (bad.contains(c)) return fail(QStringLiteral("名字里不能有 \\ / : * ? \" < > |"));
+
+    // 和「＋ 新建插件」同一套落点：当前插件目录的上一级，没有就程序目录/plugins
+    QString base;
+    if (!m_dir.isEmpty())
+        base = QFileInfo(QDir(m_dir).absolutePath()).absolutePath();
+    if (base.isEmpty() || !QDir(base).exists()) {
+        const QString appPlugins = QCoreApplication::applicationDirPath() + QStringLiteral("/plugins");
+        base = QDir(appPlugins).exists() ? appPlugins : QCoreApplication::applicationDirPath();
+    }
+
+    const QString target = QDir(base).filePath(name);
+    if (!QDir(target).exists() && !QDir().mkpath(target))
+        return fail(QStringLiteral("建不了文件夹 %1（检查路径和权限）")
+                        .arg(QDir::toNativeSeparators(target)));
+
+    return switchDirTo(target, err);
+}
+
+// QQ 指令用的「不弹框」切目录：先当路径，不行再按名字在 plugins/plugin/当前父目录里找
+bool AppWindow::switchDirTo(const QString &rawPath, QString *err)
+{
+    QString p = rawPath.trimmed();
+    if (p.isEmpty()) { if (err) *err = QStringLiteral("路径是空的"); return false; }
+    p.replace(QLatin1Char('\\'), QLatin1Char('/'));
+
+    QDir d(p);
+    if (!d.exists()) {
+        QStringList roots;
+        roots << QCoreApplication::applicationDirPath() + QStringLiteral("/plugins")
+              << QCoreApplication::applicationDirPath() + QStringLiteral("/plugin");
+        if (!m_dir.isEmpty())
+            roots << QFileInfo(QDir(m_dir).absolutePath()).absolutePath();
+
+        bool found = false;
+        for (const QString &r : roots) {
+            const QString cand = QDir(r).filePath(p);
+            if (QDir(cand).exists()) { d = QDir(cand); found = true; break; }
+        }
+        if (!found) {
+            if (err) *err = QStringLiteral("找不到这个文件夹：%1").arg(rawPath);
+            return false;
+        }
+    }
+
+    // 和 openFolder() 同一套「换目录 = 换上下文」的重置
+    m_dir = d.absolutePath();
+    if (!m_dir.endsWith('/')) m_dir += '/';
+
+    g_config["aicode_dir"] = aiDirToStore(m_dir);
+    m_prompt_tokens = 0;
+    m_completion_tokens = 0;
+    m_prompt_tokens_details = 0;
+    m_prompt_tokens2 = 0;
+    m_completion_tokens2 = 0;
+    m_prompt_tokens_details2 = 0;
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
+    saveConfig();
+
+    m_sessionId.clear();
+    m_sessionTitle.clear();
+    updatePathLabel();
+    Folder();
+    return true;
+}
+
 void AppWindow::clearChat()
 {
     if(m_dir.isEmpty()) return;
@@ -9116,6 +10504,7 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     s->buffer.clear();
     s->toolCallsMap.clear();
     s->toolArgs.clear();
+    s->allReasoning.clear();      // 重试就是趟新流：上一趟的思考别攒进来（QQ 转发用）
     s->dyc = false;
 
     // 构建请求体
@@ -9132,6 +10521,8 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     saveSessionNow();
     sxw.remove("usage");
     if (!addmsg.isEmpty()) {
+        // 排队那条如果是 QQ 来的，这一串的回复仍然要发回 QQ
+        if (m_qqQueued) { m_qqFromQq = true; m_qqQueued = false; }
         // 用户中途插话：只把这句话追加上去。别走 init_system(addmsg) ——
         // 那条路径会 removeimg()，把 AI 刚载入的图顺手剥掉。
         QJsonArray msgs = sxw["messages"].toArray();
@@ -9456,6 +10847,9 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
                 liu_text.reserve(64);
             }
             s->accumulatedReasoning.append(chunk);
+            // QQ 转发要的是「整轮思考原文」：accumulatedReasoning 一会儿就被清掉了，
+            // 这里单独攒一份（增量块直接首尾相接，别插换行）
+            if (s->allReasoning.size() < 200 * 1024) s->allReasoning += chunk;
             liu_text.append(chunk);
             if(liu_text.size()>40){
                 appendReasoningChunk(s, liu_text);
@@ -9664,6 +11058,7 @@ void AppWindow::onStreamFinished()
         // 中断时已有的正文在上面（函数开头）已经无条件 append 进 messages 了，这里不能再加一条：
         // 以前这块又拼了一遍同样的 assistantMsg（而且 tool_calls 给的是空数组），
         // 结果是每中断一次上下文里就多一份重复回复。现在只补回调就走。
+        if (m_qqFromQq) qqSendText(QStringLiteral("⏹ 已中断（正文里已有的部分就是当前进度）"));
         if (s->callback) s->callback("用户中断");
         finishStreamSession(s, false);
         return;
@@ -9748,6 +11143,7 @@ void AppWindow::onStreamFinished()
             tryNextStreamEndpoint(s);
             return;
         }
+        if (m_qqFromQq) qqSendText(QStringLiteral("❌ 出错：") + error);
         if (s->callback) s->callback(error);
         finishStreamSession(s, false);
         return;
@@ -9756,6 +11152,15 @@ void AppWindow::onStreamFinished()
     // 成功：如果还有工具调用待处理，执行工具并继续
     if (toolCallsArray.size()!=0) {
         s->toolCallPending = false;
+
+        // QQ：**先把这一轮的思考和正文发出去，再跑工具**。
+        // 画图/跑命令动辄几十秒，原来等工具跑完才 flush —— 手机上就是「一片静默，画完了
+        // 才冒出一大段思考 + 那句『我先画个图』」，顺序全反了。工具摘要留到跑完再发（要带 diff）。
+        if (m_qqFromQq) qqFlushSay(s->allReasoning, s->accumulatedContent);
+        s->allReasoning.clear();
+        s->accumulatedReasoning.clear();
+        s->accumulatedContent.clear();
+
         QJsonArray msgs = sxw["messages"].toArray();
         if (!msgs.isEmpty()) {
             QJsonObject last = msgs.last().toObject();
@@ -9864,6 +11269,9 @@ void AppWindow::onStreamFinished()
             }
         }
         // 继续请求，将工具结果送回模型
+        // （QQ 发起的任务：工具跑完了，🔧 摘要 + 画好的图现在发；思考/正文前面已经发过）
+        if (m_qqFromQq) qqFlushTools();
+        s->allReasoning.clear();
         s->accumulatedReasoning.clear();
         s->accumulatedContent.clear();
         s->toolCallsMap.clear();
@@ -9873,6 +11281,8 @@ void AppWindow::onStreamFinished()
     }
     if(!addmsg.isEmpty())
     {
+        if (m_qqFromQq) qqFlushTurn(s->allReasoning, s->accumulatedContent);
+        s->allReasoning.clear();
         s->accumulatedReasoning.clear();
         s->accumulatedContent.clear();
         s->toolCallsMap.clear();
@@ -9880,6 +11290,7 @@ void AppWindow::onStreamFinished()
         startStreamRequest(s, s->currentUrl, s->currentKey);
         return;
     }
+    if (m_qqFromQq) qqFlushTurn(s->allReasoning, s->accumulatedContent);
     if (s->callback) s->callback(QString());
     finishStreamSession(s, true);
 }
@@ -9887,6 +11298,9 @@ void AppWindow::onStreamFinished()
 void AppWindow::finishStreamSession(StreamSession *s, bool success)
 {
     Q_UNUSED(success);
+    // 这一串请求彻底结束：QQ 标记复位（工具轮之间不会走到这里，那里是 startStreamRequest 接着跑）
+    m_qqFromQq = false;
+    m_qqQueued = false;
     updateTokenStatus();      // 正常结束、中断、出错都刷一遍，数字不会停在上一轮
     m_stream.reset();
     updateSendBtn();          // 按钮回到「发送」（中断后也不会卡在「中断」）
@@ -9920,9 +11334,7 @@ void AppWindow::onSendMessage_stream(const QString &text)
             systemMsg["content"] = buildSystemPrompt();
             msgs.append(systemMsg);
         }
-        QJsonObject userMsg;
-        userMsg["role"] = "user";
-        userMsg["content"] = text;
+        QJsonObject userMsg = climg(text);      // 走 climg：带图（QQ 发来的 / 粘贴的）才会变成 image_url
         msgs.append(userMsg);
         sxw["messages"] = msgs;
         addMessage2(text, MessageType::User);
