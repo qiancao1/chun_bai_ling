@@ -90,6 +90,9 @@ QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
 ## v1.6.7.248  (2026-12-10)
+- 优化 内置ai 缓存率
+
+## v1.6.7.248  (2026-12-12)
 - 优化 unid 导致发送消息失败的问题
 - 更新 sdk
 - 优化 Ai插件 卡顿无响应问题

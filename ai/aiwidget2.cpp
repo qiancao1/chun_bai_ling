@@ -1655,18 +1655,16 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
         info->context_len=5;
     trimContextByMessageCount(baseContext, info->context_len); //限制上下文
 
-    // 本次请求的「已入上下文」基线条数：onAsyncReply 以它为界，只补齐请求期间新增的消息。
-    // 必须在 appendPendingMessageToContext 之后取 —— 待发的用户消息在这一步才进上下文，
-    // 并随即随下面的 aidb->put 一起落库。若仍沿用进本函数前的旧值（不含这批用户消息），
-    // 回调里就会把它们当成「本轮新增」再补一遍 → 同一条消息在上下文里出现两次。
-    const int savedMsgCount = baseContext["messages"].toArray().size();
+    // 「已入上下文」基线条数 / 落库挪到状态块注入之后（见下面），这里先不取。
 
-    aidb->put(info->appid+":"+openid, QJsonDocument(baseContext).toJson(QJsonDocument::Compact));
     convertContextImagesToBase64(baseContext);//图片转b64
 
 
     setSessionProcessing(openid, true);
 
+    // 向量记忆（私聊）：以前是往 system 消息尾巴上追加 —— 那等于每轮改一次系统提示词，
+    // 整段历史跟着掉出缓存。现在只攒到 extraState 里，和「管理员权限 / 长期日志」一起挂到上下文末尾。
+    QString extraState;
     if (ev.type==2 && info->xiangliang && !info->Embed_model.isEmpty()) {
 
         QString lastUserMsg;
@@ -1738,23 +1736,32 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
                     }
                     qDebug() <<"向量读取 "<< memoryText;
 
-                    QJsonArray newMsgs = baseContext["messages"].toArray();
-                    QJsonObject sysMsg;
-                    sysMsg["role"] = "system";
-                    sysMsg["content"] = memoryText;
-
-                    if (!newMsgs.isEmpty() && newMsgs[0].toObject()["role"].toString() == "system") {
-                        QJsonObject existing = newMsgs[0].toObject();
-                        existing["content"] = existing["content"].toString() + "\n\n" + memoryText;
-                        newMsgs[0] = existing;
-                    } else {
-                        newMsgs.prepend(sysMsg);
-                    }
-                    baseContext["messages"] = newMsgs;
+                    // 不再动 system 消息，整段交给末尾状态块
+                    extraState = memoryText;
                 }
             }
         }
     }
+
+    // ---- 易变内容挂到最末尾（系统提示词保持逐字不变，前缀缓存才命中）----
+    // 状态块只进本次请求，不进历史（否则一轮轮叠加）。
+    // 「管理员权限」只给用拟人人设的（自定义提示词的模式以前就没这段，别突然给它撤群能力）。
+    bool personaMode = false;
+    {
+        const QJsonArray _m = baseContext["messages"].toArray();
+        if (!_m.isEmpty() && _m[0].toObject()["role"].toString() == QLatin1String("system"))
+            personaMode = _m[0].toObject()["content"].toString().contains(QLatin1String("<system_instructions>"));
+    }
+    injectVolatileState(baseContext, buildVolatileState(info, ev.bot_admin && personaMode, extraState));
+
+    // 本次请求的「已入上下文」基线条数：onAsyncReply 以它为界，只补齐请求期间新增的消息。
+    // 必须在 appendPendingMessageToContext 之后取 —— 待发的用户消息在这一步才进上下文。
+    // 取的是**含状态块**的条数，落库的是**剥掉状态块**的副本：剥完若少了一条（上下文里本来
+    // 没有 user 消息、状态块自己顶了一条），那一条正好落在基线下，回调里不会被当成新增补进历史。
+    const int savedMsgCount = baseContext["messages"].toArray().size();
+
+    aidb->put(info->appid+":"+openid,
+              QJsonDocument(stripVolatileState(baseContext)).toJson(QJsonDocument::Compact));
 
     int timeoutMs = 180000;
     // 异步请求：发出后立即返回，worker 线程被放回去干别的活。

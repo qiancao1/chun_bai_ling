@@ -405,6 +405,14 @@ private:
 
 
     QJsonObject buildBaseContext(AccountInfo* info, const QString &Gid, const QString& openid, int type, bool bot_admin);
+
+    // ---- 易变内容（每轮可能变）不许写进系统提示词 ----
+    // 上下文缓存按 token 前缀命中，系统提示词排在最前：它一变，后面整段历史全部作废。
+    // 所以「管理员权限 / 长期日志 / 向量记忆」一律拼成一段状态块，挂到上下文最末尾
+    // （最后一条 user 消息的 content 尾部），落库前再剥掉。
+    QString buildVolatileState(AccountInfo *info, bool bot_admin, const QString &extra = QString());
+    void injectVolatileState(QJsonObject &context, const QString &text);   // 请求用（改了就地生效）
+    QJsonObject stripVolatileState(const QJsonObject &context);            // 落库用（返回剥掉的副本）
     void flushPendingMessages(const QString& openid,bool send);
 
     // flushPendingMessages 的后半段：决策结果出来之后（可能是异步回调里）接着走
