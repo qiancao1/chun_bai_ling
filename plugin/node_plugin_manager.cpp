@@ -386,6 +386,8 @@ QString NodePluginManager::processApiRequest(const QString& uuid, const QString&
     else if (method == "getJoinRequestList") api_id = 21;
     else if (method == "setGroupMute") api_id = 22;
     else if (method == "getMuteList") api_id = 23;
+    // 群公告列表（分页）：getGroupAnnounces(appid, 群openid, 游标="", 数量=10)
+    else if (method == "getGroupAnnounces" || method == "get_group_announces") api_id = 28;
 
     else if (method == "batchRemoveMembers") api_id = 24;
     else if (method == "getGroupBlacklist") api_id = 25;

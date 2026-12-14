@@ -89,6 +89,7 @@ class QQApi:
     API_ID_GET_GROUP_BLCKLIST=25;        #//获取群黑名单列表
     API_ID_GROUP_BLCKLIST=26;            #//修改黑名单列表 
     API_ID_RELOAD_PLUGIN=27;             #//重载 / 更新自己（参数1：空 或 插件市场 JSON）
+    API_ID_GET_GROUP_ANNOUNCES=28;        #//群公告列表（分页）：群openid, 游标, 数量
     def __init__(self, uuid: str):
         self.uuid = uuid
 
@@ -466,6 +467,26 @@ class QQApi:
         :return:  {"global_rule":{"mode":"none","schedule_rules":[],"recurring_rules":[]},"members":[{"member_openid":"486EFB457F0FF264FCB457418D962B83","mute_expire_at":"2026-08-11T11:02:12+08:00","username":"云猫猫💐","union_openid":"486EFB457F0FF264FCB457418D962B83"}]} #注意 union_openid 部分机器人可能是空 但是优先使用
         """
         return self._callback(self.API_ID_GET_MUTE_LIST_G, appid, group_openid)
+
+    def get_group_announces(self, appid: int, group_openid: str,
+                            cursor: str = "", limit: int = 10) -> Dict:
+        """
+        查询群公告列表（分页）。
+        :param appid: Bot appid
+        :param group_openid: 群 openid
+        :param cursor: 分页游标，首页传空串
+        :param limit: 单页数量，默认 10、最大 50（超出按 50；<=0 走框架默认 10）
+        :return: {"announces":[{"content":"公告测试","publish_time":"2026-12-03T16:31:08+08:00",
+                                "pinned":true,"publisher_openid":"B5D2...","publisher_name":"xxx",
+                                "read_count":2,"images":["https://..."],"type":"announcement"}],
+                  "next_cursor":""}
+                 type：announcement=公告 / instruction=入群须知（只在首页、排最前、read_count 恒 0）
+                 next_cursor 为空 = 没有更多
+        ⚠ 平台错误码 11253 = 应用无接口访问权限（仅白名单机器人可用）
+        """
+        limit_text = str(min(limit, 50)) if limit and limit > 0 else ""
+        return self._callback(self.API_ID_GET_GROUP_ANNOUNCES, appid,
+                              group_openid, cursor, limit_text)
         
     def remov_members(self, appid: int, group_openid: str,user_list : str,add_to_member_blacklist : bool) -> Dict:
         """
@@ -581,6 +602,13 @@ class QQApi:
     async def get_mute_list_g_async(self, appid: int, group_openid: str) -> Dict:
         """异步获取群禁言列表。"""
         return await self._call_async(self.API_ID_GET_MUTE_LIST_G, appid, group_openid)
+
+    async def get_group_announces_async(self, appid: int, group_openid: str,
+                                        cursor: str = "", limit: int = 10) -> Dict:
+        """异步查询群公告列表（分页）。cursor 首页传空串；limit 默认 10、最大 50。"""
+        limit_text = str(min(limit, 50)) if limit and limit > 0 else ""
+        return await self._call_async(self.API_ID_GET_GROUP_ANNOUNCES, appid,
+                                      group_openid, cursor, limit_text)
 
     async def remov_members_async(self, appid: int, group_openid: str, user_list: str,
                                   add_to_member_blacklist: bool) -> Dict:

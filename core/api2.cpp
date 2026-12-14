@@ -871,13 +871,19 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
         }
     }
     initjgt(json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
-    QString url = get_url(type,openid, "messages");
+    QString url;
+    url = get_url(type,openid, "messages");
+
 
 
     if(ctx.openid.isEmpty()) {
         return  PostSync(url, json,QString(), 30000);
     }
     QList<CosPutPoolEntry> cosPending = takeCosPutPending();   // 异步：pending 转交回调，HTTP 真正完成后才回池
+    if(reward){
+        json["reward_data"] = "...";
+        json["target_user_openid"] = is_wakeup;
+    }
     PostAsync(url, json, "", 30000,
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
@@ -1251,6 +1257,33 @@ QString QQBotClient::getjoin_request_list(const QString& group,int limit,const Q
 QString QQBotClient::getGroupRestrictChatSetting(const QString& group,Callback callbacks)
 {
     return Get(get_url(0,group,"restrict_chat_setting"), QString(), 10000,callbacks);
+}
+
+// ==================== 群公告 ====================
+// 查询群公告列表（分页）
+// 文档：https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_announces.get.html
+// GET /v2/groups/{group_openid}/announces?cursor=&limit=   频率 30 QPS
+// 返回 announces[]（按时间倒序，入群须知 type=instruction 只在首页且排最前）+ next_cursor（空=没有更多）
+// ⚠ 错误码 11253 = 应用无接口访问权限，仅白名单机器人可用
+QString QQBotClient::get_group_announces(const QString& group,const QString &cursor,int limit,Callback callbacks)
+{
+    if (group.isEmpty()) {
+        QJsonObject err;
+        err["code"]    = -1;
+        err["message"] = QStringLiteral("group_openid 为空");
+        const QString body = QString::fromUtf8(QJsonDocument(err).toJson(QJsonDocument::Compact));
+        if (callbacks) {
+            callbacks(body, QNetworkReply::ProtocolInvalidOperationError);
+            return QString();
+        }
+        return body;
+    }
+    if (limit <= 0)  limit = 10;      // 文档：默认 10
+    if (limit > 50)  limit = 50;      // 文档：最大 50
+    QString url = get_url(0, group, "announces") + "?limit=" + QString::number(limit);
+    if (!cursor.isEmpty())
+        url += "&cursor=" + cursor;   // 空游标不能拼（服务端按字面量当游标处理会返回空页）
+    return Get(url, QString(), 10000, callbacks);
 }
 
 //设置禁言——频道

@@ -95,6 +95,12 @@ const int API_ID_GROUP_BLCKLIST=26; //修改黑名单列表
 // 当场卸载会把脚下的地板拆了 —— 必须等这个调用返回、控制权交回框架之后再做。
 const int API_ID_RELOAD_PLUGIN=27;
 
+// 查询群公告列表（分页）：GET /v2/groups/{group_openid}/announces?cursor=&limit=
+// 参数：_1 群 openid、_2 分页游标（空串=首页）、_3 单页数量（空/非数字=10，上限 50）
+// 返回：{"announces":[{content,publish_time,pinned,publisher_openid,publisher_name,read_count,images[],type}],"next_cursor":""}
+// ⚠ 错误码 11253 = 应用无接口访问权限（仅白名单机器人可用）
+const int API_ID_GET_GROUP_ANNOUNCES=28;
+
 
 
 QString renderInThread(const QString &htmlContent,int width = 400) ;
@@ -1576,6 +1582,23 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
             break;
         }
         result = client->getjoin_request_list(text, 20, QString(), pluginAsyncCb(_7)).toStdString();
+        break;
+    }
+    // 查询群公告列表（api 28）：_1 群 openid、_2 游标（空=首页）、_3 单页数量（空/0=10，最大 50）
+    // 返回 announces[]（type=announcement 公告 / instruction 入群须知）+ next_cursor（空=没有更多）
+    // ⚠ 仅白名单机器人可用，否则平台回 11253
+    case API_ID_GET_GROUP_ANNOUNCES: {
+
+        QString text = toQString(_1);
+        if(text.isEmpty())
+        {
+            result ="获取群公告列表 参数1 群id不能是空";
+            break;
+        }
+        QString cursor = toQString(_2);
+        int limit = toInt(_3);          // 空串/nullptr → 0，交给下面按默认 10 处理
+
+        result = client->get_group_announces(text, cursor, limit, pluginAsyncCb(_7)).toStdString();
         break;
     }
     case API_ID_GET_GROUP_BLCKLIST: {

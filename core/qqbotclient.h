@@ -315,6 +315,9 @@ public:
 
     QString getjoin_request_list(const QString& group, int limit=20, const QString &cursor=QString(),Callback callbacks=Callback());
     QString getGroupRestrictChatSetting(const QString& group,Callback callbacks=Callback());
+    // 查询群公告列表（分页）：GET /v2/groups/{group_openid}/announces?cursor=&limit=
+    // limit 默认 10、最大 50；返回 announces[]（type=announcement 公告 / instruction 入群须知）+ next_cursor
+    QString get_group_announces(const QString& group, const QString &cursor=QString(), int limit=10, Callback callbacks=Callback());
 
     //支持异步api
 

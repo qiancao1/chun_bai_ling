@@ -19,6 +19,7 @@
 #include <QSyntaxHighlighter>
 #include <qplaintextedit.h>
 #include <QThread>            // m_execThread 需要完整类型（QThread::create/start）
+#include <QQueue>            // m_qqOut（每条消息自带发送目标）
 
 class FlowLayout;
 class QSplitter;
@@ -241,7 +242,18 @@ private:
     QLabel      *qqStateLabel = nullptr;    // 状态小字：对话模式开/关、目标 id
     int          m_qqAppid = 0;             // 绑定的机器人号（打开开关时落定）
     QString      m_qqOpenid;                // 绑定的用户（union_openid 或私聊 author.id，任一都认）
-    QString      m_qqSendId;                // 可发送目标（私聊 ev.groupId），收到消息时刷新
+    QString      m_qqSendId;                // 这一轮的发送目标（群=group_openid，私聊=user openid）
+    int          m_qqSendType = 2;          // 跟着消息来源走：0=群 2=私聊（哪来的回哪去）
+    // 群转发（2026-12-14）：本质上只是把「发送场景」从私聊扩成私聊/群二选一，
+    // **触发身份仍然只有上面那个 m_qqOpenid**（群里/私聊 ev.user 都是 union_openid，是同一个值）。
+    // 所以在群里 @机器人 发 [#设置会话群] → 只是记下「回哪个群」，不换人。
+    // 之后在**这个群**里 @机器人 说话才转工作台；别的群、别人 @ 一律 return false 交回原逻辑。
+    QString      m_qqGroupId;               // 会话群的 group_openid（空 = 只用私聊）
+    // 群里主动消息每月每群只有 4 条额度 → 优先用「被动回复」：带最近一条消息的 msgid。
+    // 官方限制同一条消息最多回 5 次，所以数着用，用完退回主动消息。
+    QString      m_qqLastMsgId;             // 最近一条消息的真实 msgid
+    qint64       m_qqLastMsgMs = 0;         // 上面那条的到达时刻（毫秒时间戳）
+    int          m_qqPassiveLeft = 0;       // 这个 msgid 还能被动回复几次
     bool         m_qqFromQq = false;        // 这一串请求是 QQ 发起的 → 回复要发回 QQ
     bool         m_qqQueued = false;        // 排着队的那条来自 QQ
     // QQ 那边没有人在电脑前点「确定」，所以它调 openSession 时不弹框：
@@ -250,7 +262,21 @@ private:
     QString      m_qqNoDialogErr;
     QStringList  m_qqTools;                 // 本轮工具摘要（"✏ 改 ui.py +18 −15"）
     QStringList  m_qqImages;                // 本轮画成功的图（要发回 QQ）
+    // QQ 发送串行队列：一条发完再发下一条。
+    // 不能连着调 send_msgAsync —— 两条几乎同时发出去时，QQ 那边谁先到全看网络/服务端，
+    // 会出现「审核卡片先到、🧠 思考后到」这种倒序（正文越大越容易后到）。
+    // ⚠ 每条都**在入队时**就把「发到哪」定死：泵是 300ms 后才取，中途切了群/私聊
+    //   不能再拿最新的 qqTargetId()，否则前面排着的正文会跑到新会话里去。
+    struct QqOutMsg {
+        QString text;
+        int     type = 2;          // 0=群 2=私聊
+        QString target;            // 群=group_openid，私聊=user openid
+    };
+    QQueue<QqOutMsg> m_qqOut;
+    QTimer      *m_qqOutTimer = nullptr;
+    void qqPumpOut();
     void qqBindRouter();                                        // 按设置把自己挂到 g_aiQqRouter
+    void qqSyncOwn();                                           // 告诉框架「现在接管的是哪个号 + 哪个人」
     void qqUpdateState();                                       // 刷新左栏那行状态文字
     void qqSendText(const QString &text, bool split = true);    // 发一条（长了自动按行分段）
     // 分两段发：qqFlushSay 在**执行工具之前**（否则画图几十秒，思考/正文拖到画完才到）；
@@ -258,8 +284,10 @@ private:
     void qqFlushSay(const QString &reason, const QString &content);    // 思考 + 正文
     void qqFlushTools();                                              // 工具摘要 + 画好的图
     void qqFlushTurn(const QString &reason, const QString &content);   // = Say + Tools（无工具的收尾轮）
+    QString qqTargetId() const;                                 // 这一轮的发送目标（群/私聊各自的目标）
     bool qqOnIncoming(int appid, int type, const QString &user,
-                      const QString &sendId, const QString &text);     // 收到 QQ 消息（线程安全）
+                      const QString &sendId, const QString &text,
+                      const QString &msgid);                     // 收到 QQ 消息（线程安全）
     // 审核（要执行命令前的确认框）转到 QQ：只有 QQ 发起的任务才接管，返回 true = 已处理
     bool qqAskForCommand(const QString &title, const QString &body, bool *ok);
     // 下面两个是 QQ 指令用的「不弹框」版本：onNewSession / openFolder 共用同一段核心逻辑

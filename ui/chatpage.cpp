@@ -49,6 +49,7 @@
 #include <QMutex>
 #include <memory>
 #include <QSignalBlocker>
+#include "groupannouncedialog.h"   // 「查看群公告」独立窗口
 
 // ---------- 会话列表左侧那排模式按钮的图标（纯代码画，不依赖图片资源） ----------
 // kind: 0 全量 / 1 群聊 / 2 私聊 / 3 频道 / 4 频道私聊 / 5 最近 / 6 新建聊天
@@ -1815,7 +1816,10 @@ static QString trimNetworkErrorTail(const QString &rsp)
 }
 
 // get_groups_info（api2.cpp:1094，GET /v2/groups/{group_openid}/info）
-// 返回：{"group_openid","group_name","group_finger_memo","group_class_text","group_tags":[…],"group_member_num"}
+// 返回：{"group_openid","group_name","group_finger_memo","group_class_text","group_tags":[…],
+//        "group_member_num","owner_openid","owner_union_openid"}
+// ⚠ owner_openid 是群主在本机器人下的 openid（不同机器人对同一个人取值不同）；
+//    owner_union_openid 跨应用稳定。
 static QString formatGroupInfoRsp(const QString &rsp)
 {
     const QString body = trimNetworkErrorTail(rsp);
@@ -1844,13 +1848,17 @@ static QString formatGroupInfoRsp(const QString &rsp)
     const QString memo = o.value("group_finger_memo").toString();
     const QString cls  = o.value("group_class_text").toString();
     const int     num  = o.value("group_member_num").toInt(0);
+    const QString owner   = o.value("owner_openid").toString();
+    const QString ownerUn = o.value("owner_union_openid").toString();
 
     QString t = "群资料：\n";
     t += QString("　　群名称：%1\n").arg(name.isEmpty() ? QString("未知") : name);
     t += QString("　　群人数：%1\n").arg(num > 0 ? QString::number(num) : QString("未知"));
     t += QString("　　群分类：%1\n").arg(cls.isEmpty()  ? QString("无") : cls);
     t += QString("　　群简介：%1\n").arg(memo.isEmpty() ? QString("无") : memo);
-    t += QString("　　群标签：%1").arg(tags.isEmpty()  ? QString("无") : tags.join("、"));
+    t += QString("　　群标签：%1\n").arg(tags.isEmpty()  ? QString("无") : tags.join("、"));
+    t += QString("　　群主 OpenID：%1\n").arg(owner.isEmpty()   ? QString("未知") : owner);
+    t += QString("　　群主 UnionOpenID：%1").arg(ownerUn.isEmpty() ? QString("未知") : ownerUn);
     return t;
 }
 
@@ -1959,6 +1967,7 @@ void ChatPage::showContactListContextMenu(const QPoint &pos)
 
         QAction *sztx = menu.addAction("设置群头像");
         QAction *qkxx = menu.addAction("查看群信息");
+        QAction *qkgg = menu.addAction("查看群公告");
 
         // 「从全量群删除」只在群里确实存在全量群记录时才给（普通群列表里的群也可能同时在）
         bool inAllGroups = false;
@@ -2018,7 +2027,10 @@ void ChatPage::showContactListContextMenu(const QPoint &pos)
                     QMessageBox box(QApplication::activeWindow());
                     box.setWindowTitle("群信息");
                     box.setIcon(QMessageBox::Information);
+                    box.setTextFormat(Qt::PlainText);
                     box.setText(text);
+                    // 群主 OpenID 是长串，允许选中复制
+                    box.setTextInteractionFlags(Qt::TextSelectableByMouse);
                     box.exec();
                 });
             };
@@ -2031,6 +2043,22 @@ void ChatPage::showContactListContextMenu(const QPoint &pos)
                                          (const QString &rsp, QNetworkReply::NetworkError) {
                 if (store(1, formatGroupBotStateRsp(rsp))) show();
             });
+        });
+
+        // --- 查看群公告：独立窗口，翻页/加载更多都在窗口里自己管
+        //     接口 GET /v2/groups/{group_openid}/announces（仅白名单机器人，否则 code=11253） ---
+        connect(qkgg, &QAction::triggered, this, [this, id, appid, groupName]() {
+            if (id.isEmpty()) {
+                QMessageBox::warning(this, "错误", "未获取到群ID");
+                return;
+            }
+            QQBotClient *client = m_botClients.value(appid, nullptr);
+            if (!client) {
+                QMessageBox::warning(this, "错误",
+                                     QString("未找到 appid=%1 对应的机器人，无法查询群公告").arg(appid));
+                return;
+            }
+            GroupAnnounceDialog::showFor(client, id, groupName, this);
         });
 
         // --- 从全量群删除（只删本地记录，不会退群） ---

@@ -132,6 +132,7 @@ set(PROJECT_SOURCES_ALL
     core/lottery.cpp core/lottery.h
     ui/accountpage.cpp ui/accountpage.h ui/addaccountdialog.cpp ui/addaccountdialog.h
     ui/cardwidget.cpp ui/cardwidget.h ui/chatpage.cpp ui/chatpage.h
+    ui/groupannouncedialog.cpp ui/groupannouncedialog.h
     ui/flowlayout.cpp ui/flowlayout.h ui/homepage.cpp ui/homepage.h
     ui/logpage.cpp ui/logpage.h ui/pluginpage.cpp ui/pluginpage.h
     ui/ruleeditdialog.cpp ui/ruleeditdialog.h

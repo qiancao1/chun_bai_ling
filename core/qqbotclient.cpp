@@ -1475,6 +1475,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     QJsonObject d = payload.value("d").toObject();
 
     ev.groupId = d.value("group_openid").toString();
+    if(ev.groupId.isEmpty()) ev.groupId = payload.value("group_openid").toString();
     // 默认值
     ev.type = -1;
     ev.subType = 0;
@@ -1738,19 +1739,15 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
             }
         }
     }
-
-
     else if (ev.msgType == "GROUP_MSG_REJECT") {
         ev.type = 4; ev.subType = 10;
-
-        ev.user = d.value("op_member_openid").toString();
-        ev.msg="群主动消息被拒绝(已弃用)";
+        ev.user = payload.value("op_member_openid").toString();
+        ev.msg="群主动消息被拒绝";
     }
-    else if (ev.msgType == "GROUP_MSG_RECEIVE") {
+    else if (ev.msgType == "GROUP_BOT_PROACTIVE_MSG_CHANGE") {
         ev.type = 4; ev.subType = 11;
-
-        ev.user = d.value("op_member_openid").toString();
-        ev.msg="群主动消息被同意(已弃用)";
+        ev.user = payload.value("op_member_openid").toString();
+        ev.msg="群主动消息被同意";
     }
      // ========== 6. 消息删除事件 ==========
     else if (ev.msgType == "MESSAGE_DELETE") {
@@ -1909,7 +1906,28 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
         m_info->ad_watched++;
         m_info->ad_watched_day++;
     }
+    else if (ev.msgType == "GROUP_BOT_PERMISSION_CHANGE") {
+        ev.user = payload.value("op_member_openid").toString();
+        ev.msg = "机器人 群管权限调整";
+        ev.type=20;
+    }
+    else if (ev.msgType == "GROUP_MEMBER_ROLE_CHANGE") {
+        ev.user = payload.value("member_openid").toString();
+        QString type = payload.value("member_role").toString();
+        bool admin = (type == "admin");
 
+        if(ev.user==m_info->unid)
+        {
+            ev.bot_admin = admin;
+            if(admin) ev.msg = "机器人被设置为管理";
+            else ev.msg = "机器人被取消管理";
+        }else{
+            if(admin) ev.msg = "该用户被设置为管理员";
+            else ev.msg = "该用户被取消管理";
+        }
+
+        ev.type=19;
+    }
     else {
         ev.type = 99;
         ev.extra = text;
@@ -1954,36 +1972,13 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     if(ev.msg=="广告积分")
     {
         QString text = "点击下发按钮查看广告 完成后可获得1000铃铛";
-        if(ev.type==2){
-
-            send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,ev.user,false,0,false,[this,ev](const QString &resp,auto){
-                if(resp.contains("message")){
-                    QString text = resp;
-                    send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
-                }
-            });
-            return;
-        }
-        text = "当前广告积分 仅限私聊可用 请前往私聊 查看\n如果你仍然要查看群的 可以发送[广告积分2]()";
-        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
-        return ;
-    }
-    if(ev.msg=="广告积分2")
-    {
-        QString text = "点击下发按钮查看广告 完成后可获得1000铃铛";
-        if(ev.type==2 || ev.type==0){
-
-            send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,ev.user,false,0,false,[this,ev](const QString &resp,auto){
-                if(resp.contains("message")){
-                    QString text = resp;
-                    send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
-                }
-            });
-            return;
-        }
-        text = "当前广告积分 仅限私聊可用 请前往私聊 查看\n如果你仍然要查看群的 可以发送[广告积分2]()";
-        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
-        return ;
+        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,ev.user,false,0,false,[this,ev](const QString &resp,auto){
+            if(resp.contains("message")){
+                QString text = resp;
+                send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
+            }
+        });
+        return;
     }
 
     if(ev.msg=="更新日志" && !m_info->gxrz.isEmpty())
@@ -1991,13 +1986,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
         send_msgAsync(ev.type,ev.groupId,"[私有指令]",m_info->gxrz,ev.msgId);
         return ;
     }
-    // 抽奖五指令（#参与抽奖 / #我的抽奖 / #领取抽奖 / #历史抽奖 / #抽奖名单）
-    // 只有 # 开头才可能命中，不是就返回 false 继续往下走
     if (handleLottery(ev)) return;
-
-    // 签到：配置在「群管 → 签到」（普通文本 = 模板 +1000/天，或 #python 脚本自定义加多少）
-    // 先领「签到聚合」token，再跑内置签到 —— 内置那句也塞进同一条「#签到结果」；
-    // 之后交给**插件**的 msgid 会再被打成 "|S<token>|<真实msgid>"，插件回执同样并进来。
     int signAggTok = 0;
     if(ev.msg=="签到")
     {
@@ -2179,16 +2168,8 @@ bool QQBotClient::neizev(const QJsonObject &d,MessageEvent &ev)
 
     mes.Color_0 = Color_1;
     mes.name = QString("%1(%2)").arg(ev.nickname).arg(ev.user_int);
-
     ev.log = g_logdb[tabIndex] ->appendLog(m_info->appid,ev.groupId,mes);
 
-    // 被动回复 msgid 登记（2026-11-13：纯内存，不再反扫日志库）
-    //   · 群：只登记「全量群」—— fullType 就是 GROUP_MESSAGE_CREATE，代表这个群当前是全量模式；
-    //     非全量群（仅 @ 才收到）没有主动推送能力，也就用不上被动额度，不记。
-    //   · 好友私聊：批量推送好友也走「混合发送」，保留登记（窗口 1 小时）。
-    //   · 频道（1/3）不登记：批量推送不覆盖频道。
-    //   ⚠ 必须在下面把 ev.msgId 包装成 "type|seq|id" 之前登记，否则存进去的是包装串。
-    //   ⚠ 机器人自己发的消息走 api2.cpp，不经过这里 → plugin_ch 不会被当成 ch 记进去。
     if (ev.subType == 0 && !ev.groupId.isEmpty() && !ev.msgId.isEmpty()
         && ((ev.type == 0 && ev.fullType) || ev.type == 2))
     {

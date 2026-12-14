@@ -58,7 +58,7 @@
 #include "memkv.h"
 #include <QPointer>
 #include <functional>        // g_aiQqRouter（AI 工作台 QQ 对话模式的路由回调）
-#include <atomic>            // g_aiQqOwning（工作台是否接管私聊，botnomsg 只读）
+#include <atomic>            // aiQqOwnSet/aiQqOwnMatch 内部用（工作台接管了谁的私聊）
 
 #include "set.h"
 #include "websocketserver.h"
@@ -216,10 +216,12 @@ extern std::function<bool(int appid, int type, const QString &user,
                           const QString &sendId, const QString &text,
                           const QString &msgid)> g_aiQqRouter;
 
-// 工作台是否正在接管私聊（开关打开 + appid/openid 都填了）。AppWindow 负责写，别人只读。
-// botnomsg 用它兜住「未命中兜底」：工作台接管后私聊里的一句普通聊天本来就不该被算成
-// 「没听懂指令」，更不能在 5 秒后补一句「找不到指令」—— 这是那句提示唯一还剩的漏口。
-extern std::atomic_bool g_aiQqOwning;
+// 工作台正在接管**哪个号 + 哪个私聊对象**（AppWindow 写，botnomsg 只读）。
+// ⚠ 必须按人判，不能用一个全局 bool：早期版本就是 bool，结果工作台一进对话模式，
+// **所有人的私聊**都不再触发「未命中兜底」（别人问一句就彻底没回应）。
+// ids 里放两种写法（union_openid / author.id），events 里这两个字段都可能是配置值。
+void aiQqOwnSet(int appid, const QStringList &ids, bool owned);   // owned=false 或 ids 空 = 交还
+bool aiQqOwnMatch(int appid, int type, const QString &openid);    // 这条私聊是不是工作台在管
 
 extern bool 强制审核昵称;
 extern double totalMemMB;

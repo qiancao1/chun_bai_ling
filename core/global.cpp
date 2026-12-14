@@ -44,9 +44,45 @@
 std::function<bool(int, int, const QString &, const QString &, const QString &, const QString &)>
     g_aiQqRouter;
 
-// 工作台接管私聊期间为 true（AppWindow 写）。botnomsg 只据此跳过「未命中兜底」——
-// 私聊里的普通聊天由 AI 接手，不该再被算成「没命中指令」补一句提示。
-std::atomic_bool g_aiQqOwning{false};
+// 工作台接管的私聊目标（AppWindow 写）。**必须带 appid + openid**：
+// 早先只是个全局 bool，结果工作台一进对话模式，所有人的私聊都不再兜底了 ——
+// 别人问一句「你好」，机器人彻底没反应（那条兜底本来是唯一的回音）。
+namespace {
+struct AiQqOwnBox {
+    QMutex      mtx;
+    int         appid = 0;
+    QStringList ids;
+};
+AiQqOwnBox &aiQqOwn() { static AiQqOwnBox b; return b; }
+}
+
+void aiQqOwnSet(int appid, const QStringList &ids, bool owned)
+{
+    AiQqOwnBox &b = aiQqOwn();
+    QMutexLocker l(&b.mtx);
+    if (!owned || appid <= 0) {
+        b.appid = 0;
+        b.ids.clear();
+        return;
+    }
+    b.appid = appid;
+    b.ids.clear();
+    for (const QString &id : ids)
+        if (!id.trimmed().isEmpty()) b.ids << id.trimmed();
+}
+
+bool aiQqOwnMatch(int appid, int type, const QString &openid)
+{
+    // type=2 私聊（openid = 对方 openid），type=0 群（openid = 群 group_openid；
+    // botnomsg 收到群消息时传进来的第 3 参就是它）。频道 1/3 不接。
+    if (type != 0 && type != 2) return false;
+    AiQqOwnBox &b = aiQqOwn();
+    QMutexLocker l(&b.mtx);
+    if (b.appid <= 0 || b.ids.isEmpty() || appid != b.appid) return false;
+    for (const QString &id : b.ids)
+        if (id.compare(openid, Qt::CaseInsensitive) == 0) return true;
+    return false;
+}
 
 bool 框架退出=false;
 bool g_restartRequested=false;
@@ -80,6 +116,11 @@ int mapTypeToTabIndex(int type)
         return 3;
     case 3:
         return 4;
+    case 18: //有人申请加群
+        return 1;
+    case 19: //管理员更变 日志添加到 群里面
+        return 1;
+
     default:
         return 0;
     }
@@ -573,10 +614,9 @@ static QString hintFillFallback(const QString &tpl, const QString &userText, int
 
 void botnomsg(int appid,int type,const QString &openid,const QString &msgid,int addint)
 {
-    // AI 工作台接管了这个号的私聊 → 私聊的「未命中兜底」一律不发。
-    // 私聊本来就是跟机器人说话，一句普通聊天被算成「没听懂指令」、5 秒后再补一句
-    // 「找不到指令…」，是手机上最扎眼的噪音（工作台那边其实已经在回答了）。
-    if (type == 2 && g_aiQqOwning.load(std::memory_order_relaxed)) return;
+    // AI 工作台接管了**这个号 + 这一个人的**私聊 → 这条私聊的「未命中兜底」不发。
+    // ⚠ 一定按人判：别人的私聊没人在管，那句兜底是人家的唯一回音，不能跟着一起吞。
+    if (aiQqOwnMatch(appid, type, openid)) return;
 
     if (!m_botClients.contains(appid)) return;
     QQBotClient *c = m_botClients[appid];
@@ -620,8 +660,9 @@ void botnomsg(int appid,int type,const QString &openid,const QString &msgid,int 
                 m_openidTimers.remove(openid);  // 先移除自身
 
                 // 到点时重新判一遍：期间可能已经被别的处理者吃掉（状态位 >=200），
-                // 或者工作台刚接管私聊 —— 这两种都不该再追问「是不是没听懂指令」。
-                if (type == 2 && g_aiQqOwning.load(std::memory_order_relaxed)) {
+                // 或者这条私聊正好是工作台接管的那个人的 —— 这两种都不该再追问
+                // 「是不是没听懂指令」。
+                if (aiQqOwnMatch(appid, type, openid)) {
                     timer->deleteLater();
                     return;
                 }
@@ -2530,18 +2571,27 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
     // **内置指令、黑名单、违禁词、关键词、插件分发一个都不走** —— 用户要求「不进指令处理」。
     // 没配、没进对话模式、换了个号或换了个人 → 回调自己 return false，这里零影响。
     // 只在「内置指令」之前拦：一旦进去了，「新建插件」这类词可能先被别的内置指令吃掉。
-    if (g_aiQqRouter
-        && g_aiQqRouter(info->appid_int, ev.type, ev.user, ev.groupId, ev.msg, ev.msgId))
+    // msgId 可能是包装过的（"|S<token>|<真实msgid>"，签到聚合用）—— 工作台要靠它做**被动回复**，
+    // 传下去的一律是真实 msgid，带 | 的拼进 URL 只会换来一个 400。
+    const QPair<int, QString> wrMsg = splitWrappedMsgId(ev.msgId, ev.type);
+    // ⚠ 群里必须**真的 @了机器人**才转工作台：GROUP_MESSAGE_CREATE 是**全量群消息**
+    // （机器人在群里有管理员/接全量权限时，谁说话都推一份，不 @ 也推），
+    // 不判 ev.at_you 就会把整个群的闲聊都吃进工作台 —— 你随便说句话它就开始回。
+    // GROUP_AT_MESSAGE_CREATE 本身就是「@机器人」事件（QQ 只在 @ 时才推），直接放行，
+    // 不依赖 at_you 解析成不成功（m_info->unid 没拿到时 at_you 可能漏判）。
+    const bool groupNoAt = (ev.type == 0 && !ev.at_you
+                            && ev.msgType != QLatin1String("GROUP_AT_MESSAGE_CREATE"));
+    if (!groupNoAt && g_aiQqRouter
+        && g_aiQqRouter(info->appid_int, ev.type, ev.user, ev.groupId, ev.msg, wrMsg.second))
     {
         // 这条已经被工作台吃掉了，得把「未命中兜底」两条路都掐掉，
         // 否则 QQ 上会紧跟着冒出模板里那句（常见写法「无指令回应」）：
         //   ① 之前没被处理的消息还挂着按 openid 的 5 秒延迟定时器 → 先撤掉；
         //   ② 本条状态位记成「已处理」（250）→ botnomsg 判 n>=250 就直接 return。
         cancelTimer(ev.groupId);
-        const QPair<int, QString> wr = splitWrappedMsgId(ev.msgId, ev.type);
-        if (wr.first >= 0 && ev.type >= 0
+        if (wrMsg.first >= 0 && ev.type >= 0
             && ev.type + 1 < static_cast<int>(g_logdb.size()) && g_logdb[ev.type + 1])
-            g_logdb[ev.type + 1]->incrementBufferStatus2(static_cast<uint64_t>(wr.first), 250);
+            g_logdb[ev.type + 1]->incrementBufferStatus2(static_cast<uint64_t>(wrMsg.first), 250);
         return;
     }
 
