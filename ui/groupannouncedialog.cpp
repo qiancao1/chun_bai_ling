@@ -5,8 +5,16 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QTextBrowser>
+#include <QScrollArea>
 #include <QScrollBar>
 #include <QMessageBox>
+#include <QFileDialog>
+#include <QBuffer>
+#include <QImage>
+#include <QImageReader>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -18,7 +26,10 @@
 #include <QApplication>
 
 #include "qqbotclient.h"
+#include "netmanager.h"
 #include "themecolors.h"
+
+static const int kViewerMaxBytes = 32 * 1024 * 1024;   // 单张图上限
 
 // Get() 失败时会把网络错误拼在响应末尾，解析前先切掉
 static QString stripNetworkTail(const QString &rsp)
@@ -38,10 +49,14 @@ static QString htmlEscape(const QString &s)
     return t;
 }
 
-// 单条公告 → HTML 片段。
+// ============================================================
+// 单条公告 → HTML 片段
 // 字段：type(announcement 公告 / instruction 入群须知) content publish_time pinned
-//       publisher_openid publisher_name read_count images[]
-static QString buildAnnounceBlock(int idx, const QJsonObject &a, bool first)
+//       publisher_openid publisher_name read_count images[]（[]string，每项一张图的 URL）
+// imgIdxs = 这条公告的图片在 m_images 里的下标；这里只渲染成可点文字，不下载
+// ============================================================
+static QString buildAnnounceBlock(int idx, const QJsonObject &a, bool first,
+                                  const QVector<int> &imgIdxs)
 {
     const QString sub  = ThemeColors::value("text_sub").name();
     const QString sub2 = ThemeColors::value("text_sub2").name();
@@ -64,7 +79,7 @@ static QString buildAnnounceBlock(int idx, const QJsonObject &a, bool first)
     if (pinned)
         head << QString("<span style=\"color:%1\">[置顶]</span>").arg(acc);
 
-    // 次行：时间 · 发布者 · 阅读数 · 附图
+    // 次行：时间 · 发布者 · 阅读数
     QStringList meta;
     const QString pt = a.value("publish_time").toString();
     const QDateTime dt = QDateTime::fromString(pt, Qt::ISODate);
@@ -80,8 +95,19 @@ static QString buildAnnounceBlock(int idx, const QJsonObject &a, bool first)
     if (!instruction && a.contains("read_count"))
         meta << QString("阅读 %1").arg(a.value("read_count").toInt());
 
-    const int imgN = a.value("images").toArray().size();
-    if (imgN > 0) meta << QString("附图 %1 张").arg(imgN);
+    // 图片行：只给可点文字，点了才去下载（不预加载）
+    QString imgHtml;
+    if (!imgIdxs.isEmpty()) {
+        QStringList cells;
+        int seq = 0;
+        for (int gi : imgIdxs) {
+            ++seq;
+            cells << QString("<a href=\"qiancao-img:%1\">[图片 %2]</a>")
+                         .arg(QString::number(gi), QString::number(seq));
+        }
+        imgHtml = QString("<p style=\"margin-top:3px;margin-bottom:2px\"><span style=\"font-size:11px;color:%1\">附图（点开查看）：</span>&nbsp;%2</p>")
+                      .arg(sub, cells.join("&nbsp;&nbsp;"));
+    }
 
     QString html;
     if (!first)
@@ -91,10 +117,254 @@ static QString buildAnnounceBlock(int idx, const QJsonObject &a, bool first)
                 .arg(head.join("&nbsp;&nbsp;"), sub, QString::number(idx));
     html += QString("<p style=\"margin-top:0;margin-bottom:7px\"><span style=\"font-size:11px;color:%1\">%2</span></p>")
                 .arg(sub, meta.join(" &nbsp;·&nbsp; "));
-    html += QString("<p style=\"margin-top:0;margin-bottom:6px\">%1</p>").arg(content);
+    html += QString("<p style=\"margin-top:0;margin-bottom:4px\">%1</p>").arg(content);
+    html += imgHtml;
     html += QString("</div>");
     return html;
 }
+
+namespace {
+
+// ============================================================
+// 看图窗口：一条公告的所有图片，左右切换 / 适应窗口 / 另存
+// 图片在这一步才真正下载（列表里不预加载）
+// 不用 Q_OBJECT（全部用 lambda 连，省一次 moc）
+// ============================================================
+class AnnImageViewer : public QDialog
+{
+public:
+    AnnImageViewer(const QString &groupName, const QVector<AnnImageItem> &items,
+                   int pos, QWidget *parent)
+        : QDialog(parent), m_groupName(groupName), m_items(items), m_pos(pos)
+    {
+        setWindowTitle("公告图片");
+        resize(880, 680);
+        setMinimumSize(420, 320);
+        setAttribute(Qt::WA_DeleteOnClose, true);
+
+        ThemeColors::applyTo(this, QString::fromUtf8(R"(
+            QDialog {
+                background: #F7EFE5;
+            }
+            QLabel {
+                background: transparent;
+                color: #344054;
+            }
+            QLabel#annImgCanvas {
+                background: #FFFCF8;
+                border: 1px solid #EEDCCA;
+                border-radius: 8px;
+                color: #8A94A6;
+            }
+            QScrollArea {
+                border: none;
+                background: transparent;
+            }
+            QPushButton {
+                background: #FFF9F2;
+                color: #344054;
+                border: 1px solid #E6D4C0;
+                border-radius: 8px;
+                padding: 6px 14px;
+            }
+            QPushButton:hover {
+                background: #FFF0DE;
+            }
+            QPushButton:disabled {
+                color: #A6A296;
+            }
+        )"));
+
+        QVBoxLayout *root = new QVBoxLayout(this);
+        root->setContentsMargins(14, 12, 14, 10);
+        root->setSpacing(8);
+
+        m_title = new QLabel(this);
+        m_title->setWordWrap(true);
+        root->addWidget(m_title);
+
+        m_scroll = new QScrollArea(this);
+        m_scroll->setWidgetResizable(true);
+        m_scroll->setAlignment(Qt::AlignCenter);
+        m_canvas = new QLabel(this);
+        m_canvas->setObjectName("annImgCanvas");
+        m_canvas->setAlignment(Qt::AlignCenter);
+        m_canvas->setText("加载中…");
+        m_scroll->setWidget(m_canvas);
+        root->addWidget(m_scroll, 1);
+
+        QHBoxLayout *bar = new QHBoxLayout;
+        bar->setContentsMargins(0, 0, 0, 0);
+        m_prevBtn = new QPushButton("上一张", this);
+        m_nextBtn = new QPushButton("下一张", this);
+        m_fitBtn  = new QPushButton("原始大小", this);
+        QPushButton *saveBtn  = new QPushButton("另存为…", this);
+        QPushButton *closeBtn = new QPushButton("关闭", this);
+        bar->addWidget(m_prevBtn);
+        bar->addWidget(m_nextBtn);
+        bar->addWidget(m_fitBtn);
+        bar->addStretch(1);
+        bar->addWidget(saveBtn);
+        bar->addWidget(closeBtn);
+        root->addLayout(bar);
+
+        connect(m_prevBtn, &QPushButton::clicked, this, [this]() { step(-1); });
+        connect(m_nextBtn, &QPushButton::clicked, this, [this]() { step(1);  });
+        connect(m_fitBtn,  &QPushButton::clicked, this, [this]() {
+            m_fit = !m_fit;
+            applyPixmap();
+            updateChrome();
+        });
+        connect(saveBtn,  &QPushButton::clicked, this, [this]() { saveCurrent(); });
+        connect(closeBtn, &QPushButton::clicked, this, [this]() { close(); });
+
+        updateChrome();
+        loadCurrent();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *e) override
+    {
+        QDialog::resizeEvent(e);
+        if (m_fit) applyPixmap();   // 适应模式下跟着窗口缩放
+    }
+
+private:
+    void updateChrome()
+    {
+        m_prevBtn->setEnabled(m_pos > 0);
+        m_nextBtn->setEnabled(m_pos + 1 < m_items.size());
+        m_fitBtn->setText(m_fit ? "原始大小" : "适应窗口");
+
+        const QString group = m_groupName.isEmpty() ? QString("群公告") : m_groupName;
+        QString title = QString("%1 · 第 %2 条公告 · 图 %3/%4")
+                            .arg(group)
+                            .arg(m_items.value(m_pos).annIdx)
+                            .arg(m_pos + 1)
+                            .arg(m_items.size());
+        const QString cap = m_items.value(m_pos).caption;
+        if (!cap.isEmpty())
+            title += QString("\n%1").arg(cap);
+        m_title->setText(title);
+    }
+
+    void step(int delta)
+    {
+        const int np = m_pos + delta;
+        if (np < 0 || np >= m_items.size()) return;
+        m_pos = np;
+        updateChrome();
+        loadCurrent();
+    }
+
+    void loadCurrent()
+    {
+        ++m_seq;                       // 让还在路上的旧响应作废
+        m_raw.clear();
+        m_pm = QPixmap();
+        m_canvas->setPixmap(QPixmap());
+        m_canvas->setText("加载中…");
+        if (m_pos < 0 || m_pos >= m_items.size()) return;
+
+        const QString url = m_items.at(m_pos).url;
+        if (url.isEmpty()) { m_canvas->setText("这条公告没有图片地址"); return; }
+
+        const int seq = m_seq;
+        QPointer<AnnImageViewer> self(this);
+        NetManager::instance()->downloadAsync(url, kViewerMaxBytes, 30000,
+            [self, seq](const QByteArray &data, bool tooBig, QNetworkReply::NetworkError err) {
+                if (!self) return;
+                QMetaObject::invokeMethod(self.data(), [self, seq, data, tooBig, err]() {
+                    if (self) self->onData(seq, data, tooBig, err);
+                }, Qt::QueuedConnection);
+            });
+    }
+
+    void onData(int seq, const QByteArray &data, bool tooBig,
+                QNetworkReply::NetworkError err)
+    {
+        if (seq != m_seq) return;      // 已经切到别的图了
+        if (tooBig)                    { m_canvas->setText("图片太大（超过 32MB），未加载"); return; }
+        if (err != QNetworkReply::NoError || data.isEmpty()) {
+            m_canvas->setText("图片下载失败，链接可能已过期");
+            return;
+        }
+        m_raw = data;
+        QPixmap pm;
+        if (!pm.loadFromData(data)) { m_canvas->setText("图片解码失败（格式不支持）"); return; }
+        m_pm = pm;
+        applyPixmap();
+    }
+
+    void applyPixmap()
+    {
+        if (m_pm.isNull()) return;
+        if (m_fit) {
+            QSize area = m_scroll->viewport()->size() - QSize(6, 6);
+            if (area.width() < 80 || area.height() < 80) area = QSize(640, 480);
+            m_canvas->setPixmap(m_pm.scaled(area, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        } else {
+            m_canvas->setPixmap(m_pm);
+        }
+        setWindowTitle(QString("公告图片 - %1 × %2%3")
+                       .arg(m_pm.width()).arg(m_pm.height())
+                       .arg(m_fit ? "（适应窗口）" : "（原始大小）"));
+    }
+
+    void saveCurrent()
+    {
+        if (m_pm.isNull()) {
+            QMessageBox::information(this, "另存为", "图片还没加载完");
+            return;
+        }
+        // 后缀按真实格式来（qpic 链接末尾可能没有扩展名）
+        QString suffix = "png";
+        if (!m_raw.isEmpty()) {
+            QBuffer buf(&m_raw);
+            buf.open(QIODevice::ReadOnly);
+            QImageReader reader(&buf);
+            const QByteArray fmt = reader.format();
+            if (!fmt.isEmpty()) suffix = (fmt == "jpeg") ? QString("jpg") : QString::fromLatin1(fmt);
+        }
+        const QString base = QString("公告图_第%1条_%2")
+                                 .arg(m_items.value(m_pos).annIdx)
+                                 .arg(m_pos + 1);
+        const QString def = QDir::homePath() + "/" + base + "." + suffix;
+        const QString path = QFileDialog::getSaveFileName(
+                    this, "另存为", def,
+                    QString("图片 (*.%1);;所有文件 (*.*)").arg(suffix));
+        if (path.isEmpty()) return;
+
+        bool ok = false;
+        if (!m_raw.isEmpty() && path.endsWith("." + suffix, Qt::CaseInsensitive)) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                ok = (f.write(m_raw) == m_raw.size());
+                f.close();
+            }
+        } else {
+            ok = m_pm.save(path);   // 换了格式就让 Qt 转码
+        }
+        if (!ok) QMessageBox::warning(this, "另存为", "保存失败，检查目录权限");
+    }
+
+    QString    m_groupName;        // 窗口标题里用
+    QVector<AnnImageItem> m_items;
+    int        m_pos = 0;
+    int        m_seq = 0;
+    bool       m_fit = true;
+    QByteArray m_raw;
+    QPixmap    m_pm;
+
+    QLabel       *m_title   = nullptr;
+    QScrollArea  *m_scroll  = nullptr;
+    QLabel       *m_canvas  = nullptr;
+    QPushButton  *m_prevBtn = nullptr;
+    QPushButton  *m_nextBtn = nullptr;
+    QPushButton  *m_fitBtn  = nullptr;
+};
+
+} // namespace
 
 GroupAnnounceDialog::GroupAnnounceDialog(QQBotClient *client, const QString &groupId,
                                          const QString &groupName, QWidget *parent)
@@ -104,8 +374,8 @@ GroupAnnounceDialog::GroupAnnounceDialog(QQBotClient *client, const QString &gro
     , m_groupName(groupName)
 {
     setWindowTitle(QString("群公告 - %1").arg(groupName.isEmpty() ? groupId : groupName));
-    resize(760, 640);
-    setMinimumSize(520, 400);
+    resize(760, 660);
+    setMinimumSize(520, 420);
 
     ThemeColors::applyTo(this, QString::fromUtf8(R"(
         QDialog {
@@ -200,11 +470,23 @@ GroupAnnounceDialog::GroupAnnounceDialog(QQBotClient *client, const QString &gro
 
     m_view = new QTextBrowser(this);
     m_view->setObjectName("annView");
-    m_view->setOpenExternalLinks(true);   // 公告里的 http 链接交给系统浏览器打开
+    // 链接全部自己处理：QTextBrowser 默认点击自定义 scheme 会 setSource()，
+    // 那会把正文清成"加载失败"，所以 openLinks 必须关掉
+    m_view->setOpenLinks(false);
+    m_view->setOpenExternalLinks(false);
     root->addWidget(m_view, 1);
 
     connect(m_refreshBtn, &QPushButton::clicked, this, [this]() { request(false); });
     connect(m_moreBtn,    &QPushButton::clicked, this, [this]() { request(true);  });
+
+    connect(m_view, &QTextBrowser::anchorClicked, this, [this](const QUrl &u) {
+        const QString s = u.toString();
+        if (s.startsWith(QStringLiteral("qiancao-img:"))) {
+            openImageViewer(s.mid(QStringLiteral("qiancao-img:").size()).toInt());
+        } else if (u.scheme() == QLatin1String("http") || u.scheme() == QLatin1String("https")) {
+            QDesktopServices::openUrl(u);
+        }
+    });
 
     request(false);
 }
@@ -237,13 +519,14 @@ void GroupAnnounceDialog::request(bool more)
     if (more && !m_hasMore) return;
 
     if (!more) {
-        // 重新拉第一页：清空累积内容
+        // 重新拉第一页：清空累积内容（记得连图片索引一起清）
         m_html.clear();
         m_total  = 0;
         m_cursor.clear();
         m_hasMore = false;
         m_loaded  = false;
         m_moreBtn->setVisible(false);
+        m_images.clear();
     }
 
     setBusy(true);
@@ -302,7 +585,23 @@ void GroupAnnounceDialog::onRsp(const QString &rsp)
         const QJsonObject a = v.toObject();
         if (a.isEmpty()) continue;
         ++m_total;
-        m_html += buildAnnounceBlock(m_total, a, wasFirst && m_total == 1);
+
+        // 收集这条公告的图片（images 是 []string，每项一张图的 URL）；只记地址不下载
+        QVector<int> imgIdxs;
+        const QString capSrc = a.value("content").toString().simplified();
+        const QJsonArray imgs = a.value("images").toArray();
+        for (const QJsonValue &iv : imgs) {
+            const QString u = iv.toString().trimmed();
+            if (u.isEmpty()) continue;
+            AnnImageItem item;
+            item.url     = u;
+            item.annIdx  = m_total;
+            item.caption = capSrc.left(48);
+            m_images.append(item);
+            imgIdxs.append(m_images.size() - 1);
+        }
+
+        m_html += buildAnnounceBlock(m_total, a, wasFirst && m_total == 1, imgIdxs);
     }
 
     m_loaded = true;
@@ -315,6 +614,26 @@ void GroupAnnounceDialog::onRsp(const QString &rsp)
         setStatus(QString("已加载 %1 条，还有更多").arg(m_total));
     else
         setStatus(QString("已加载 %1 条，已到底").arg(m_total));
+}
+
+void GroupAnnounceDialog::openImageViewer(int imgIdx)
+{
+    if (imgIdx < 0 || imgIdx >= m_images.size()) return;
+    // 只把「同一条公告」的图放进查看器，左右切换才有意义
+    const int annIdx = m_images.at(imgIdx).annIdx;
+    QVector<AnnImageItem> list;
+    int pos = 0;
+    for (int i = 0; i < m_images.size(); ++i) {
+        if (m_images.at(i).annIdx != annIdx) continue;
+        if (i == imgIdx) pos = list.size();
+        list.append(m_images.at(i));
+    }
+    if (list.isEmpty()) return;
+
+    AnnImageViewer *viewer = new AnnImageViewer(m_groupName, list, pos, this);
+    viewer->show();
+    viewer->raise();
+    viewer->activateWindow();
 }
 
 void GroupAnnounceDialog::render()
