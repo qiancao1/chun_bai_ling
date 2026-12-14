@@ -901,7 +901,15 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("delete_file"))      return QStringLiteral("🗑 删 ") + file(p1);
     if (name == QLatin1String("getFunctionCode"))  return QStringLiteral("🔎 看 ") + file(p1) + QLatin1Char('/') + p2;
     if (name == QLatin1String("replaceFunction"))  return QStringLiteral("✏ 改 ") + file(p1) + QLatin1Char('/') + p2;
-    if (name == QLatin1String("run_python"))       return QStringLiteral("▶ 试跑一段");
+    if (name == QLatin1String("run_python")) {
+        // 只写「试跑一段」的话，连着跑几段根本分不清是哪段 —— 带上一行代码当标识
+        QString first;
+        for (const QString &ln : p1.split(QLatin1Char('\n'))) {
+            if (!ln.trimmed().isEmpty()) { first = ln.trimmed(); break; }
+        }
+        return first.isEmpty() ? QStringLiteral("▶ py（空代码）")
+                               : QStringLiteral("▶ py ") + clip(first, 22);
+    }
     if (name == QLatin1String("read_log"))         return QStringLiteral("📜 看日志") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 14));
     if (name == QLatin1String("sqlite"))           return QStringLiteral("🗃 查库 ") + file(p1);
     if (name == QLatin1String("w_files"))          return QStringLiteral("📄 批量写文件");
@@ -910,7 +918,7 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("snapshot"))         return QStringLiteral("📸 快照") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
     if (name == QLatin1String("text_width"))       return QStringLiteral("📐 算排版");
     if (name == QLatin1String("run_timer"))        return QStringLiteral("⏱ 定时任务") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
-    if (name == QLatin1String("exec_cmd"))         return QStringLiteral("⌨ ") + clip(p1, 26);
+    if (name == QLatin1String("exec_cmd"))         return QStringLiteral("⌨ cmd ") + clip(p1, 24);
     if (name == QLatin1String("LoadPlugin"))       return QStringLiteral("🔄 重载插件");
     if (name == QLatin1String("uninstall_Plugin")) return QStringLiteral("⏏ 卸载插件");
     if (name == QLatin1String("testplugin"))       return QStringLiteral("🧪 测 ") + clip(p1, 16);
@@ -929,6 +937,27 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
 // 定义在本文件下面（loadimg 用）：从参数里解出本地图片绝对路径。
 // addToolChip 要拿它给弹窗取图，所以先声明（static 内部链接，声明/定义都在本文件）。
 static QStringList imgPathsFromArg(const QString &arg, const QString &baseDir);
+// 定义在本文件下面（工具执行处用）：语义键 → p1/p2…。addToolChip 也要按同一套取「跑的代码」。
+static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in);
+
+// 执行类工具（run_python / exec_cmd）的内容 → 一条带代码块的消息。
+// 手机上看不到电脑上的工具卡片，不把「到底跑了什么」发过去，QQ 那边只能看到一个「试跑一段」。
+static QString qqCodeBlockMsg(const QString &head, const QString &body, const QString &lang)
+{
+    // 代码里自带 ``` 就换 ~~~，否则三反引号提前闭合、后面全变成正文
+    const QString fence = body.contains(QStringLiteral("```")) ? QStringLiteral("~~~")
+                                                              : QStringLiteral("```");
+    // 整条不拆（split=false），所以自己压到 QQ 单条上限以内；超了截断并说明
+    const int kMax = 1200;
+    QString code = body;
+    const bool cut = code.size() > kMax;
+    if (cut) code = code.left(kMax);
+
+    QString s = head + QLatin1Char('\n') + fence + lang + QLatin1Char('\n') + code;
+    if (cut) s += QStringLiteral("\n…（截断了，完整代码在电脑上的工作台里）");
+    s += QLatin1Char('\n') + fence;
+    return s;
+}
 
 void AppWindow::addToolChip(const QString &name, const QString &args, const QString &result)
 {
@@ -967,6 +996,22 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
     // 工具**返回的内容不发**（用户明确不要，几千字刷屏没意义）；只有画图成功才把图带走。
     if (m_qqFromQq) {
         m_qqTools << text;
+        // 执行类工具不一样：手机上根本看不到卡片，只发「试跑一段」等于什么都没说 ——
+        // 把实际跑的 python 代码 / shell 命令用代码块发过去（最多 4 段，防刷屏）。
+        if ((name == QLatin1String("run_python") || name == QLatin1String("exec_cmd"))
+            && m_qqCode.size() < 4) {
+            const QJsonDocument ad = QJsonDocument::fromJson(args.toUtf8());
+            const QJsonObject aobj = normalizeToolArgs(name, ad.object());
+            QString body = aobj.value(QStringLiteral("p1")).toString().trimmed();
+            if (body.isEmpty()) body = aobj.value(QStringLiteral("command")).toString().trimmed();
+            if (!body.isEmpty()) {
+                m_qqCode << (name == QLatin1String("run_python")
+                                 ? qqCodeBlockMsg(QStringLiteral("🐍 跑了这段 python"), body,
+                                                  QStringLiteral("python"))
+                                 : qqCodeBlockMsg(QStringLiteral("⌨ 跑了这条命令"), body,
+                                                  QStringLiteral("bat")));
+            }
+        }
         if (name == QLatin1String("draw_image") && !chipImages.isEmpty())
             m_qqImages << chipImages;
     }
@@ -9691,8 +9736,10 @@ void AppWindow::qqFlushSay(const QString &reason, const QString &content)
 void AppWindow::qqFlushTools()
 {
     const QStringList tools = m_qqTools;
+    const QStringList code  = m_qqCode;
     const QStringList imgs  = m_qqImages;
     m_qqTools.clear();
+    m_qqCode.clear();
     m_qqImages.clear();
 
     if (!m_qqFromQq || qqTargetId().isEmpty()) return;
@@ -9705,6 +9752,10 @@ void AppWindow::qqFlushTools()
         if (tools.size() > shown.size()) s += QStringLiteral(" 等 %1 个").arg(tools.size());
         qqSendText(s);
     }
+
+    // 执行类工具跑的内容（代码块）：QQ 上只看「试跑一段」等于不知道跑了啥
+    for (const QString &c : code)
+        qqSendText(c, false);                // 代码块的三反引号不能被按行拆开
 
     // 画成功的图：直接甩给 QQ（[image,path=本地绝对路径] 框架会自己上传）
     if (!imgs.isEmpty()) {
@@ -10217,6 +10268,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
 
     m_qqFromQq = true;                              // 这一串请求的回复要发回 QQ
     m_qqTools.clear();
+    m_qqCode.clear();
     m_qqImages.clear();
     onSendMessage_stream(say);
     return true;

@@ -5631,13 +5631,6 @@ void QQBotClient::mediaChainSegLoop(std::shared_ptr<MediaSendChain> st, std::sha
             }
 
             if (!ok || fileInfo.isEmpty()) {
-                // 上传失败 → 把平台报错当文本发出去（与同步版一致）
-                // ⚠⚠ 关键：平台的**好几种失败路径回的是空串** —— 本地文件打不开 / 不存在
-                //   （uploadRichMediaPoolAAsync 里 open 失败）、prepare 回空、JSON 解析失败。
-                //   以前这里直接拿空串去 send_msgAsync → send_messagesAsync 判定「正文为空」→
-                //   一条都不发、也不记日志 —— 用户那边就是「文件没发出来，日志里一个字都没有」。
-                //   所以：空串必须兜一句人话，并且无论成败都落一条事件日志。
-                //   （ok==true 但 fileInfo 为空同样是异常，一并按失败处理，不然会静默跳过发送）
                 tc->segAllOk = false;               // 有段失败 → 本次不写缓存（避免缓存成半截音频）
                 const QString kind = mediaKindLabel(tc->fileType);
                 // trace_id 每次都变、纯噪音 → 发出去之前先抹掉（纯字符串处理，见 stripTraceIdField）
@@ -5647,12 +5640,7 @@ void QQBotClient::mediaChainSegLoop(std::shared_ptr<MediaSendChain> st, std::sha
                 else
                     errInfo = errInfo.left(300);        // 平台原文（可能是 JSON / 网关返回的 HTML），太长的截断
 
-                // ── 日志里补一条「本来要发的媒体」──
-                // 以前失败时只把错误文本发出去，日志里就只剩「发送错误信息」那一条，完全看不到这次想发的是
-                // 什么（视频/文件全没有 [video,path=…] 记录，事后查不出是哪个文件挂的）。
-                // 这里按 send_Media 成功路径**同一个**标签形态补一行：`[video,path=<实际传的路径>,]`。
-                //   · index 传 -1 → 只**新增**一行，不动 send_* 那条「待处理」缓冲区行（序号/msg_seq 保持原样）；
-                //   · pname 里的 %1 先自己替换成耗时 —— index<0 时 addmsglog 算不出 diff，会显示 0ms。
+
                 {
                     const QString tagName = (tc->fileType == 1) ? QStringLiteral("image")
                                           : (tc->fileType == 2) ? QStringLiteral("video")

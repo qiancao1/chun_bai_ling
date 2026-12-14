@@ -261,6 +261,7 @@ private:
     bool         m_qqNoDialog = false;
     QString      m_qqNoDialogErr;
     QStringList  m_qqTools;                 // 本轮工具摘要（"✏ 改 ui.py +18 −15"）
+    QStringList  m_qqCode;                  // 本轮执行类工具跑的内容（run_python/exec_cmd，已拼成代码块消息）
     QStringList  m_qqImages;                // 本轮画成功的图（要发回 QQ）
     // QQ 发送串行队列：一条发完再发下一条。
     // 不能连着调 send_msgAsync —— 两条几乎同时发出去时，QQ 那边谁先到全看网络/服务端，
