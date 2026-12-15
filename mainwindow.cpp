@@ -84,15 +84,16 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.8.256"
-#define APP_BUILD_NUMBER 256
+#define APP_VERSION_STR "v1.6.8.257"
+#define APP_BUILD_NUMBER 257
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.8.256  (2026-12-15)
+## v1.6.8.257  (2026-12-15)
 - 优化 内置ai 缓存率
 - 优化 现在 在qq对机器人 【私聊】发送 #切换对话模式 可 进入 agent端模式 【群聊】 发送 #设置会话群
 - 增加 查询群公告
+- 修复 切会话丢缓存率问题
 - 优化 unid 导致发送消息失败的问题
 - 更新 sdk
 - 优化 Ai插件 卡顿无响应问题
