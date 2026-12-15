@@ -215,6 +215,7 @@ private:
     QPushButton *clearBtn = nullptr;
     QComboBox *modelCombo = nullptr;   // 对话模型（左栏底部）
     QComboBox *drawModelCombo = nullptr;   // 画图模型（左栏底部，draw_image 工具用）
+    QComboBox *reviewModelCombo = nullptr; // 审核模型（执行 cmd/py 时「AI检查」用；空=同对话）
     QString addmsg;
     QString liu_text;
 
@@ -412,6 +413,9 @@ private:
     int m_lastPromptTokens = 0;
     int m_lastCompletionTokens = 0;
     int m_lastSentMsgCount = 0;
+    // 这个会话最后一次真正发请求的时间（毫秒时间戳，存进会话文件 last_chat）。
+    // 隔太久服务商的前缀缓存已经过期，下一次请求本来就要整段重算 → 索性先压一压再发。
+    qint64 m_lastChatMs = 0;
     void onScrollChanged(int value);
     bool m_programScroll= false;
     bool zdgd=true;

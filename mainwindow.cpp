@@ -754,7 +754,7 @@ void showClickableLicenseInfo()
         "<b>其他资源：</b><br>"
         "图标来源：<a href=\"https://icons8.com\">icons8.com</a><br>"
         "AI 中转服务：<a href=\"https://allgpt.xianyuw.cn\">咸鱼Ai中转</a><br>"
-        "官方 QQ 群：<a href=\"https://qm.qq.com/q/pPykIoOqGW\">827737534</a><br><br>"
+        "官方 QQ 群：<a href=\"https://qm.qq.com/q/ej02AXddcs\">786814603</a><br><br>"
 
         "本软件为免费开源项目，仅供学习交流使用。<br>"
         "禁止灰黑赌博违法使用<br>"

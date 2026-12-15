@@ -2323,13 +2323,37 @@ QString AppWindow::inlineImages(const QString &html) const
             || src.startsWith(QLatin1String("data:"), Qt::CaseInsensitive)) {
             url = src;                                  // 网络图 / 内联 base64 直接用
         } else {
-            if (src.startsWith(QLatin1String("file://"), Qt::CaseInsensitive))
-                absPath = QUrl(src).toLocalFile();
-            else
-                absPath = QFileInfo(src).isRelative() && !m_dir.isEmpty()
-                              ? QDir(m_dir).filePath(src) : src;
+            // ⚠ AI 常写网页风格路径 `/plugins/<插件目录>/assets/x.png`（WebUI / 发布页的写法），
+            // 这不是磁盘绝对路径，直接 exists 必然失败 → 原样当文字吐出来。
+            // 先按「从 plugins/ 那截起，挂到程序目录下」试一遍，再试插件目录 / 原样。
+            QStringList cands;
+            const auto addCand = [&cands](const QString &c) {
+                if (c.isEmpty()) return;
+                const QString n = QDir::cleanPath(QDir::fromNativeSeparators(c));
+                if (!cands.contains(n, Qt::CaseInsensitive)) cands << n;
+            };
 
-            if (!QFileInfo::exists(absPath)) {          // 路径不对：保留原文
+            if (src.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) {
+                addCand(QUrl(src).toLocalFile());
+            } else {
+                QString s = QDir::fromNativeSeparators(src);
+                while (s.startsWith(QLatin1Char('/'))) s.remove(0, 1);
+                const int pi = s.lastIndexOf(QStringLiteral("plugins/"), -1, Qt::CaseInsensitive);
+                if (pi >= 0 && (pi == 0 || s.at(pi - 1) == QLatin1Char('/'))
+                    && s.mid(pi + 8).contains(QLatin1Char('/'))) {
+                    const QString webRel = s.mid(pi);              // plugins/test/assets/x.webp
+                    addCand(QCoreApplication::applicationDirPath() + QLatin1Char('/') + webRel);
+                    addCand(QDir::currentPath() + QLatin1Char('/') + webRel);
+                }
+                if (QFileInfo(src).isRelative() && !m_dir.isEmpty())
+                    addCand(QDir(m_dir).filePath(src));
+                addCand(src);
+            }
+
+            for (const QString &c : std::as_const(cands)) {
+                if (QFileInfo::exists(c)) { absPath = c; break; }
+            }
+            if (absPath.isEmpty()) {                    // 路径不对：保留原文
                 out += m.captured(0);
                 continue;
             }
@@ -2628,6 +2652,17 @@ QString formatTokens(int count) {
         return QString::number(count);
     }
 }
+// 命令/代码「AI检查」用哪个模型：左栏「审核」单独配了（且该模型还在列表里）就用它，
+// 否则回退到对话模型（空 = 同对话）。
+static QString reviewModelFor(const QString &chatModel)
+{
+    const QString m = g_config.value(QStringLiteral("ai_review_model")).toString().trimmed();
+    if (m.isEmpty() || !ai_ui) return chatModel;
+    for (const auto &md : std::as_const(ai_ui->modelList))
+        if (md.name == m) return m;
+    return chatModel;
+}
+
 bool confirmCommandExecutionGui(const QString &model,const QString &cmd, QWidget *parent = nullptr) {
     QDialog dialog(parent);
     dialog.setWindowTitle("⚠️ 确认执行系统命令");
@@ -2685,7 +2720,7 @@ bool confirmCommandExecutionGui(const QString &model,const QString &cmd, QWidget
         std::thread([=]() {
             // 【子线程】执行耗时 AI 检查
             QString result = ai_ui->Ai_post(
-                model,
+                reviewModelFor(model),
                 "你的主要任务是 检查下面 代码是否危害系统 比如格式化 删除文件 或者 覆盖写入系统文件 "
                 "\n请返回 如果无危险返回【无危险】 如果可能有问题返回【危险】并且给理由 当然还可以输出其他内容 因为用户根据你说的进行判断\n\n" + cmd,
                 0
@@ -3017,24 +3052,26 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     sep->setStyleSheet(QStringLiteral("color:#EFE2D2;"));
     v->addWidget(sep);
 
-    QPushButton *newChatBtn = new QPushButton(QStringLiteral("＋ 新对话"), left);
+    QPushButton *newChatBtn = new QPushButton(QStringLiteral("新对话"), left);
     newChatBtn->setObjectName(QStringLiteral("topBtn"));
     newChatBtn->setCursor(Qt::PointingHandCursor);
     newChatBtn->setFocusPolicy(Qt::NoFocus);
     newChatBtn->setToolTip(QStringLiteral("还是这个插件目录，另开一条新会话；\n左边旧的记录不会删，随时能点回去"));
     newChatBtn->setFixedHeight(30);
     connect(newChatBtn, &QPushButton::clicked, this, &AppWindow::newChat);
-    v->addWidget(newChatBtn);
 
-    QPushButton *newBtn = new QPushButton(QStringLiteral("＋ 新建插件"), left);
+
+    QPushButton *newBtn = new QPushButton(QStringLiteral("新建插件"), left);
     newBtn->setObjectName(QStringLiteral("newSessionBtn"));
     newBtn->setCursor(Qt::PointingHandCursor);
     newBtn->setFocusPolicy(Qt::NoFocus);
     newBtn->setToolTip(QStringLiteral("输入文件夹名，创建一个新的插件目录"));
     newBtn->setFixedHeight(32);
     connect(newBtn, &QPushButton::clicked, this, &AppWindow::onNewSession);
-    v->addWidget(newBtn);
-
+    QHBoxLayout *h = new QHBoxLayout(left);
+    h->addWidget(newChatBtn);
+    h->addWidget(newBtn);
+    v->addLayout(h);
     QPushButton *openBtn = new QPushButton(QStringLiteral("打开文件夹"), left);
     openBtn->setObjectName(QStringLiteral("topBtn"));
     openBtn->setCursor(Qt::PointingHandCursor);
@@ -3103,6 +3140,84 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     drow->addWidget(drawModelCombo, 1);
     v->addLayout(drow);
 
+    // 审核模型（执行 exec_cmd / run_python 前弹窗里「🤖 AI检查」用）
+    // 第一项「同对话」= 不单独配，跟对话模型走（存空串）
+    QHBoxLayout *rrow = new QHBoxLayout;
+    rrow->setSpacing(8);
+    rrow->setContentsMargins(0, 0, 0, 0);
+    QLabel *rlab = new QLabel(QStringLiteral("审核"), left);
+    rlab->setObjectName(QStringLiteral("aiMini"));
+    rlab->setFixedWidth(30);
+    reviewModelCombo = new QComboBox(left);
+    reviewModelCombo->setObjectName(QStringLiteral("aiModel"));
+    reviewModelCombo->setMinimumWidth(0);
+    reviewModelCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    reviewModelCombo->setMinimumContentsLength(8);
+    reviewModelCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    reviewModelCombo->setFixedHeight(28);
+    reviewModelCombo->setToolTip(QStringLiteral(
+        "执行 cmd / py 前确认框里「🤖 AI检查」用哪个模型；\n"
+        "选「同对话」= 跟对话模型一样。可以挑个便宜/快的模型专门做审核。\n"
+        "模型列表变了会自动刷新；选中的模型被删了会回退到「同对话」。"));
+    reviewModelCombo->addItem(QStringLiteral("同对话"), QString());
+    connect(reviewModelCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int i) {
+        QComboBox *cb = reviewModelCombo;
+        if (!cb) return;
+        const QString v = cb->itemData(i).toString();
+        if (g_config.value(QStringLiteral("ai_review_model")).toString() == v) return;
+        g_config[QStringLiteral("ai_review_model")] = v;
+        saveConfig();
+    });
+    rrow->addWidget(rlab);
+    rrow->addWidget(reviewModelCombo, 1);
+    v->addLayout(rrow);
+
+    // 思考强度：写进请求体的 reasoning_effort（DeepSeek 另带 thinking 开关）
+    // 「默认」= 不发任何思考参数，保持原来行为（各模型自己的默认档）
+    QHBoxLayout *trow = new QHBoxLayout;
+    trow->setSpacing(8);
+    trow->setContentsMargins(0, 0, 0, 0);
+    QLabel *tlab = new QLabel(QStringLiteral("思考"), left);
+    tlab->setObjectName(QStringLiteral("aiMini"));
+    tlab->setFixedWidth(30);
+    QComboBox *thinkCombo = new QComboBox(left);
+    thinkCombo->setObjectName(QStringLiteral("aiModel"));
+    thinkCombo->setMinimumWidth(0);
+    thinkCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    thinkCombo->setMinimumContentsLength(8);
+    thinkCombo->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    thinkCombo->setFixedHeight(28);
+    thinkCombo->setToolTip(QStringLiteral(
+        "模型思考（推理）的强度，下一轮请求生效：\n"
+        "默认 = 不发参数，用模型自己的默认档；\n"
+        "关闭 = 不思考（DeepSeek 发 thinking.disabled，其它发 reasoning_effort=none）；\n"
+        "低 / 中 / 高 / 最高 = reasoning_effort low / medium / high / max。\n"
+        "DeepSeek 实际只分 低 / 高 / 最高（中 会映射成 高）。\n"
+        "注意：思考模式下 temperature 等参数在 DeepSeek 上不生效。"));
+    thinkCombo->addItem(QStringLiteral("默认"), QStringLiteral("default"));
+    thinkCombo->addItem(QStringLiteral("关闭"), QStringLiteral("off"));
+    thinkCombo->addItem(QStringLiteral("低"),   QStringLiteral("low"));
+    thinkCombo->addItem(QStringLiteral("中"),   QStringLiteral("medium"));
+    thinkCombo->addItem(QStringLiteral("高"),   QStringLiteral("high"));
+    thinkCombo->addItem(QStringLiteral("最高"), QStringLiteral("max"));
+    {
+        const QString cur = g_config.value(QStringLiteral("ai_think_effort")).toString().trimmed().toLower();
+        const int idx = thinkCombo->findData(cur);
+        thinkCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    connect(thinkCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this, thinkCombo](int i) {
+        const QString v = thinkCombo->itemData(i).toString();
+        const QString old = g_config.value(QStringLiteral("ai_think_effort")).toString();
+        if (old == v) return;
+        g_config[QStringLiteral("ai_think_effort")] = v;
+        saveConfig();
+    });
+    trow->addWidget(tlab);
+    trow->addWidget(thinkCombo, 1);
+    v->addLayout(trow);
+
     // 上下文预算：滑块一行（拖动即改，停手 400ms 落盘；下一轮请求就生效）
     // 为什么是滑块而不是输入框：这个是"经常微调、看趋势"的参数，拖比敲键盘顺手；
     // 拖不准时点右边那个数字，能精确填（20~1000k）。
@@ -3119,8 +3234,9 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     cslider->setPageStep(50);
     cslider->setFixedHeight(24);
     cslider->setToolTip(QStringLiteral("整个会话超过这个量（k token）就自动压缩：\n"
-                                       "先删最早的整组工具调用，再删最早的消息；\n"
+                                       "清掉较早的工具调用/返回（用户和 AI 的正文保留最近 128 条）；\n"
                                        "系统提示和最近 8 条不动，完整历史另存 ai对话.完整历史.json。\n"
+                                       "另外：隔超过 ai_ctx_cache_ttl 分钟（默认 10，0=关）再说也会压一次——前缀缓存已过期。\n"
                                        "参考：128k 窗口设 110 / 200k 窗口设 170 / 1M 窗口设 600~800"));
 
     QPushButton *cval = new QPushButton(left);
@@ -3157,7 +3273,7 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
             this, QStringLiteral("上下文预算"),
             QStringLiteral("超过多少 k token 开始压缩上下文？\n\n"
                            "参考：128k 窗口 → 110；200k 窗口 → 170；1M 窗口 → 600~800。\n"
-                           "压缩只删最早的整组工具调用和最早的消息，\n"
+                           "压缩时清掉较早的工具调用/返回，用户和 AI 的正文保留最近 128 条；\n"
                            "系统提示与最近 8 条永远保留。"),
             cslider->value(), 20, 1000, 10, &ok);
         if (!ok) return;
@@ -3765,6 +3881,7 @@ void AppWindow::openFolder()
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
     m_prompt_tokens_details2 = 0;
     m_completion_tokens2 = 0;
     saveConfig();
@@ -3913,11 +4030,17 @@ void AppWindow::Folder()
         }
     }
     sxw = sxwInDir;
+    // 目录这份是兜底副本，meta 字段不能留在请求体里
+    sxw.remove(QStringLiteral("title"));
+    sxw.remove(QStringLiteral("dir"));
+    sxw.remove(QStringLiteral("updated"));
+    sxw.remove(QStringLiteral("last_chat"));
 
     // 换了会话：上一条会话的真实 token 基线不再对应这批消息，清掉（否则一进来就误判超限）
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
 
     // 接上这个插件「上次写的那份会话」，没有就打开这个目录**最近修改的那一条**（左栏排第一的）。
     // ⚠ 以前这里只把 m_sessionId 从 _state.json 拿出来，sxw 却始终取自 ai对话.json ——
@@ -3983,6 +4106,10 @@ void AppWindow::Folder()
                 sxw.remove(QStringLiteral("title"));
                 sxw.remove(QStringLiteral("dir"));
                 sxw.remove(QStringLiteral("updated"));
+                sxw.remove(QStringLiteral("last_chat"));
+                m_lastChatMs = so.value(QStringLiteral("last_chat")).toVariant().toLongLong();
+                if (m_lastChatMs <= 0)
+                    m_lastChatMs = so.value(QStringLiteral("updated")).toVariant().toLongLong();
 
                 recoverHalfStream(sxw);
 
@@ -4002,6 +4129,12 @@ void AppWindow::Folder()
     } else if (sxw.contains(QStringLiteral("_streaming"))) {
         // 会话文件没了、退回目录里那份 ai对话.json 的路径：里面同样可能有半截正文
         recoverHalfStream(sxw);
+    }
+    if (!loadedFromSession) {
+        // 退回目录副本时：最后对话时间也取这份的
+        m_lastChatMs = sxwInDir.value(QStringLiteral("last_chat")).toVariant().toLongLong();
+        if (m_lastChatMs <= 0)
+            m_lastChatMs = sxwInDir.value(QStringLiteral("updated")).toVariant().toLongLong();
     }
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
@@ -4255,6 +4388,7 @@ void AppWindow::onNewSession()
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
     saveConfig();
 
     m_sessionId.clear();
@@ -4385,8 +4519,13 @@ void AppWindow::reloadHistory()
 
         QString title = o.value(QStringLiteral("title")).toString().trimmed();
         if (title.isEmpty()) title = QStringLiteral("(未命名会话)");
+        // 列表显示「最后对话时间」而不是文件修改时间：自动保存/草稿也会动文件，
+        // 老会话没有 last_chat 就退回 updated，再没有才用文件 mtime。
+        qint64 ts = o.value(QStringLiteral("last_chat")).toVariant().toLongLong();
+        if (ts <= 0) ts = o.value(QStringLiteral("updated")).toVariant().toLongLong();
+        const QDateTime when = ts > 0 ? QDateTime::fromMSecsSinceEpoch(ts) : fi.lastModified();
         rows.append({ fi.absoluteFilePath(), title,
-                      o.value(QStringLiteral("dir")).toString(), fi.lastModified() });
+                      o.value(QStringLiteral("dir")).toString(), when });
     }
 
     // 分组：key = 归一化目录（空 = 老存档没记目录），组按最近活跃排，组内也按时间倒序
@@ -4789,6 +4928,9 @@ void AppWindow::saveSession(bool quiet)
     out[QStringLiteral("title")] = m_sessionTitle;
     out[QStringLiteral("dir")] = m_dir;
     out[QStringLiteral("updated")] = QDateTime::currentMSecsSinceEpoch();
+    // 最后对话时间：不是「文件保存时间」（草稿/自动保存也会改 updated），
+    // 而是最后一次真正发出请求的时间。用来判断服务商的前缀缓存是否已过期。
+    if (m_lastChatMs > 0) out[QStringLiteral("last_chat")] = m_lastChatMs;
 
     // 正在生成、还没写进 messages 的那段正文：存到 _streaming 里（**不进 messages** ——
     // 消息里多出未知字段，严格的网关会直接 400）。重开时由 Folder() 接回历史。
@@ -4913,7 +5055,12 @@ void AppWindow::openSession(const QString &file)
     sxw.remove(QStringLiteral("title"));
     sxw.remove(QStringLiteral("dir"));
     sxw.remove(QStringLiteral("updated"));
+    sxw.remove(QStringLiteral("last_chat"));
     sxw.remove(QStringLiteral("_streaming"));   // 半截正文草稿字段，不是请求体的一部分
+    // 最后对话时间（没有就退回保存时间）：切回来隔太久 → 下次发之前先压缩
+    m_lastChatMs = o.value(QStringLiteral("last_chat")).toVariant().toLongLong();
+    if (m_lastChatMs <= 0)
+        m_lastChatMs = o.value(QStringLiteral("updated")).toVariant().toLongLong();
 
     // 换了会话：上一条会话的真实 token 基线不再对应这批消息，清掉
     // （和 Folder() 里一样；不清的话压缩判定会拿旧会话的 prompt_tokens 当参考）
@@ -5325,7 +5472,19 @@ static QString resolveToolPath(const QString &base, const QString &p)
     if (t == QLatin1String("~")) return QDir::cleanPath(QDir::homePath());
     if (t.startsWith(QLatin1String("~/")) || t.startsWith(QLatin1String("~\\")))
         return QDir::cleanPath(QDir::homePath() + t.mid(1));
-    if (QDir::isAbsolutePath(t)) return QDir::cleanPath(t);
+    if (QDir::isAbsolutePath(t)) {
+        // `/plugins/<目录>/…` 是网页/发布页风格路径，不是磁盘绝对路径 → 挂到程序目录下试
+        QString s = QDir::fromNativeSeparators(t);
+        while (s.startsWith(QLatin1Char('/'))) s.remove(0, 1);
+        const int pi = s.indexOf(QStringLiteral("plugins/"), 0, Qt::CaseInsensitive);
+        if ((pi == 0 || (pi > 0 && s.at(pi - 1) == QLatin1Char('/')))
+            && s.mid(pi + 8).contains(QLatin1Char('/'))) {
+            const QString cand = QDir::cleanPath(QCoreApplication::applicationDirPath()
+                                                 + QLatin1Char('/') + s.mid(pi));
+            if (QFileInfo::exists(cand) || !QFileInfo::exists(t)) return cand;
+        }
+        return QDir::cleanPath(t);
+    }
     return QDir::cleanPath(QDir(base).filePath(t));
 }
 
@@ -5637,9 +5796,13 @@ static int estMsgTokens(const QJsonObject &m)
     return t;
 }
 
-// 把 msgs 压到 targetTokens 以内，返回删掉的条数。
-// 删除优先级：① 最老的整组工具轮（assistant[tool_calls] + 紧跟的 tool 消息）
-//             ② 还不够才删最早的普通消息
+// 把 msgs 压到 targetTokens 以内，返回清理掉的条数。
+// 原则（用户明确）：
+//   ① **清工具调用**：较早的工具轮（assistant 的 tool_calls + 紧跟的 tool 返回）整组清掉；
+//      assistant 若同时带了正文，剥掉 tool_calls 只留正文（对话本身不丢）。
+//   ② **用户和 AI 的正文保留**：正文消息最多留最近 128 条，更早的正文才删。
+//   ③ 最近 keepRecent 条（正在用的工具轮）原样不动，否则本轮工具结果会当场消失。
+//   ④ 清完工具、正文压到 128 条后仍超预算也不再多删 —— 宁可略超，也不丢对话。
 // 结构安全：tool 消息**绝不**与它的 assistant 分离，否则网关直接 400。
 // 保护区：第一条 system、最后 keepRecent 条、以及任何跨过保护边界的工具组。
 static int compressContext(QJsonArray &msgs, qint64 targetTokens, int keepRecent)
@@ -5659,9 +5822,10 @@ static int compressContext(QJsonArray &msgs, qint64 targetTokens, int keepRecent
                         == QLatin1String("system");
     const int protectFrom = qMax(hasSys ? 1 : 0, n - qMax(2, keepRecent));
 
-    struct Unit { int from; int to; qint64 cost; bool tool; };
-    QVector<Unit> units;
-    for (int i = hasSys ? 1 : 0; i < protectFrom; ) {
+    // ── 第一遍：清较早的整组工具调用，正文先全留 ──
+    QJsonArray kept;
+    int cleaned = 0;
+    for (int i = 0; i < n; ) {
         const QJsonObject o = msgs.at(i).toObject();
         const QString role = o.value(QStringLiteral("role")).toString();
         if (role == QLatin1String("assistant") && o.contains(QStringLiteral("tool_calls"))) {
@@ -5670,49 +5834,63 @@ static int compressContext(QJsonArray &msgs, qint64 targetTokens, int keepRecent
                             == QLatin1String("tool")) {
                 ++j;
             }
-            if (j > protectFrom) { i = j; continue; }   // 跨进保护区：整组留着，别拆散
-            qint64 c = 0;
-            for (int k = i; k < j; ++k) c += cost[k];
-            Unit u; u.from = i; u.to = j; u.cost = c; u.tool = true;
-            units.append(u);
+            if (i < protectFrom && j <= protectFrom && total > targetTokens) {
+                const QString content = o.value(QStringLiteral("content")).toString();
+                qint64 saved = 0;
+                if (!content.trimmed().isEmpty()) {
+                    QJsonObject bare;
+                    bare[QStringLiteral("role")] = QStringLiteral("assistant");
+                    bare[QStringLiteral("content")] = content;
+                    kept.append(bare);
+                    saved += cost[i] - estMsgTokens(bare);
+                } else {
+                    saved += cost[i];
+                }
+                for (int k = i + 1; k < j; ++k) saved += cost[k];
+                total -= saved;
+                cleaned += j - i;
+                i = j;
+                continue;
+            }
+            for (int k = i; k < j; ++k) kept.append(msgs.at(k));   // 保护区内：整组保留
             i = j;
-        } else {
-            Unit u; u.from = i; u.to = i + 1; u.cost = cost[i]; u.tool = false;
-            units.append(u);
+            continue;
+        }
+        if (role == QLatin1String("tool") && i < protectFrom && total > targetTokens) {
+            total -= cost[i];                                       // 无主的 tool 消息
+            ++cleaned;
             ++i;
+            continue;
         }
+        kept.append(msgs.at(i));
+        ++i;
     }
 
-    // 先工具轮、再普通消息；各自从最老的开始
-    QVector<int> order;
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int u = 0; u < units.size(); ++u) {
-            if (units.at(u).tool == (pass == 0)) order.append(u);
+    // ── 第二遍：正文消息只保留最近 128 条（user / assistant）──
+    const int kKeepBody = 128;
+    int bodyCount = 0;
+    for (const QJsonValue &v : std::as_const(kept)) {
+        const QString role = v.toObject().value(QStringLiteral("role")).toString();
+        if (role == QLatin1String("user") || role == QLatin1String("assistant")) ++bodyCount;
+    }
+    if (bodyCount > kKeepBody) {
+        int toDrop = bodyCount - kKeepBody;
+        QJsonArray trimmed;
+        for (const QJsonValue &v : std::as_const(kept)) {
+            const QString role = v.toObject().value(QStringLiteral("role")).toString();
+            if (toDrop > 0 && (role == QLatin1String("user") || role == QLatin1String("assistant"))) {
+                --toDrop;
+                ++cleaned;
+                continue;
+            }
+            trimmed.append(v);
         }
+        kept = trimmed;
     }
 
-    QVector<bool> drop(n, false);
-    int dropped = 0;
-    for (int ou : std::as_const(order)) {
-        if (total <= targetTokens) break;
-        const Unit &un = units.at(ou);
-        bool already = false;
-        for (int k = un.from; k < un.to; ++k) {
-            if (drop.at(k)) { already = true; break; }
-        }
-        if (already) continue;
-        for (int k = un.from; k < un.to; ++k) drop[k] = true;
-        total -= un.cost;
-        dropped += un.to - un.from;
-    }
-    if (dropped == 0) return 0;
-
-    QJsonArray kept;
-    for (int i = 0; i < n; ++i) {
-        if (!drop.at(i)) kept.append(msgs.at(i));
-    }
+    if (cleaned <= 0) return 0;
     msgs = kept;
-    return dropped;
+    return cleaned;
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -9221,6 +9399,21 @@ void AppWindow::setModels()
 
     fillModelCombo(modelCombo,     ai_ui->modelList, preferChat, false);
     fillModelCombo(drawModelCombo, ai_ui->modelList, preferDraw, true);
+
+    // 审核模型：第 0 项固定「同对话」（空 data），其余是模型名
+    if (reviewModelCombo) {
+        const QString preferReview = g_config.value(QStringLiteral("ai_review_model")).toString().trimmed();
+        QSignalBlocker block(reviewModelCombo);
+        reviewModelCombo->clear();
+        reviewModelCombo->addItem(QStringLiteral("同对话"), QString());
+        for (const auto &m : std::as_const(ai_ui->modelList))
+            reviewModelCombo->addItem(m.name, m.name);
+        int idx = 0;              // 配置为空 / 那个模型被删了 → 回退到「同对话」
+        for (int i = 1; i < reviewModelCombo->count() && !preferReview.isEmpty(); ++i) {
+            if (reviewModelCombo->itemData(i).toString() == preferReview) { idx = i; break; }
+        }
+        reviewModelCombo->setCurrentIndex(idx);
+    }
 }
 
 // 「＋ 新对话」：同一个插件目录再开一条会话。
@@ -9261,6 +9454,7 @@ void AppWindow::newChat()
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
     updateTokenStatus();
     // 只是取消选中（这条新会话还没落盘，列表里没有它）。
     // 不重建树：重建会把用户折叠好的目录组又摊开，看着像「点一下列表就动一下」。
@@ -10514,6 +10708,7 @@ bool AppWindow::switchDirTo(const QString &rawPath, QString *err)
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
     saveConfig();
 
     m_sessionId.clear();
@@ -10578,6 +10773,7 @@ void AppWindow::clearChat()
     m_lastPromptTokens = 0;
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = 0;
+    m_lastChatMs = 0;
     updateTokenStatus();
 
     reloadHistory();
@@ -10588,6 +10784,39 @@ void AppWindow::clearChat()
     else if (noteLen > 0)
         msg += QStringLiteral("AI笔记.md 还留着（%1 字符），AI 想读的时候能读到；要删就再点一次「清空」。").arg(noteLen);
     addTextEvent(MessageType::AI, msg);
+}
+
+// 把「思考强度」写进请求体（只动发出去的那份拷贝，不写回 sxw / 会话文件）
+//   g_config["ai_think_effort"]: default(不发) / off / low / medium / high / max
+//   DeepSeek：开关走 thinking.type，强度走 reasoning_effort（low/high/max）
+//   其它 OpenAI 兼容接口：只发 reasoning_effort（off 发 none）
+static void applyThinkEffort(QJsonObject &body, const QString &model)
+{
+    const QString eff = g_config.value(QStringLiteral("ai_think_effort")).toString().trimmed().toLower();
+    body.remove(QStringLiteral("reasoning_effort"));
+    body.remove(QStringLiteral("thinking"));
+    if (eff.isEmpty() || eff == QLatin1String("default")) return;
+
+    const bool ds = model.contains(QLatin1String("deepseek"), Qt::CaseInsensitive);
+    if (eff == QLatin1String("off")) {
+        if (ds) {
+            QJsonObject t;
+            t[QStringLiteral("type")] = QStringLiteral("disabled");
+            body[QStringLiteral("thinking")] = t;
+        } else {
+            body[QStringLiteral("reasoning_effort")] = QStringLiteral("none");
+        }
+        return;
+    }
+    if (eff != QLatin1String("low") && eff != QLatin1String("medium")
+        && eff != QLatin1String("high") && eff != QLatin1String("max")) return;
+
+    body[QStringLiteral("reasoning_effort")] = eff;
+    if (ds) {
+        QJsonObject t;
+        t[QStringLiteral("type")] = QStringLiteral("enabled");
+        body[QStringLiteral("thinking")] = t;
+    }
 }
 
 QString AppWindow::Ai_posts(const QString &model) //内部使用请勿公开
@@ -10854,9 +11083,13 @@ void AppWindow::init_system(const QString &text)
 }
 
 // 上下文压缩（发请求前调）。默认阈值 300k token 估算值：
-//   g_config["ai_ctx_budget"]  触发线，默认 300000
-//   g_config["ai_ctx_keep"]    末尾保留的消息条数，默认 8（至少 4）
-// 压到触发线的 70%，留 30% 余量给后续增长，避免每轮都压、越压越碎。
+//   g_config["ai_ctx_budget"]    触发线，默认 300000
+//   g_config["ai_ctx_keep"]      末尾保留的原始消息条数（保护正在用的工具轮），默认 8（至少 4）
+//   g_config["ai_ctx_cache_ttl"] 前缀缓存有效期（分钟），默认 10；0 = 关闭「超时压缩」
+// 压缩内容：清较早的工具调用/返回（assistant 带正文就只剥 tool_calls）、正文只留最近 128 条。
+// 压到目标的 70%，留 30% 余量给后续增长，避免每轮都压、越压越碎。
+// 另外：距上次真正发请求超过 ai_ctx_cache_ttl 分钟 → 服务商前缀缓存已过期，
+//       下一次请求本来就要整段重算，这时即使没超预算也顺手压一次（压到当前 70%）。
 // forceBudget > 0：不读配置，直接按它压（网关已经报超限、配置的阈值比真实窗口大时用）。
 bool AppWindow::maybeCompressContext(int forceBudget)
 {
@@ -10868,6 +11101,11 @@ bool AppWindow::maybeCompressContext(int forceBudget)
                      : g_config.value(QStringLiteral("ai_ctx_budget")).toInt(300000);
     if (budget < 20000) budget = 20000;              // 填错也别把上下文压没
     const int keepRecent = qMax(4, g_config.value(QStringLiteral("ai_ctx_keep")).toInt(8));
+    const int cacheTtlMin = g_config.value(QStringLiteral("ai_ctx_cache_ttl")).toInt(10);
+    const qint64 idleMs = (m_lastChatMs > 0)
+                              ? (QDateTime::currentMSecsSinceEpoch() - m_lastChatMs) : 0;
+    const bool cacheExpired = cacheTtlMin > 0 && m_lastChatMs > 0
+                              && idleMs > static_cast<qint64>(cacheTtlMin) * 60 * 1000;
 
     QJsonArray msgs = sxw["messages"].toArray();
     qint64 estAll = 0;
@@ -10888,20 +11126,26 @@ bool AppWindow::maybeCompressContext(int forceBudget)
         if (realBased <= estAll * 3 && realBased * 3 >= estAll)
             total = qMax(realBased, estAll);
     }
-    if (total <= budget) return false;                // 没到线：一个字都不改，缓存原样命中
+    // 没到线、缓存也没过期：一个字都不改，缓存原样命中
+    if (total <= budget && !cacheExpired) return false;
+
+    // 目标：超预算压到预算的 70%；只是缓存过期（本来没超预算）压到当前消息估算的 70%
+    // （compressContext 内部也是按 estMsgTokens 算的，用 estAll 才对得上账）
+    const qint64 target = (total > budget)
+                              ? static_cast<qint64>(budget) * 7 / 10
+                              : estAll * 7 / 10;
 
     // 压缩是**永久删除**，先留一份完整历史。只在第一次写、之后不覆盖 ——
     // 保留下来的永远是最完整的那份，回头想查还能查。
     const QString bak = m_dir + QStringLiteral("/ai对话.完整历史.json");
     if (!QFileInfo::exists(bak)) W_file(bak, QJsonDocument(sxw).toJson());
 
-    const qint64 target = static_cast<qint64>(budget) * 7 / 10;
     int dropped = compressContext(msgs, target, keepRecent);
 
-    // 保护区太大（最近几条本身就是几个大文件）时，把保留条数减半再试一次
+    // 保护区太大时，把保留条数减半再试一次
     qint64 after = 0;
     for (const QJsonValue &v : std::as_const(msgs)) after += estMsgTokens(v.toObject());
-    if (after > budget && keepRecent > 4) {
+    if (after > target && keepRecent > 4) {
         dropped += compressContext(msgs, target, 4);
         after = 0;
         for (const QJsonValue &v : std::as_const(msgs)) after += estMsgTokens(v.toObject());
@@ -10923,8 +11167,9 @@ bool AppWindow::maybeCompressContext(int forceBudget)
     QJsonObject note;
     note[QStringLiteral("role")] = QStringLiteral("user");
     note[QStringLiteral("content")] = QStringLiteral(
-        "[上下文压缩] 为节省窗口，前面 %1 条较早消息（主要是工具调用及其返回）已被移除。"
-        "需要这些内容请重新执行对应工具，不要凭记忆编造。").arg(dropped);
+        "[上下文压缩] 为节省窗口，前面 %1 条较早的工具调用及其返回（以及超量的旧正文）已被清理；"
+        "用户和 AI 的对话正文保留最近 128 条。需要被清掉的工具结果请重新执行对应工具，不要凭记忆编造。")
+        .arg(dropped);
     const int at = (!msgs.isEmpty()
                     && msgs.at(0).toObject().value(QStringLiteral("role")).toString()
                            == QLatin1String("system")) ? 1 : 0;
@@ -10938,10 +11183,14 @@ bool AppWindow::maybeCompressContext(int forceBudget)
     m_lastCompletionTokens = 0;
     m_lastSentMsgCount = msgs.size();
 
+    const QString why = cacheExpired
+        ? QStringLiteral("（距上次对话约 %1 分钟，已超缓存有效期 %2 分钟，前缀本来就要重算）")
+              .arg(qMax<qint64>(1, idleMs / 60000)).arg(cacheTtlMin)
+        : QString();
     addTextEvent(MessageType::AI,
-                 QStringLiteral("已压缩上下文：移除 %1 条较早消息（约 %2k → %3k token）；"
+                 QStringLiteral("已压缩上下文：清理 %1 条较早的工具调用/超量正文（约 %2k → %3k token）%4；"
                                 "完整历史已存为 ai对话.完整历史.json")
-                     .arg(dropped).arg(total / 1000).arg(after / 1000));
+                     .arg(dropped).arg(total / 1000).arg(after / 1000).arg(why));
     return true;
 }
 
@@ -10952,8 +11201,11 @@ QString AppWindow::Ai_post(const QString &url, const QString &key,QString &err)
         for(int i2=0; i2<3; ++i2) {
             //qDebug() << "上下文" << sxw;
             init_system("");//更新系统提示词
-            maybeCompressContext();   // 同流式路径：超预算先压再发
-            QByteArray response = ai_ui->Ai_post3(url, key, sxw, 1800000);
+            maybeCompressContext();   // 同流式路径：超预算（或缓存过期）先压再发
+            m_lastChatMs = QDateTime::currentMSecsSinceEpoch();
+            QJsonObject reqObj = sxw;
+            applyThinkEffort(reqObj, sxw[QStringLiteral("model")].toString());
+            QByteArray response = ai_ui->Ai_post3(url, key, reqObj, 1800000);
             if(response.isEmpty()) {
                 err += "接口返回空\n";
                 return QString();
@@ -11168,7 +11420,8 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
         addMessage2(addmsg, MessageType::User);
     }
     init_system(QString());  // 只刷新系统提示词，不动消息
-    maybeCompressContext();  // 超预算就压；压完的 messages 才是真正要发出去的那份
+    maybeCompressContext();  // 超预算（或缓存过期）就压；压完的 messages 才是真正要发出去的那份
+    m_lastChatMs = QDateTime::currentMSecsSinceEpoch();   // 这次请求的时间 → 存 last_chat
 
     // ⚠⚠ 落盘点必须**紧贴**请求：存进文件的 sxw 就是这一刻发出去的 sxw
     // （system 带全文、tools 原样、messages 一条不改）。以前在 append/init_system/压缩之前存，
@@ -11185,6 +11438,7 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     m_lastSentMsgCount = sxw[QStringLiteral("messages")].toArray().size();
     QJsonObject requestObj = sxw;
     requestObj["stream"] = true;
+    applyThinkEffort(requestObj, sxw[QStringLiteral("model")].toString());
     QByteArray jsonData = QJsonDocument(requestObj).toJson(QJsonDocument::Compact);
 
     QNetworkRequest request;
