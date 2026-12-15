@@ -896,7 +896,17 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
                                                   return QStringLiteral("🔍 读 base64 ") + file(p1);
         return QStringLiteral("🔍 读 ") + file(p1);
     }
-    if (name == QLatin1String("list_files"))       return QStringLiteral("📁 看目录") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 14));
+    if (name == QLatin1String("list_files")) {
+        const QString md = o.value(QStringLiteral("p3")).toString().trimmed();
+        const QString ex = o.value(QStringLiteral("p2")).toString().trimmed();
+        QString tag;
+        if (md.contains(QStringLiteral("dir"), Qt::CaseInsensitive) || md.contains(QStringLiteral("目录"))
+            || md.contains(QStringLiteral("文件夹")))
+            tag = QStringLiteral(" · 仅文件夹");
+        else if (!ex.isEmpty())
+            tag = QStringLiteral(" · ") + clip(ex, 14);
+        return QStringLiteral("📁 看目录") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 14)) + tag;
+    }
     if (name == QLatin1String("grep_files"))       return QStringLiteral("🔎 搜 ") + clip(p1, 18);
     if (name == QLatin1String("delete_file"))      return QStringLiteral("🗑 删 ") + file(p1);
     if (name == QLatin1String("getFunctionCode"))  return QStringLiteral("🔎 看 ") + file(p1) + QLatin1Char('/') + p2;
@@ -4987,7 +4997,8 @@ void AppWindow::内置函数()
                          {"提示词 描述画什么/改成什么样 越具体越好", "保存路径 可空 默认 assets/draw_时间.png",
                           "比例 可空 如 16:9、9:16、1:1、方图、横图、竖图；不填=模型默认",
                           "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张"});
-    内置函数("list_files", "列目录（递归最多 12 层、最多 1000 条）。不限于插件目录：p1 可以是子目录、..、~ 或绝对路径（盘符开头）。带文件大小；python 文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）。开工先调它看清结构", {"目录 可空=插件根目录；也可给子目录 / .. / 绝对路径", "扩展名过滤 可空 如 .py"});    内置函数("read_file", "读取文件。默认按文本读（p2/p3 = 起始行/行数）；p4 给 hex 或 base64 就按字节读，此时 p2/p3 = 起始字节/字节数 —— 看文件头、核对魔数、判断某个文件到底是什么格式时用（会先报「头部识别」：PNG/ZIP/PE/ELF/PDF/SQLite…）", {"文件路径 相对插件目录，也可绝对路径", "文本：起始行 从1开始 可空默认1；hex/base64：起始字节 可空默认0", "文本：读多少行 可空默认400 最多2000；hex/base64：字节数 可空默认256 最多4096", "格式 可空=按文本读；hex=十六进制+ASCII；base64"});
+    内置函数("list_files", "列目录（递归最多 12 层、默认最多 1000 条）。不限于插件目录：p1 可以是子目录、..、~ 或绝对路径（盘符开头）。带文件大小；python 文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）。开工先调它看清结构。"
+                            "★ 文件多时别裸列：p2 给扩展名（支持多个 如 py,json）、找文件夹用 p3=dirs（只列当层文件夹，不递归不列文件）", {"目录 可空=插件根目录；也可给子目录 / .. / 绝对路径", "扩展名过滤 可空 支持多个 如 .py 或 py,json；文件多时必须给", "模式 可空=全部（递归列文件）；dirs/dir/folders/文件夹 = 只列当层文件夹", "最多条数 可空 默认 1000 最多 2000"});    内置函数("read_file", "读取文件。默认按文本读（p2/p3 = 起始行/行数）；p4 给 hex 或 base64 就按字节读，此时 p2/p3 = 起始字节/字节数 —— 看文件头、核对魔数、判断某个文件到底是什么格式时用（会先报「头部识别」：PNG/ZIP/PE/ELF/PDF/SQLite…）", {"文件路径 相对插件目录，也可绝对路径", "文本：起始行 从1开始 可空默认1；hex/base64：起始字节 可空默认0", "文本：读多少行 可空默认400 最多2000；hex/base64：字节数 可空默认256 最多4096", "格式 可空=按文本读；hex=十六进制+ASCII；base64"});
     内置函数("grep_files", "按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定目录 可空=整个插件；也可给 .. 或绝对路径", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
     内置函数("edit_lines", "按行改文件：第 N-M 行整段换成新内容（p3 留空=删掉这些行）。"
                           "⚠ 行号会变，同一个文件连着改几次就容易错位 —— 优先用 p2 锚点写法 "
@@ -5377,7 +5388,12 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
     } else if (name == QLatin1String("list_files")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("dir") << QStringLiteral("subdir")
                                                  << QStringLiteral("path"));
-        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("ext") << QStringLiteral("extension"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("ext") << QStringLiteral("extension")
+                                                 << QStringLiteral("exts") << QStringLiteral("suffix"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("mode") << QStringLiteral("only")
+                                                 << QStringLiteral("type") << QStringLiteral("kind"));
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("max") << QStringLiteral("limit")
+                                                 << QStringLiteral("count"));
     } else if (name == QLatin1String("draw_image")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("prompt") << QStringLiteral("description")
                                                  << QStringLiteral("desc") << QStringLiteral("text"));
@@ -7187,6 +7203,23 @@ def plugin_path(p=""):
         return p
     return os.path.join(_w, p)
 globals()["plugin_path"] = plugin_path
+# Windows：AI 代码里 subprocess.run(...) 起的控制台程序（ffmpeg.exe、cmd、py…）默认会
+# 各自弹一个黑框（本进程是 GUI 子系统，没有控制台可继承）—— 一次循环几十个文件 = 满屏黑框乱闪。
+# 这里给 subprocess.Popen 的 creationflags 补上 CREATE_NO_WINDOW（只影响新起的子进程，
+# 不改 stdin/stdout 管道，也不影响已有进程）；代码自己传了 creationflags 的尊重原值。
+if os.name == "nt":
+    try:
+        import subprocess as _sp
+        if not getattr(_sp.Popen, "_qc_no_window", False):
+            _orig_popen_init = _sp.Popen.__init__
+            def _popen_no_window(self, *a, **kw):
+                if "creationflags" not in kw:
+                    kw["creationflags"] = getattr(_sp, "CREATE_NO_WINDOW", 0x08000000)
+                return _orig_popen_init(self, *a, **kw)
+            _sp.Popen.__init__ = _popen_no_window
+            _sp.Popen._qc_no_window = True
+    except Exception:
+        pass
 if _w and os.path.isdir(_w):
     if _w not in sys.path:
         sys.path.insert(0, _w)
@@ -7367,12 +7400,32 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                                obj["p3"].toString(), obj["p4"].toString());
 
     } else if (tool_name == "list_files") {
-        // ---------- 列目录（递归，可按扩展名过滤）----------
+        // ---------- 列目录（递归，可按扩展名过滤；p3=dirs 只列当层文件夹）----------
         // p1 现在可以是：插件目录下的子目录、`..`、`~`、或绝对路径（盘符开头）。
         // 以前只认 QDir(m_dir).filePath(sub)，插件目录外面一律列不出来。
         const QString sub = obj["p1"].toString().trimmed();
-        QString ext = obj["p2"].toString().trimmed().toLower();
-        if (!ext.isEmpty() && !ext.startsWith('.')) ext.prepend('.');
+        // p2 扩展名过滤：支持多个（.py,json 或 "py json"），以前只能写一个
+        const QString extArg = obj["p2"].toString().trimmed().toLower();
+        QStringList okExts;
+        for (const QString &e0 : extArg.split(QRegularExpression(QStringLiteral("[,;\\s]+")),
+                                             Qt::SkipEmptyParts)) {
+            QString e = e0;
+            if (!e.startsWith(QLatin1Char('.'))) e.prepend(QLatin1Char('.'));
+            if (!okExts.contains(e)) okExts << e;
+        }
+        const auto extOk = [&okExts](const QFileInfo &fi) {
+            return okExts.isEmpty()
+                   || okExts.contains(QLatin1Char('.') + fi.suffix().toLower());
+        };
+        // p3 = 模式：空 = 全部（递归）；dirs/dir/folder(s)/目录/文件夹 = 只列当层文件夹，不递归不列文件
+        const QString modeArg = obj["p3"].toString().trimmed().toLower();
+        const bool dirsOnly = modeArg == QStringLiteral("dirs") || modeArg == QStringLiteral("dir")
+                              || modeArg.contains(QStringLiteral("folder"))
+                              || modeArg.contains(QStringLiteral("目录"))
+                              || modeArg.contains(QStringLiteral("文件夹"));
+        int kMax = argInt(obj, QStringLiteral("p4"), 0);
+        if (kMax <= 0) kMax = 1000;
+        kMax = qBound(1, kMax, 2000);
 
         const QString rootPath = resolveToolPath(m_dir, sub);
         QDir root(rootPath);
@@ -7382,7 +7435,25 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
             return "错误：目录没权限读：" + rootPath;
 
         QStringList lines;
-        const int kMax = 1000;              // 单次最多 1000 条（再多进上下文也没用，还挤掉别的）
+        if (dirsOnly) {
+            // 只列当层文件夹（.git/__pycache__ 这类照旧跳过）—— 找插件目录、看结构时省掉满屏文件
+            const QFileInfoList infos = QDir(rootPath).entryInfoList(
+                QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            for (const QFileInfo &fi : infos) {
+                if (lines.size() >= kMax) break;
+                const QString n = fi.fileName();
+                if (n == QLatin1String(".git") || n == QLatin1String("__pycache__")
+                    || n == QLatin1String("node_modules") || n == QLatin1String("build")
+                    || n == QLatin1String(".idea"))
+                    continue;
+                lines << (n + QLatin1Char('/'));
+            }
+            result = QStringLiteral("目录：") + root.absolutePath() + QStringLiteral("（仅文件夹）\n")
+                   + (lines.isEmpty() ? QStringLiteral("（没有子文件夹）") : lines.join('\n'));
+            if (lines.size() >= kMax)
+                result += QStringLiteral("\n…（已列 %1 个就先打住，p1 指到更里面的目录再看）").arg(kMax);
+            return result;                 // 本分支已产出最终结果
+        }
         std::function<void(const QString &, int)> walk = [&](const QString &dirPath, int depth) {
             if (lines.size() >= kMax || depth > 12) return;
             const QFileInfoList infos = QDir(dirPath).entryInfoList(
@@ -7397,7 +7468,7 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                         continue;
                     walk(fi.absoluteFilePath(), depth + 1);
                 } else {
-                    if (!ext.isEmpty() && !fi.fileName().endsWith(ext, Qt::CaseInsensitive)) continue;
+                    if (!extOk(fi)) continue;
                     lines << QStringLiteral("%1  (%2 B)")
                                  .arg(root.relativeFilePath(fi.absoluteFilePath()))
                                  .arg(fi.size());
@@ -7438,7 +7509,7 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
         result = QStringLiteral("目录：") + root.absolutePath() + QLatin1Char('\n')
                + (lines.isEmpty() ? QStringLiteral("（没有匹配的文件）") : lines.join('\n'));
         if (lines.size() >= kMax)
-            result += QStringLiteral("\n…（已列 %1 个就先打住，用 p2 过滤扩展名、或 p1 指到更里面的子目录）").arg(kMax);
+            result += QStringLiteral("\n…（已列 %1 个就先打住，用 p2 过滤扩展名、p3=dirs 只看文件夹、或 p1 指到更里面的子目录）").arg(kMax);
 
     } else if (tool_name == "grep_files") {
         // ---------- 搜内容 / 搜文件名 ----------
