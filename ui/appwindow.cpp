@@ -921,10 +921,21 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("exec_cmd"))         return QStringLiteral("⌨ cmd ") + clip(p1, 24);
     if (name == QLatin1String("LoadPlugin"))       return QStringLiteral("🔄 重载插件");
     if (name == QLatin1String("uninstall_Plugin")) return QStringLiteral("⏏ 卸载插件");
-    if (name == QLatin1String("testplugin"))       return QStringLiteral("🧪 测 ") + clip(p1, 16);
+    if (name == QLatin1String("testplugin")) {
+        const QString tg = o.value(QStringLiteral("p7")).toString().trimmed();
+        return QStringLiteral("🧪 测") + (tg.isEmpty() ? QString() : QStringLiteral("[") + clip(tg, 10) + QStringLiteral("]"))
+             + QStringLiteral(" ") + clip(p1, 16);
+    }
     if (name == QLatin1String("pypip"))            return QStringLiteral("📦 装依赖");
     if (name == QLatin1String("byss"))             return QStringLiteral("🌐 搜 ") + clip(p1, 16);
-    if (name == QLatin1String("llwye"))            return QStringLiteral("🌐 打开 ") + clip(p1, 24);
+    if (name == QLatin1String("llwye")) {
+        // 同一个页面的两次查看要分得清：带上搜索词（网页很大时只看了搜到的那几行）
+        QString kw = o.value(QStringLiteral("p2")).toString().trimmed();
+        if (kw.isEmpty()) kw = o.value(QStringLiteral("keyword")).toString().trimmed();
+        if (kw.isEmpty()) kw = o.value(QStringLiteral("kw")).toString().trimmed();
+        return QStringLiteral("🌐 打开 ") + clip(p1, 20)
+             + (kw.isEmpty() ? QString() : QStringLiteral(" · 搜「%1」").arg(clip(kw, 10)));
+    }
     if (name == QLatin1String("loadimg")) {
         static const QRegularExpression reImg(QStringLiteral(R"(\(([^)]+)\))"));
         const auto m = reImg.match(p1);
@@ -1041,10 +1052,28 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
         html += QStringLiteral("<div style='font-size:12px; font-family:Consolas,monospace;'>%1</div>")
                     .arg(diffHtml);
     }
+    // 网页查看带搜索词时把命中行标出来 —— 满屏片段里不标一下，根本看不出哪行是搜索行
+    QString resultHtml = result.toHtmlEscaped();
+    if (name == QLatin1String("llwye")) {
+        const QJsonDocument ad = QJsonDocument::fromJson(args.toUtf8());
+        const QJsonObject ao = normalizeToolArgs(name, ad.object());
+        const QString kw = ao.value(QStringLiteral("p2")).toString().trimmed();
+        if (!kw.isEmpty() && result.contains(kw, Qt::CaseInsensitive)) {
+            QStringList hlines;
+            for (const QString &ln : result.split(QLatin1Char('\n'))) {
+                if (ln.contains(kw, Qt::CaseInsensitive))
+                    hlines << QStringLiteral("<span style='background:#FFE9A8; font-weight:600;'>%1</span>")
+                                  .arg(ln.toHtmlEscaped());
+                else
+                    hlines << ln.toHtmlEscaped();
+            }
+            resultHtml = hlines.join(QLatin1Char('\n'));
+        }
+    }
     html += QStringLiteral("<div style='color:#9A9384; font-size:12px; margin-top:8px;'>返回</div>");
     html += QStringLiteral("<pre style='background:#F7F3EC; color:#3A4048; padding:8px;"
                            " white-space:pre-wrap; font-size:12px;'>%1</pre>")
-                .arg(result.toHtmlEscaped());
+                .arg(resultHtml);
 
     connect(chip, &QPushButton::clicked, this, [this, name, html, chipImages]() {
         showDetailDialog(name, html, chipImages);
@@ -4980,7 +5009,8 @@ void AppWindow::内置函数()
     内置函数("LoadPlugin", "添加当前插件到框架 如果不存在就添加 存在就重载。返回自检报告：实际注册成功的指令（含处理函数名）、"
                             "被静默跳过的规则（fun 写错/正则写错）、认领到的定时任务条数 —— 载入有异常时直接把 traceback 回给你", {"无参数"});
     内置函数("uninstall_Plugin", "卸载当前插件", {"无参数"});
-    内置函数("testplugin", "把用户会打的整句真跑一遍当前插件，并把插件想发出去的消息拦下来一起回给你。"
+    内置函数("testplugin", "把用户会打的整句真跑一遍插件，并把插件想发出去的消息拦下来一起回给你。"
+                            "默认测当前插件；**要测别的已载入插件（比如「点歌」）就填 p7=它的插件名/关键字**。"
                             "★ p1 可以写多行 = 连续发多条消息（同一个用户/同一个群/同一份插件实例，状态机才测得动）；"
                             "返回值会说明「命中了哪条指令、调的是哪个函数」，空输出也能分清是没命中还是 handler 没说话",
                          {"指令 一行一句 = 一轮；多轮就多行，如「开始游戏\\nA猜 苹果\\nB猜 香蕉」；"
@@ -4989,7 +5019,8 @@ void AppWindow::内置函数()
                           "群 openid 可空 默认 TEST_GROUP_OPENID",
                           "权限 可空 1超管/2机器人管理/3群主/4群管理/5代管/6群成员 默认 1",
                           "昵称 可空",
-                          "事件类型 可空 默认 GROUP_AT_MESSAGE_CREATE，如 GROUP_MEMBER_ADD"});
+                          "事件类型 可空 默认 GROUP_AT_MESSAGE_CREATE，如 GROUP_MEMBER_ADD",
+                          "目标插件 可空=当前插件；填插件列表里的名字或关键字 如 点歌（只测其它插件时用）"});
     内置函数("read_log", "读日志：先看日志再改代码。p1 给关键字（如插件名、报错、Timeout），p3 选来源。"
                           "「事件」= 框架事件日志（载入失败/Python 报错/发送失败都在里面）；"
                           "「运行」= 插件运行时输出（print 和异常堆栈 —— 这个以前完全看不到）",
@@ -5380,11 +5411,19 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
         fill(QStringLiteral("p5"), QStringList() << QStringLiteral("nickname") << QStringLiteral("nick"));
         fill(QStringLiteral("p6"), QStringList() << QStringLiteral("event") << QStringLiteral("msgtype")
                                                  << QStringLiteral("msg_type") << QStringLiteral("type"));
+        fill(QStringLiteral("p7"), QStringList() << QStringLiteral("plugin") << QStringLiteral("plugin_name")
+                                                 << QStringLiteral("target") << QStringLiteral("target_plugin"));
     } else if (name == QLatin1String("run_python")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("code") << QStringLiteral("python")
                                                  << QStringLiteral("script") << QStringLiteral("source"));
         fill(QStringLiteral("p2"), QStringList() << QStringLiteral("dir") << QStringLiteral("cwd")
                                                  << QStringLiteral("workdir") << QStringLiteral("path"));
+    } else if (name == QLatin1String("llwye")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("url") << QStringLiteral("link"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("keyword") << QStringLiteral("kw")
+                                                 << QStringLiteral("search") << QStringLiteral("query"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("max_chars") << QStringLiteral("maxchars")
+                                                 << QStringLiteral("chars") << QStringLiteral("limit"));
     } else if (name == QLatin1String("read_log")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("keyword") << QStringLiteral("filter")
                                                  << QStringLiteral("query") << QStringLiteral("search"));
@@ -6171,17 +6210,25 @@ static QString htmlToMarkdown(const QString &rawHtml, const QString &baseUrl)
     return h;
 }
 
-// 只留包含关键词的行，外加命中行前 1 行 / 后 2 行当上下文，中间用 … 表示跳过
+// 只留「命中搜索词的那一行 + 它下面几行」当上下文，中间用 … 表示跳过。
+// 以前是前 1 行 + 后 2 行 → 命中行下面只跟一行「### 新增」就断了，正文全被省略（用户反馈看不到内容）。
+// 现在按非空行数往下数，空行照留（保住 markdown 段落），后面还能接上内容。
 static QString keywordSnippets(const QString &text, const QString &kw, int maxChars)
 {
     const QStringList lines = text.split(QLatin1Char('\n'));
     QVector<char> keep(lines.size(), 0);
 
+    const int kAfter = 5;                    // 命中行下面带几行非空内容
     int hits = 0;
     for (int i = 0; i < lines.size(); ++i) {
         if (!lines.at(i).contains(kw, Qt::CaseInsensitive)) continue;
         ++hits;
-        for (int k = qMax(0, i - 1); k <= qMin(lines.size() - 1, i + 2); ++k) keep[k] = 1;
+        keep[i] = 1;
+        int got = 0;
+        for (int k = i + 1; k < lines.size() && got < kAfter; ++k) {
+            keep[k] = 1;
+            if (!lines.at(k).trimmed().isEmpty()) ++got;
+        }
     }
 
     if (hits == 0)
@@ -8321,8 +8368,44 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     }
     else if(tool_name == "testplugin"){
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
-        const int index = pluginPage->findPluginIndex(path);
-        if (index == -1) return "当前插件未载入 不能测试（先调 LoadPlugin）";
+        int index = pluginPage->findPluginIndex(path);
+
+        // p7 = 要测哪个插件（可空 = 当前插件）。以前只能测当前插件，
+        // AI 想验别的插件（比如「点歌」）一调就撞「当前插件未载入」——
+        // 想测别的插件，在插件列表里按 名字 / id / 目录名 找（精确优先，其次忽略大小写包含）。
+        const QString targetName = obj["p7"].toString().trimmed();
+        if (!targetName.isEmpty()) {
+            int exact = -1, fuzzy = -1;
+            const QString want = targetName.toLower();
+            for (int i = 0; i < m_pluginList.size(); ++i) {
+                const PluginInfo &p = m_pluginList[i];
+                const QStringList names{p.name, p.id, QFileInfo(p.path).fileName()};
+                for (const QString &nm : names) {
+                    if (nm.isEmpty()) continue;
+                    if (nm.compare(want, Qt::CaseInsensitive) == 0) { exact = i; break; }
+                    if (fuzzy < 0 && nm.toLower().contains(want)) fuzzy = i;
+                }
+                if (exact >= 0) break;
+            }
+            index = exact >= 0 ? exact : fuzzy;
+            if (index < 0) {
+                // 再试试直接给了路径 / uuid
+                const QString normPath = subTextReplace(
+                    QDir(m_dir).absoluteFilePath(targetName), QCoreApplication::applicationDirPath()+"/","");
+                index = pluginPage->findPluginIndex(targetName);
+                if (index < 0) index = pluginPage->findPluginIndex(normPath);
+            }
+            if (index < 0) {
+                QStringList names;
+                for (const PluginInfo &p : std::as_const(m_pluginList))
+                    if (!p.name.isEmpty()) names << p.name;
+                return QStringLiteral("找不到插件「%1」（p7 填插件列表里的名字/关键字）。已载入的插件：%2")
+                           .arg(targetName, names.mid(0, 40).join(QStringLiteral("、")));
+            }
+        }
+        if (index == -1)
+            return QStringLiteral("当前插件未载入 不能测试（先调 LoadPlugin）"
+                                  "—— 要测别的已载入插件，填 p7=插件名（如 点歌）");
 
         // 停用状态就别让人猜：直接开（并写回 config.json），on_enable 也顺手跑一遍
         bool autoEnabled = false;

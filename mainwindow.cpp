@@ -84,18 +84,15 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.8.254"
-#define APP_BUILD_NUMBER 254
+#define APP_VERSION_STR "v1.6.8.255"
+#define APP_BUILD_NUMBER 255
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.8.254  (2026-12-14)
+## v1.6.8.255  (2026-12-14)
 - 优化 内置ai 缓存率
 - 优化 现在 在qq对机器人 【私聊】发送 #切换对话模式 可 进入 agent端模式 【群聊】 发送 #设置会话群
 - 增加 查询群公告
-
-
-## v1.6.7.248  (2026-12-12)
 - 优化 unid 导致发送消息失败的问题
 - 更新 sdk
 - 优化 Ai插件 卡顿无响应问题
@@ -1124,7 +1121,7 @@ void MainWindow::setupUi()
     QPushButton *btnCfgButton  = createNavButton("按钮",   QIcon());
     QPushButton *btnCfgBuiltin = createNavButton("内置",   QIcon());
     QPushButton *btnCfgForbid  = createNavButton("违禁词", QIcon());
-    QPushButton *btnCfgHelp    = createNavButton("AI插件", QIcon());
+    QPushButton *btnCfgHelp    = createNavButton("Agent", QIcon());
     QPushButton *btnCfgModel   = createNavButton("模型配置", QIcon());   // 从 AI 面板的标签栏挪到这儿
 
     btnGroup = new QButtonGroup(this);
