@@ -4866,6 +4866,12 @@ void AppWindow::openSession(const QString &file)
         return;
     }
 
+    // ⚠ 切走之前先把内存里的当前会话落盘！内存里的 sxw 可能比磁盘新：
+    //   轮末 removeimg() 剥过图、或排队消息/压缩刚改过 messages 还没写到本次会话文件。
+    //   不存的话切回来读到旧文件 → 上下文和刚才内存里的不一样 → prompt 前缀缓存整段 miss。
+    if (!m_dir.isEmpty() && !m_sessionId.isEmpty() && sxw.contains(QStringLiteral("messages")))
+        saveSessionNow();
+
     QFile f(file);
     if (!f.open(QIODevice::ReadOnly)) {
         if (m_qqNoDialog) m_qqNoDialogErr = QStringLiteral("会话文件打不开：%1").arg(QFileInfo(file).fileName());
@@ -4907,6 +4913,13 @@ void AppWindow::openSession(const QString &file)
     sxw.remove(QStringLiteral("title"));
     sxw.remove(QStringLiteral("dir"));
     sxw.remove(QStringLiteral("updated"));
+    sxw.remove(QStringLiteral("_streaming"));   // 半截正文草稿字段，不是请求体的一部分
+
+    // 换了会话：上一条会话的真实 token 基线不再对应这批消息，清掉
+    // （和 Folder() 里一样；不清的话压缩判定会拿旧会话的 prompt_tokens 当参考）
+    m_lastPromptTokens = 0;
+    m_lastCompletionTokens = 0;
+    m_lastSentMsgCount = 0;
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
     const int idx = modelCombo->findText(model);
@@ -5911,13 +5924,16 @@ static QString imgToRefUri(const QString &path, QString *info, bool *usedCdn,
     if (!imgPrepBytes(path, &raw, &mime, info, maxSide)) return QString();
 
     // 开关 ai_img_cdn（默认开）。关掉 = 行为完全回到改动前。
+    // 图片一律走图床（2026-12-15 用户要求：base64 兜底不要了，备用图床另行配置）。
+    // 传不上去就返回空串，由调用方提示「图片没进上下文」—— 绝不把几 MB base64 塞进请求/会话文件。
     if (g_config.value(QStringLiteral("ai_img_cdn")).toBool(true)) {
         QString err;
         const QString url = cdnUploadSync(raw, mime, &err);
         if (!url.isEmpty()) { if (usedCdn) *usedCdn = true; return url; }
     }
     if (usedCdn) *usedCdn = false;
-    return QStringLiteral("data:%1;base64,%2").arg(mime, QString::fromLatin1(raw.toBase64()));
+    if (info) *info = QStringLiteral("（图床上传失败）");
+    return QString();
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -10655,11 +10671,11 @@ void AppWindow::onSendMessage(const QString &text)
     sxw["tools"] = m_fun;
     m_execThread = QThread::create([this, model]() {
         QString aiReply = Ai_posts(model);
-        sxw.remove("tools");
          addMessage(aiReply, MessageType::AI);
         QMetaObject::invokeMethod(this, [this, aiReply]() {
-            removeimg();
-            W_file(m_dir + "/ai对话.json", QJsonDocument(sxw).toJson());
+            // 原样落盘（不再 removeimg() —— 轮末剥图会把历史消息改掉，
+            // 文件就和刚发出去的请求对不上，切会话回来前缀缓存整段 miss；剥图改到下一轮组请求前做）
+            saveSessionNow();
             m_run=false;
             qxzd=false;
             updateSendBtn();
@@ -11137,14 +11153,10 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     obj["completion_tokens"] =m_completion_tokens;
     obj["prompt_tokens"] =m_prompt_tokens;
     obj["prompt_tokens_details"] =m_prompt_tokens_details;
-    sxw["usage"]=obj;
+
     // ⚠ 这里**不能** removeimg()：工具循环里 loadimg 刚把图追加进 messages，
     // 紧接着就要发下一次请求 —— 一剥模型永远看不到图（用户实测「载入了立刻被卸载」）。
-    // 图片不再每轮全剥：单次 loadimg 最多 4 张，总量由 removeimg() 的滑动窗口（保留最近 kImgKeep 张）在轮末压回。
-    // 工具轮之间也落一次盘：这一轮的工具调用/返回已经在 sxw 里了，先写下去。
-    // （以前只写插件目录那份，会话文件等到全部跑完才写 —— 中途崩了整个任务就没了）
-    saveSessionNow();
-    sxw.remove("usage");
+    // 图片不再每轮全剥：单次 loadimg 最多 4 张，总量由 removeimg() 的滑动窗口（保留最近 kImgKeep 张）在用户下一轮真正组请求前压回（init_system(text) 里）。
     if (!addmsg.isEmpty()) {
         // 排队那条如果是 QQ 来的，这一串的回复仍然要发回 QQ
         if (m_qqQueued) { m_qqFromQq = true; m_qqQueued = false; }
@@ -11156,7 +11168,17 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
         addMessage2(addmsg, MessageType::User);
     }
     init_system(QString());  // 只刷新系统提示词，不动消息
-    maybeCompressContext();  // 超预算才删（先删最老的整组工具调用，再删最早文本）
+    maybeCompressContext();  // 超预算就压；压完的 messages 才是真正要发出去的那份
+
+    // ⚠⚠ 落盘点必须**紧贴**请求：存进文件的 sxw 就是这一刻发出去的 sxw
+    // （system 带全文、tools 原样、messages 一条不改）。以前在 append/init_system/压缩之前存，
+    // 轮末回调还要把 system 清空、删 tools、removeimg() 剥图才存 → 切会话读回来的上下文
+    // 和最后发出的请求对不上，服务端前缀缓存只命中 system+tools（约 8.5k），
+    // 剩下几万 token 整段重新计费。现在文件 = 内存 = 最后发出的请求，切回来直接接着用。
+    // 文件大点没事（几十 KB~几 MB 而已，用户：3M 都没事）。usage 一起存，打开会话要显示。
+    sxw["usage"] = obj;
+    saveSessionNow();
+    sxw.remove("usage");     // usage 不是请求字段（请求体里不能带）
     addmsg.clear();
     // 记下这次发出去的消息条数：服务端回来的 prompt_tokens 就是「这 N 条 + system + tools」的真实大小，
     // 压缩时用「上一轮真实值 + 这之后新增部分的估算」判断当前体量。
@@ -11731,10 +11753,11 @@ void AppWindow::onStreamFinished()
         // 总比让整轮对话死在一张图上强。只做一次，剥完再失败就走正常的换接口流程。
         if (!s->imgStripped && countImagesInContext(sxw["messages"].toArray()) > 0) {
             s->imgStripped = true;
-            // 必须让用户看见：否则他只会觉得「图莫名其妙没了」。顺带指出该关哪个开关。
+            // 必须让用户看见：否则他只会觉得「图莫名其妙没了」。
+            // （base64 兜底已取消 —— 图片一律走图床，网关拉不到链接就只能剥图重试）
             addTextEvent(MessageType::AI,
                          QStringLiteral("（接口没能取到上下文里的图片，已把图片移出本轮上下文后重试一次。"
-                                        "如果经常这样，说明该网关不认图片链接，可把配置项 ai_img_cdn 设为 false）"));
+                                        "如果经常这样，说明该网关不认当前图床的链接，可换一个图床地址 ai_img_cdn_url）"));
             removeimg(true);
             // 上面已经把这个失败的 assistant（空正文）追加进 messages 了，重发前回退掉
             QJsonArray rmsgs = sxw["messages"].toArray();
@@ -11826,12 +11849,17 @@ void AppWindow::onStreamFinished()
                             det = QStringLiteral("auto");
 
                         const QStringList paths = imgPathsFromArg(args, m_dir);
+                        QStringList failedCdn;
                         for (const QString &p : paths) {
                             if (pendingImgParts.size() >= imgBudget) break;   // 单次最多 4 张
                             QString info;
                             bool usedCdn = false;
                             const QString uri = imgToRefUri(p, &info, &usedCdn, det);
-                            if (uri.isEmpty()) continue;
+                            if (uri.isEmpty()) {
+                                // 已取消 base64 兜底：图床上传失败就不进上下文，别静默当「没这张图」
+                                failedCdn.append(QFileInfo(p).fileName());
+                                continue;
+                            }
                             QJsonObject part;
                             part["type"] = QStringLiteral("image_url");
                             QJsonObject u;
@@ -11846,9 +11874,14 @@ void AppWindow::onStreamFinished()
                             allLoaded.append(info);
                         }
                         if (loaded.isEmpty()) {
-                            result = pendingImgParts.size() >= imgBudget
-                                ? QStringLiteral("这批已经载满 4 张了，剩下的图下一轮再看；先基于已载入的图回答。")
-                                : QStringLiteral("没读到图片：路径不存在，或不是能解码的图片。p1 用 ![img](本地路径) 或直接写路径。");
+                            if (!failedCdn.isEmpty())
+                                result = QStringLiteral("图床上传失败，这些图片没有放进上下文：")
+                                         + failedCdn.join(QStringLiteral("，"))
+                                         + QStringLiteral("（已不再用 base64 兜底；检查图床/网络后再 loadimg）");
+                            else
+                                result = pendingImgParts.size() >= imgBudget
+                                    ? QStringLiteral("这批已经载满 4 张了，剩下的图下一轮再看；先基于已载入的图回答。")
+                                    : QStringLiteral("没读到图片：路径不存在，或不是能解码的图片。p1 用 ![img](本地路径) 或直接写路径。");
                         } else {
                             // 「看不到图 = 已卸载」的约定在生成时就写定，之后卸载时一个字都不改。
                             result = QStringLiteral("已把 %1 张图片载入上下文：%2。直接看图上的内容回答，不要再猜。"
@@ -11987,17 +12020,11 @@ void AppWindow::onSendMessage_stream(const QString &text)
         {
             addMessage2("错误：所有接口都未返回数据" , MessageType::AI);
         }
-        QJsonArray msgs = sxw["messages"].toArray();
-        for (int i = 0; i < msgs.size(); ++i) {
-            QJsonObject msg = msgs[i].toObject();
-            if (msg["role"].toString() == "system") {
-                msg["content"] = "";
-                msgs[i] = msg;
-                sxw["messages"]=msgs;
-                break; // 通常只有一个 system，找到就停
-            }
-        }
-        sxw.remove("tools");
+        // ⚠ 这里以前会把 system.content 清成 ""、删掉 tools、再 removeimg() 才落盘 ——
+        //   等于把「刚刚发出去的那份上下文」改了再存文件：切会话读回来和上次请求对不上，
+        //   前缀缓存只命中 system+tools（约 8.5k），剩下几万 token 全部重新计费。
+        //   现在**原样存 sxw**：system 全文、tools、messages 一条不改，和最后发出的请求逐字节一致。
+        //   （剥图只在用户下一轮真正组请求前由 init_system(text) → removeimg() 做。）
         if (!err.isEmpty()) {
             addTextEvent(MessageType::AI, QStringLiteral("错误：") + err);
         }
@@ -12006,7 +12033,6 @@ void AppWindow::onSendMessage_stream(const QString &text)
         obj["prompt_tokens"] =m_prompt_tokens;
         obj["prompt_tokens_details"] =m_prompt_tokens_details;
         sxw["usage"]=obj;
-        removeimg();
         saveSession();
         updateSendBtn();
     });
