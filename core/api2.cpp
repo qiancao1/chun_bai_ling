@@ -328,6 +328,7 @@ QString QQBotClient::uploadRichMedia(int targetType, const QString& openid,int f
     //          提交 → files 注册（视频处理可能「富媒体文件上传超时」，循环重试即可）
     //   >80M → 当文件（file_type=4）走原版分片上传（有多大传多大，上限 200M）
     if (fileType == 2) {
+
         if (fileSize <= 80LL * 1024 * 1024)
             return uploadSmallVideo(targetType, openid, data, filename, expireTime, md5, sha1, md5_10m, ok, outurl);
         fileType = 4;

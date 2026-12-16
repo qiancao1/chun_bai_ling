@@ -4086,7 +4086,7 @@ void QQBotClient::filesRegStep(std::shared_ptr<FilesRegJob> job)
             //     重试 10 次结果一模一样，用户看到的就是「卡 50 秒然后失败」；
             //   · 频率限制 / 参数错 等业务码同理。
             const QString msg = r["message"].toString();
-            if (msg.contains(QStringLiteral("超时")) && !msg.contains(QStringLiteral("下载失败")))
+            if (msg.contains(QStringLiteral("超时")) && !msg.contains(QStringLiteral("下载失败")) && !msg.contains(QStringLiteral("文件大小")))
                 { retryOrFail(response); return; }
 
             job->onDone(response, 0, job->md5, false, QString());   // 平台业务错误 → 直接失败
@@ -4332,10 +4332,18 @@ void QQBotClient::uploadRichMediaAsync(int targetType, const QString &openid, in
     QString name = filename;
     if(name.isEmpty())
         name="文件.bin";
-    // 视频分两路（与同步版一致）：≤80M 走快传；>80M 当文件（file_type=4）走分片
-    if (fileType == 2) {
-        if (fileSize <= 80LL * 1024 * 1024) {
-            uploadSmallVideoAsync(targetType, openid, data, name, md5, sha1, md5_10m, onDone);
+    // 视频分两路（与同步版一致）：≤65M 走快传；>65M 当文件（file_type=4）走分片
+    if (fileType == 2) {//60m以下稳定
+        if (fileSize <= 65LL * 1024 * 1024) {
+            // 快传有概率失败（平台偶发超时/返回异常）→ 失败后自动按「当文件上传」重走一次
+            // （file_type=4 走分片上传，跳过本分支，不会递归回快传）
+            uploadSmallVideoAsync(targetType, openid, data, name, md5, sha1, md5_10m,
+                [this, targetType, openid, data, name, onDone](const QString &result, qint64 expire,
+                                                               const QString &outmd5, bool ok,
+                                                               const QString &outurl) {
+                    if (ok) { onDone(result, expire, outmd5, ok, outurl); return; }
+                    uploadRichMediaAsync(targetType, openid, 4, data, name, onDone);
+                });
             return;
         }
         fileType = 4;
@@ -4392,7 +4400,10 @@ void QQBotClient::uploadSmallVideoAsync(int targetType, const QString &openid, c
     QJsonObject prepJson;
     prepJson["file_type"] = 2;
     prepJson["file_name"] = filename;
-    prepJson["file_size"] = (qint64)data.size();
+    // ⚠ 必须固定申请 1K（与同步版 uploadSmallVideo 一致）：这样 prepare 只返回 1 个分片 + put 链接，
+    //   cos 的 presigned put 实际可传任意大小，整段数据一次 PUT 进去，part_finish 再按真实大小提交。
+    //   超过 30M 平台会拆成多片 → 那就被当文件上传处理了；要保留「小视频快传」就必须单片一次传完。
+    prepJson["file_size"] = (qint64)1024LL*1024*30;
     // 摘要参数按全局开关传（默认不传）；下面 part_finish 同理，md5 空着就不塞这个字段
     if (g_upload_calc_hash) {
         prepJson["md5"]     = md5;
@@ -4484,13 +4495,7 @@ void QQBotClient::smallVideoSubmit(std::shared_ptr<SmallVideoJob> job)
         }));
 }
 
-// uploadRichMediaPoolA 的异步版：与同步版同款分流 —— URL 走注册，本地文件读进内存后交给异步上传器。
-// 纯转发：底层三个上传器（uploadRichMediaPoolAsync / uploadRichMediaAsync / uploadRichMedia_urlAsync）
-// 回的本来就是**裸 file_info**（失败时是平台报错文本），直接透传即可 —— 以前这里还要补一层
-// "[<类型>,path=<file_info>,md5=<md5>,Time=<过期秒>]" 包装，现在整条链只认裸 file_info，包装去掉了。
-// 过期时间 / md5 由回调一并带出，上传缓存直接用它写 "<过期秒>||||…"。
-//   ⚠ 失败时把平台报错原样交出去（与同步版 `return info;` 一致）——
-//     远程音频超时长的判定就靠这个裸报错里的 "40093013"。
+
 void QQBotClient::uploadRichMediaPoolAAsync(int targetType, const QString &openid, int fileType,
                                             const QString &filePath, bool usePool, MediaUploadDone onDone)
 {
@@ -4500,9 +4505,7 @@ void QQBotClient::uploadRichMediaPoolAAsync(int targetType, const QString &openi
         uploadRichMedia_urlAsync(targetType, openid, fileType, filePath, onDone);
         return;
     }
-    // ⚠ 这两条以前回调的是**空串**（ok=false, result=""）→ 上层拿空串当报错去发消息，
-    //   send_* 判定「正文为空」直接吞掉，整条链就静默结束（用户：文件没发出去、日志也没有）。
-    //   这里必须给出非空原因，上层才会把「发送失败」的提示发出来。
+
     if (!QFileInfo::exists(filePath)) {
         onDone(QStringLiteral("本地文件不存在"), 0, QString(), false, QString());
         return;
@@ -4525,22 +4528,6 @@ void QQBotClient::uploadRichMediaPoolAAsync(int targetType, const QString &openi
     uploadRichMediaAsync(targetType, openid, fileType, data, filename, onDone);
 }
 
-// ---------------------------------------------------------------------------
-// 定位 ffmpeg 可执行文件 —— 音频链路的三个调用点共用（转 m4a / 只读探时长 / m4a 流复制切段）
-//
-// 查找顺序（第一个命中就用），三条路都命中不了时返回裸名字、交给 QProcess 走 PATH：
-//   ① 设置界面里配的目录（g_config["ffmpeg"]，Windows 默认 "ffmpeg/"）
-//   ② 主程序自己所在目录 —— **随包携带的那份放这儿**
-//      Windows：和 qiancao.exe 同目录的 ffmpeg.exe
-//      Linux  ：和 AppRun 里 $HERE/qiancao 同目录的 ffmpeg
-//      ⚠ Linux 的 AppRun 只设 LD_LIBRARY_PATH / PYTHONHOME / PYTHONPATH，**没有改 PATH**，
-//        而安装目录是 $HOME/qiancao（不在 PATH 里）—— 所以裸名字 "ffmpeg" 找不到
-//        Gitee 补全包里的那份，必须靠这条命中。
-//   ③ 裸名字 → 系统 PATH：用户自己 apt/dnf install ffmpeg 的场景，保持原行为不变
-//
-// ⚠ ② 命中的文件如果丢了执行位（从 tar 包里解出来常见），这里顺手补一下 ——
-//   否则 QProcess 会以 "Permission denied" 静默失败，日志里只看到「ffmpeg 启动失败」。
-// ---------------------------------------------------------------------------
 static QString findFfmpegPath()
 {
 #ifdef Q_OS_WIN
@@ -4577,17 +4564,7 @@ static QString findFfmpegPath()
     return kExe;
 }
 
-// 音频转换产物的统一路径：**源文件同目录下的 tmp/ 子目录**，文件名沿用源名再补 .m4a
-//   → /x/y/歌曲.mp3  ⇒  /x/y/tmp/歌曲.mp3.m4a
-// 为什么不放源文件旁边（老写法 srcFilePath + ".m4a"）：
-//   ui/chatpage.cpp 的「选择音频」文件对话框过滤器里有 *.m4a，产物放在同目录会被一起枚举出来，
-//   用户每转一次就多看见一个中间产物。放进子目录后 QFileDialog 不展开子目录，就看不见了。
-//   （文件名保留原后缀，顺带保证不同源文件不会互相覆盖）
-// ⚠ 「产物路径」这个约定只有这一个出处：转换、复用检查、切段三处都必须走它，
-//   否则复用失效（每次都重转），或者二次拼接出 <源>.m4a.m4a。
-// ⚠ 返回空串 = 「这条链路不适用」：source 是 http URL（远程音频直传）或路径为空。
-// ⚠ 这些产物**不做清理**（2026-10-03 拍板）：源音频可能在任意目录，程序压根不知道用户的音频文件
-//   都放在哪，更不该替用户去删东西；`tmp/` 攒多了让用户自己删。别自作聪明加清理逻辑。
+
 static QString audioM4aPathFor(const QString &srcFilePath)
 {
     if (srcFilePath.isEmpty()
