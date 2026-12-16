@@ -325,6 +325,8 @@ private:
     void addTextEvent(MessageType type, const QString &text);     // 正文/思考/用户
     void beginChipRow();                                         // 起一行新的 chip
     void addToolChip(const QString &name, const QString &args, const QString &result);
+    // 每轮请求的用量小标签：消耗-缓存 = prompt_tokens − 缓存命中（这轮未命中缓存、按全价算的部分）
+    void addUsageChip(int promptTok, int cachedTok, int completionTok);
     static QString chipTextFor(const QString &name, const QString &args);   // 工具名+参数 → chip 文案
     // images：要一并显示在弹窗顶部的本地图片（loadimg / draw_image 用，最多 4 张）
     void showDetailDialog(const QString &title, const QString &html,
@@ -395,6 +397,11 @@ private:
         bool dyc=false;
         bool toolCallPending = false;
         bool imgStripped = false;       // 已经为「图片导致请求失败」剥过一轮图，别循环重试
+        // 这一**次 HTTP 请求**的 usage（每次 startStreamRequest 清零，parseSSE 收到 usage 时覆盖）。
+        // 用来在对话流里挂「⚡ 消耗-缓存 (N token)」小标签：N = prompt_tokens − cached_tokens。
+        int roundPromptTokens = 0;
+        int roundCachedTokens = 0;
+        int roundCompletionTokens = 0;
 
     };
     int m_completion_tokens=0; //补全
@@ -437,7 +444,7 @@ private:
     void finalizeLiveBlock();                                    // 流式块收尾转富文本
     void collapseReasonBlock(QLabel *body, const QString &full);  // 思考收尾：折叠成一行标题条，点开再看
 
-    void finishStreamSession(StreamSession *s, bool success);
+    void finishStreamSession(StreamSession *s, bool success, bool qqEndNote = true);
     void Ai_posts_stream(const QString &model,std::function<void(const QString&)> callback);
     void onSendMessage_stream(const QString &text);
 };

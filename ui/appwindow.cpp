@@ -58,6 +58,7 @@
 #include <QMimeData>
 #include <QUrl>
 #include <QVector>
+#include <QLocale>
 #include <QHash>
 #include <qshortcut.h>
 #include "netmanager.h"
@@ -108,6 +109,7 @@ QString g_system=R"(注意 生成的插件是md语法 请 尽量使用[]() 表�
 11.最重要的 先列出清单 比如道具 以及是否多人 是否要显示用户昵称(可能包含违禁词) 以及尽量省略指令 指令不应该过长 等先列出来让用户确认
 12.用于是手机版 所以游戏返回文本请注意排版
 13.多使用 ButtonGroup 的按钮 另外整个按钮 一行最多10个按钮 最多5行
+14.不要在思考模式写代码 调检查指令是否存在工具尽量一次测完
 ===================
 1.注意 你可以直接调用读写工具 请勿输出要用户手动复制 注意本地没main.py文件时 你要生成一个main.py文件 当然 __init__.py 也是必不可少的 哪怕是空的
 2.你主要内容 帮助用户 编写插件代码,编写代码最好的方式是 每个功能都单独整一个py 文件
@@ -1091,6 +1093,53 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
     m_chipFlow->addWidget(chip);
     // 画完/看完的图直接贴进对话流（不用点开弹窗才看得到）
     if (!chipImages.isEmpty()) addToolImage(chipImages);
+    if (zdgd) scrollToBottom();
+}
+
+// 每轮请求的用量标签：挂在工具 chip 后面（或收尾正文下面）。
+// 显示「消耗-缓存 (N token)」：N = prompt_tokens − cached_tokens，也就是这一轮**没吃到缓存**、
+// 按全价重新计的输入 token。哪一轮 N 突然飙到接近输入总量，就说明那一轮的上下文前缀断了
+// （system/开头消息被改、压缩裁剪、换账号/接口，或缓存过期）。
+void AppWindow::addUsageChip(int promptTok, int cachedTok, int completionTok)
+{
+    if (!m_streamLayout || promptTok <= 0) return;
+    if (!m_chipRow || !m_chipFlow) beginChipRow();
+
+    const int cached = qBound(0, cachedTok, promptTok);
+    const int uncached = promptTok - cached;
+    const double rate = cached * 100.0 / promptTok;
+    const QLocale loc(QLocale::Chinese);
+
+    QPushButton *chip = new QPushButton(
+        QStringLiteral("⚡ 消耗-缓存 (%1 token)").arg(loc.toString(uncached)), m_chipRow);
+    chip->setObjectName(QStringLiteral("chip"));
+    chip->setCursor(Qt::PointingHandCursor);
+    chip->setFocusPolicy(Qt::NoFocus);
+    chip->setToolTip(
+        QStringLiteral("本轮请求用量\n输入 %1 token · 缓存命中 %2（%3%）\n"
+                       "消耗-缓存（未命中）%4 token · 补全 %5 token")
+            .arg(loc.toString(promptTok), loc.toString(cached),
+                 QString::number(rate, 'f', 1),
+                 loc.toString(uncached), loc.toString(completionTok)));
+
+    const QString html = QStringLiteral(
+        "<div style='color:#7A5B38; font-size:14px; font-weight:600;'>⚡ 本轮请求用量</div>"
+        "<div style='color:#333B44; font-size:13px; margin-top:8px; line-height:1.7;'>"
+        "输入（prompt） %1 token<br>"
+        "缓存命中 %2 token（%3%）<br>"
+        "<b>消耗-缓存（未命中） %4 token</b><br>"
+        "补全（completion） %5 token</div>"
+        "<div style='color:#8A8172; font-size:12px; margin-top:10px; line-height:1.6;'>"
+        "消耗-缓存 = prompt_tokens − cached_tokens。<br>"
+        "缓存按「前缀」命中：这个数小 = 只有新增的尾巴在重新算；<br>"
+        "突然接近输入总量 = 前面某处变了（system/开头消息被改、压缩裁剪、换接口/密钥，或缓存过期）。</div>")
+        .arg(loc.toString(promptTok), loc.toString(cached), QString::number(rate, 'f', 1),
+             loc.toString(uncached), loc.toString(completionTok));
+
+    connect(chip, &QPushButton::clicked, this, [this, html]() {
+        showDetailDialog(QStringLiteral("本轮请求用量"), html);
+    });
+    m_chipFlow->addWidget(chip);
     if (zdgd) scrollToBottom();
 }
 
@@ -3109,8 +3158,17 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     modelCombo->setToolTip(QStringLiteral("写插件用哪个模型"));
     connect(modelCombo, &QComboBox::currentTextChanged, this, [this](const QString &name) {
         if (name.isEmpty()) return;
-        g_config[QStringLiteral("aicode_model")] = name;
-        saveConfig();
+        if (g_config.value(QStringLiteral("aicode_model")).toString() != name) {
+            g_config[QStringLiteral("aicode_model")] = name;
+            saveConfig();
+        }
+        // 当前会话也立刻落盘（不用等发下一句）：切会话 / 重启打开会话时，
+        // openSession() 会按会话文件里的 model 摆下拉框 —— 不立刻存，刚选的模型会被旧值盖回去。
+        if (!m_stream && !m_dir.isEmpty() && sxw.contains(QStringLiteral("messages"))
+            && sxw.value(QStringLiteral("model")).toString() != name) {
+            sxw[QStringLiteral("model")] = name;
+            saveSessionNow();
+        }
     });
     mrow->addWidget(mlab);
     mrow->addWidget(modelCombo, 1);
@@ -3819,7 +3877,9 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
             if (m_stream) {
                 m_stream->userAborted = true;
                 if (m_stream->reply) m_stream->reply->abort();
-                m_stream.reset();
+                // ⚠ 不能这里 m_stream.reset()：abort 的 finished 信号是排队投递的，
+                //    先 reset 会让 onStreamFinished 第一行 `if (!m_stream) return;` 直接退出 →
+                //    收尾不跑、QQ 连「已中断/本轮结束」都收不到。让它自己收尾。
             } else if (m_run) {
                 qxzd = true;
             }
@@ -4138,8 +4198,12 @@ void AppWindow::Folder()
     }
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
-    const int idx = modelCombo->findText(model);
-    if (idx >= 0) modelCombo->setCurrentIndex(idx);
+    {
+        // 读会话摆下拉框不算「用户改模型」：别顺手改全局配置（也不能触发保存又写一遍文件）
+        QSignalBlocker block(modelCombo);
+        const int idx = modelCombo->findText(model);
+        if (idx >= 0) modelCombo->setCurrentIndex(idx);
+    }
 
     const QJsonObject usage = sxw.value(QStringLiteral("usage")).toObject();
     m_prompt_tokens = usage.value(QStringLiteral("prompt_tokens")).toInt();
@@ -4883,6 +4947,8 @@ static QString sessionSign(const QJsonObject &o)
     const QJsonArray msgs = o.value(QStringLiteral("messages")).toArray();
     QString sig = QString::number(msgs.size());
     sig += QLatin1Char('|');
+    sig += o.value(QStringLiteral("model")).toString();   // 只换模型也要能写盘（否则静默保存会跳过）
+    sig += QLatin1Char('|');
     sig += QString::number(o.value(QStringLiteral("_streaming")).toString().size());
     for (const QJsonValue &v : std::as_const(msgs)) {
         const QJsonObject m = v.toObject();
@@ -5069,8 +5135,11 @@ void AppWindow::openSession(const QString &file)
     m_lastSentMsgCount = 0;
 
     const QString model = sxw.value(QStringLiteral("model")).toString();
-    const int idx = modelCombo->findText(model);
-    if (idx >= 0) modelCombo->setCurrentIndex(idx);
+    {
+        QSignalBlocker block(modelCombo);      // 同上：只摆显示，别改全局 aicode_model
+        const int idx = modelCombo->findText(model);
+        if (idx >= 0) modelCombo->setCurrentIndex(idx);
+    }
 
     // 每个会话各存一份 usage：切过去就换成它的数字，别把上一个会话的用量留在状态条上
     const QJsonObject usage = sxw.value(QStringLiteral("usage")).toObject();
@@ -5159,7 +5228,7 @@ void AppWindow::内置函数()
                           "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张"});
     内置函数("list_files", "列目录（递归最多 12 层、默认最多 1000 条）。不限于插件目录：p1 可以是子目录、..、~ 或绝对路径（盘符开头）。带文件大小；python 文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）。开工先调它看清结构。"
                             "★ 文件多时别裸列：p2 给扩展名（支持多个 如 py,json）、找文件夹用 p3=dirs（只列当层文件夹，不递归不列文件）", {"目录 可空=插件根目录；也可给子目录 / .. / 绝对路径", "扩展名过滤 可空 支持多个 如 .py 或 py,json；文件多时必须给", "模式 可空=全部（递归列文件）；dirs/dir/folders/文件夹 = 只列当层文件夹", "最多条数 可空 默认 1000 最多 2000"});    内置函数("read_file", "读取文件。默认按文本读（p2/p3 = 起始行/行数）；p4 给 hex 或 base64 就按字节读，此时 p2/p3 = 起始字节/字节数 —— 看文件头、核对魔数、判断某个文件到底是什么格式时用（会先报「头部识别」：PNG/ZIP/PE/ELF/PDF/SQLite…）", {"文件路径 相对插件目录，也可绝对路径", "文本：起始行 从1开始 可空默认1；hex/base64：起始字节 可空默认0", "文本：读多少行 可空默认400 最多2000；hex/base64：字节数 可空默认256 最多4096", "格式 可空=按文本读；hex=十六进制+ASCII；base64"});
-    内置函数("grep_files", "按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定目录 可空=整个插件；也可给 .. 或绝对路径", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
+    内置函数("grep_files", "按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定目录 可空=整个插件；也可给 .. 或绝对路径；也可以直接给一个文件（如 core.py）就只搜它", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
     内置函数("edit_lines", "按行改文件：第 N-M 行整段换成新内容（p3 留空=删掉这些行）。"
                           "⚠ 行号会变，同一个文件连着改几次就容易错位 —— 优先用 p2 锚点写法 "
                           "\"def cat_panel~def item_panel\"（按内容找区间，结束锚点那行保留；右半边留空=改到文件尾）；"
@@ -5582,7 +5651,9 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
     } else if (name == QLatin1String("grep_files")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("pattern") << QStringLiteral("query")
                                                  << QStringLiteral("keyword") << QStringLiteral("search"));
-        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("dir") << QStringLiteral("path"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("dir") << QStringLiteral("path")
+                                                 << QStringLiteral("file") << QStringLiteral("filepath")
+                                                 << QStringLiteral("file_path") << QStringLiteral("filename"));
         fill(QStringLiteral("p3"), QStringList() << QStringLiteral("ext") << QStringLiteral("extension")
                                                  << QStringLiteral("glob") << QStringLiteral("type")
                                                  << QStringLiteral("suffix"));
@@ -7761,7 +7832,19 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
             if (!re.isValid()) return "错误：正则写法不对：" + re.errorString();
         }
 
-        QDir root(resolveToolPath(m_dir, sub));
+        QDir root;
+        QString onlyFile;                 // 非空 = p2 给的是一个具体文件，只搜它
+        {
+            const QString subAbs = resolveToolPath(m_dir, sub);
+            const QFileInfo subFi(subAbs);
+            if (subFi.exists() && subFi.isFile()) {
+                onlyFile = subFi.canonicalFilePath();
+                if (onlyFile.isEmpty()) onlyFile = QDir::cleanPath(subFi.absoluteFilePath());
+                root = QDir(subFi.absolutePath());
+            } else {
+                root = QDir(subAbs);
+            }
+        }
         if (!root.exists())
             return "错误：目录不存在：" + (sub.isEmpty() ? QStringLiteral("当前插件目录") : sub);
 
@@ -7776,6 +7859,7 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                 QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::DirsFirst | QDir::Name);
             for (const QFileInfo &fi : infos) {
                 if (fi.isDir()) {
+                    if (!onlyFile.isEmpty()) continue;      // 指定了单个文件，别的子目录不用翻
                     const QString n = fi.fileName();
                     if (n == QLatin1String(".git") || n == QLatin1String("__pycache__")
                         || n == QLatin1String("node_modules") || n == QLatin1String("build"))
@@ -7783,6 +7867,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                     if (!walk(fi.absoluteFilePath())) return false;
                     continue;
                 }
+                if (!onlyFile.isEmpty()
+                    && fi.canonicalFilePath() != onlyFile) continue;
                 if (!extOk(fi)) continue;
 
                 const QString rel = QDir(m_dir).relativeFilePath(fi.absoluteFilePath());
@@ -10242,7 +10328,8 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
             if (m_stream) {
                 m_stream->userAborted = true;
                 if (m_stream->reply) m_stream->reply->abort();
-                m_stream.reset();      // 收尾那条「⏹ 已中断」由 onStreamFinished 发，这里别重复
+                // ⚠ 同样别手动 reset：abort 只是排 finished 事件，先 reset 会让
+                //    onStreamFinished 直接 return —— 收尾那条「⏹ 已中断，本轮结束」就没了。
             } else if (m_drawing) {
                 m_drawCancel = true;
                 qqSendText(QStringLiteral("⏹ 已取消画图。"));
@@ -11342,8 +11429,10 @@ void AppWindow::Ai_posts_stream(const QString &model,std::function<void (const Q
 void AppWindow::tryNextStreamEndpoint(StreamSession *s)
 {
     if (s->userAborted) {
+        if (m_qqFromQq && m_qqAppid > 0 && !qqTargetId().isEmpty())
+            qqSendText(QStringLiteral("⏹ 已中断，本轮结束"));
         if (s->callback) s->callback("用户中断");
-        finishStreamSession(s, false);
+        finishStreamSession(s, false, false);
         return;
     }
 
@@ -11399,6 +11488,10 @@ void AppWindow::startStreamRequest(StreamSession *s, const QString &url, const Q
     s->toolArgs.clear();
     s->allReasoning.clear();      // 重试就是趟新流：上一趟的思考别攒进来（QQ 转发用）
     s->dyc = false;
+    // 每发一次请求就是一个新的用量轮次：上一趟（含失败重试）的 usage 别带过来
+    s->roundPromptTokens = 0;
+    s->roundCachedTokens = 0;
+    s->roundCompletionTokens = 0;
 
     // 构建请求体
     QJsonObject obj;
@@ -11717,6 +11810,10 @@ void AppWindow::parseSSE(StreamSession *s, const QByteArray &line)
         // 注意 prompt_tokens 含 system + 全部 messages + tools，正是"这次发出去的上下文有多大"。
         m_lastPromptTokens = prompt_tokens;
         m_lastCompletionTokens = completion_tokens;
+        // 这一轮（单次 HTTP 请求）的用量 → 本轮结束时挂「消耗-缓存」标签
+        s->roundPromptTokens = prompt_tokens;
+        s->roundCachedTokens = prompt_tokens_details;
+        s->roundCompletionTokens = completion_tokens;
 
         m_completion_tokens +=completion_tokens;
         m_prompt_tokens +=prompt_tokens;
@@ -11959,9 +12056,9 @@ void AppWindow::onStreamFinished()
         // 中断时已有的正文在上面（函数开头）已经无条件 append 进 messages 了，这里不能再加一条：
         // 以前这块又拼了一遍同样的 assistantMsg（而且 tool_calls 给的是空数组），
         // 结果是每中断一次上下文里就多一份重复回复。现在只补回调就走。
-        if (m_qqFromQq) qqSendText(QStringLiteral("⏹ 已中断（正文里已有的部分就是当前进度）"));
+        if (m_qqFromQq) qqSendText(QStringLiteral("⏹ 已中断，本轮结束（正文里已有的部分就是当前进度）"));
         if (s->callback) s->callback("用户中断");
-        finishStreamSession(s, false);
+        finishStreamSession(s, false, false);      // 上面已经说了「本轮结束」，别再补一条
         return;
     }
 
@@ -12188,12 +12285,17 @@ void AppWindow::onStreamFinished()
         s->accumulatedContent.clear();
         s->toolCallsMap.clear();
         s->toolArgs.clear();
+        // 这一轮请求的用量标签（跟在工具 chip 后面）；下一轮发出去前先记着
+        addUsageChip(s->roundPromptTokens, s->roundCachedTokens, s->roundCompletionTokens);
         startStreamRequest(s, s->currentUrl, s->currentKey);
         return;
     }
     if(!addmsg.isEmpty())
     {
         if (m_qqFromQq) qqFlushTurn(s->allReasoning, s->accumulatedContent);
+        m_chipRow = nullptr;                  // 这一轮没有工具 chip，另起一行挂用量标签
+        m_chipFlow = nullptr;
+        addUsageChip(s->roundPromptTokens, s->roundCachedTokens, s->roundCompletionTokens);
         s->allReasoning.clear();
         s->accumulatedReasoning.clear();
         s->accumulatedContent.clear();
@@ -12203,19 +12305,26 @@ void AppWindow::onStreamFinished()
         return;
     }
     if (m_qqFromQq) qqFlushTurn(s->allReasoning, s->accumulatedContent);
+    m_chipRow = nullptr;                      // 收尾轮：标签挂在正文下面，别塞回上面那行
+    m_chipFlow = nullptr;
+    addUsageChip(s->roundPromptTokens, s->roundCachedTokens, s->roundCompletionTokens);
     if (s->callback) s->callback(QString());
     finishStreamSession(s, true);
 }
 
-void AppWindow::finishStreamSession(StreamSession *s, bool success)
+void AppWindow::finishStreamSession(StreamSession *s, bool success, bool qqEndNote)
 {
     Q_UNUSED(success);
+    // QQ 发起的这轮彻底收尾 → 给手机补一条「已结束」，不然跑完了/中断了手机那头毫无反馈。
+    // 必须在清 m_qqFromQq 之前判断；sendType / target 还在，qqSendText 入队时就快照目标。
+    const bool notifyQq = qqEndNote && m_qqFromQq && m_qqAppid > 0 && !qqTargetId().isEmpty();
     // 这一串请求彻底结束：QQ 标记复位（工具轮之间不会走到这里，那里是 startStreamRequest 接着跑）
     m_qqFromQq = false;
     m_qqQueued = false;
     updateTokenStatus();      // 正常结束、中断、出错都刷一遍，数字不会停在上一轮
     m_stream.reset();
     updateSendBtn();          // 按钮回到「发送」（中断后也不会卡在「中断」）
+    if (notifyQq) qqSendText(QStringLiteral("🏁 本轮已结束"));
 
     // 每轮结束给插件目录留一版（内容没变自动跳过）。
     // 用 singleShot 挪到这一拍之后再扫目录：此刻可能还在回调里，别把收尾拖慢。
