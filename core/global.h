@@ -89,6 +89,8 @@ enum BitMask {
 //   2 = 撤回 75%
 //   3 = 撤回 50%
 // ⚠ 不是自然编码（3 不是 100+75），是历史兼容：BIT_AUTO_RECALL 单独开 = 以前的行为 = 全撤。
+// 另：每个群还能单独设**任意百分比**（1~99），存在 bitmap 的 bits 16~22（7 位，0=没设自定义）。
+//   优先级：自定义百分比 > 挡位（2/3）> 挡位 1（有账号概率就用账号 1~99，否则 100%）> 账号 recall_prob。
 inline int recallLevelFromBitmap(int bitmap)
 {
     return ((bitmap & BIT_AUTO_RECALL) ? 1 : 0) | ((bitmap & BIT_AUTO_RECALL_LV) ? 2 : 0);
@@ -103,6 +105,20 @@ inline int recallLevelPercent(int level)
     case 3:  return 50;
     default: return 0;
     }
+}
+
+// 群级自定义撤回百分比（0 = 没设，用挡位/账号兜底）；存在 bitmap 高位 bits 16~22
+static constexpr int kRecallPctShift = 16;
+static constexpr unsigned kRecallPctMask = 0x7Fu << kRecallPctShift;
+inline int recallCustomPercent(unsigned bitmap)
+{
+    return int((bitmap & kRecallPctMask) >> kRecallPctShift);
+}
+inline unsigned recallSetCustomPercent(unsigned bitmap, int pct)
+{
+    bitmap &= ~kRecallPctMask;
+    if (pct > 0) bitmap |= (unsigned(qBound(1, pct, 100)) << kRecallPctShift);
+    return bitmap;
 }
 
 struct dblog

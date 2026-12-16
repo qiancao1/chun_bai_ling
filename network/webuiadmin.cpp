@@ -1592,8 +1592,8 @@ const AcctField kBasicFields[] = {
     { "auto_recall", "自动撤回(秒)", "int", "delay", "机器人发出去的消息多少秒后自动撤回（0=不撤，上限110）；还要通过下面「概率撤回」的百分比判定", nullptr,
       [](const AccountInfo &a) { return QJsonValue(a.auto_recall); },
       [](AccountInfo &a, const QJsonValue &v) { a.auto_recall = jsonToInt(v); } },
-    // 概率撤回：只在「群没设置撤回挡位」时生效；群设了挡位（全撤/75%/50%）以群为准
-    { "recall_prob", "概率撤回(%)", "int", "delay", "0=不撤，100=全部撤回。群没单独设置撤回挡位时按这个百分比随机撤；群设了挡位就以群为准", nullptr,
+    // 概率撤回：账号级默认概率；群「开自动撤回」不带数字时也按它，群单独设了任意百分比则以群为准
+    { "recall_prob", "概率撤回(%)", "int", "delay", "0=不撤，100=全部撤回。群没单独设置百分比时按这个随机撤；群里「开自动撤回」不带数字也按它（群单独设了百分比以群为准）", nullptr,
       [](const AccountInfo &a) { return QJsonValue(a.recall_prob); },
       [](AccountInfo &a, const QJsonValue &v) { a.recall_prob = qBound(0, jsonToInt(v), 100); } },
 

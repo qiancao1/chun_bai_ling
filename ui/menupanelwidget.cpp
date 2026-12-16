@@ -75,7 +75,7 @@ void MenuPanelWidget::setupUI()
             [this](int){ onMenuTypeChanged(m_menuTypeCombo->currentText()); });
     form->addRow("类型:", m_menuTypeCombo);
 
-    m_menuDataEdit = new QLineEdit(this);
+    m_menuDataEdit = new PlaceholderLineEdit(this);
     form->addRow("数据:", m_menuDataEdit);
 
     m_menuSwitchDefault = new QCheckBox("默认开启", this);
@@ -1092,7 +1092,8 @@ void MenuPanelWidget::onSaveMenuNode()
         return;
     }
     QJsonObject obj;
-    obj["name"] = m_menuTitleEdit->text().trimmed();
+    QString name= m_menuTitleEdit->text().trimmed();
+    obj["name"] = name;
     if (obj["name"].toString().isEmpty()) {
         QMessageBox::warning(this, "提示", "标题不能为空");
         return;
@@ -1100,12 +1101,15 @@ void MenuPanelWidget::onSaveMenuNode()
     QString type = m_menuTypeCombo->currentText();
     obj["type"] = type;
     QString data = m_menuDataEdit->text().trimmed();
+    if(data.isEmpty())data=name;
+
     if (type == "switch") {
         QJsonObject sw;
         sw["switch_id"] = data;
         sw["default"] = m_menuSwitchDefault->isChecked();
         obj["switch"] = sw;
     } else if (type == "send_message") {
+
         obj["send_message"] = data;
     } else if (type == "link") {
         obj["link"] = data;
@@ -1134,7 +1138,7 @@ void MenuPanelWidget::onUpdateMenu()
 
 
 
-
+    qDebug () <<menuData;
     updateStatus("正在更新菜单...");
     m_botClient->updateMenu(menuData, [this](const QString &resp, QNetworkReply::NetworkError err) {
 

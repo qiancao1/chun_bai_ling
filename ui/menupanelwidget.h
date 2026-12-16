@@ -99,7 +99,7 @@ private:
 
     QLineEdit *m_menuTitleEdit;
     QComboBox *m_menuTypeCombo;
-    QLineEdit *m_menuDataEdit;
+    PlaceholderLineEdit *m_menuDataEdit;   // 自绘灰色占位符（全局 QSS 会把原生占位符染成正文色）
     QCheckBox *m_menuSwitchDefault;
     QPushButton *m_saveMenuBtn;
     QPushButton *m_addTopBtn;

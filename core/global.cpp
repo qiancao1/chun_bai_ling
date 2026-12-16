@@ -2171,7 +2171,7 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
                     "[开自动同意加群]() | [关自动同意加群]()\n>"
                     "[设置自动同意加群答案]()\n>"
                     "[开刷屏检测](设置刷屏检测) | [关刷屏检测](取消刷屏检测)\n>"
-                    "[开自动撤回]() | [开自动撤回75]() | [开自动撤回50]() | [关自动撤回]() 本群发出去的消息撤回(秒数在电脑端设，群没设置就按账号的概率撤回)\n>"
+                    "[开自动撤回]() | [开自动撤回50]() | [关自动撤回]() 本群发出去的消息撤回(秒数在电脑端设；开自动撤回后面可跟任意百分比1~99，如[开自动撤回30]，不带数字=100%)\n>"
                     "[开入群提示](设置入群提示) | [关入群提示](取消入群提示)\n>[开退群提示](设置退群提示) | [关退群提示](取消退群提示)\n\n---\n\n需要群主或者管理才能触发指令";
         }
         return QString();
@@ -2207,7 +2207,7 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
             "[开自动同意加群]() | [关自动同意加群]()\n>"
             "[设置自动同意加群答案]()\n>"
             "[开刷屏检测](设置刷屏检测) | [关刷屏检测](取消刷屏检测)\n>"
-            "[开自动撤回]() | [关自动撤回]() 本群发出去的秒数撤回(秒数在电脑端设)\n>"
+            "[开自动撤回]() | [开自动撤回50]() | [关自动撤回]() 本群发出去的秒数撤回(秒数在电脑端设；开自动撤回30=本群按30%撤，不带数字=100%)\n>"
             "[开入群提示](设置入群提示) | [关入群提示](取消入群提示)\n>[开退群提示](设置退群提示) | [关退群提示](取消退群提示)\n\n"
 
             "**管理**\n"
@@ -3172,11 +3172,14 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 text.append("入群验证\n>");
                 text.append(ev.bitmap & BIT_AUTO_JOJN_KG ? "✅" : "❌");
                 text.append("入群申请提示\n>");
-                // 自动撤回是「两位挡位」：0=未设置 1=全部 2=75% 3=50%，所以不能只显示 ✅/❌
+                // 自动撤回：每群自定义百分比优先；否则两位挡位（0=未设 1=全部 2=75% 3=50%）
+                const int rcPct = recallCustomPercent(ev.bitmap);
                 const int reclv = recallLevelFromBitmap(ev.bitmap);
-                text.append(reclv ? "✅" : "❌");
+                const int rcShow = rcPct > 0 ? qMin(rcPct, 100)
+                                             : (reclv > 0 ? recallLevelPercent(reclv) : 0);
+                text.append(rcShow > 0 ? "✅" : "❌");
                 text.append("自动撤回");
-                if (reclv > 0) text.append(QString("(%1%)").arg(recallLevelPercent(reclv)));
+                if (rcShow > 0) text.append(QString("(%1%)").arg(rcShow));
                 text.append("\n>");
                 text.append(ev.bitmap & BIT_AUTO_JOJN ? "✅" : "❌");
                 text.append("自动同意入群..");
@@ -3539,36 +3542,61 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     return QString("[撤回] 撤回完成，但可能未达到指定数量（已撤回 %1 条）").arg(deleted);
                 }
             }
-            // 自动撤回：群级挡位（bitmap 两位组合），真正撤多少秒看电脑端「机器人管理 → 自动撤回(秒)」
-            //   挡位：1 = 全部撤回(100%)、2 = 75%、3 = 50%；群里没设置(0) 时回落到账号的「概率撤回(%)」
-            //   指令：开自动撤回 / 开自动撤回75 / 开自动撤回50（数字后面带 % 也认）
+            // 自动撤回：群级开关 + 每群可单独设置撤回概率（百分比）；真正撤多少秒看电脑端「自动撤回(秒)」
+            //   指令：开自动撤回 [任意百分比] / 关自动撤回
+            //     · 不带数字 = 全部 100%（挡位 1，老行为）
+            //     · 带数字 1~99 = 本群自定义百分比（存 bitmap bits 16~22，最优先）
+            //     · 75 / 50 的老挡位（2/3）仍认（历史数据照常生效）
+            //     · 群没设置 → 电脑端「概率撤回(%)」兜底
+            //   数字写法：阿拉伯数字或中文（五十 / 七十五 / 一百 / 全部）
             // ⚠ 故意不判 ev.bot_admin：撤的是机器人自己发的消息，不需要机器人是管理员
             if (ev.msg.startsWith("开自动撤回")) {
-                int lv = 1;                                    // 不带数字 = 老行为 = 全部撤回
-                if (ev.msg.contains("75"))      lv = 2;
-                else if (ev.msg.contains("50")) lv = 3;
+                const QString tail = ev.msg.mid(QStringLiteral("开自动撤回").size()).trimmed();
+                int pct = 100;                                 // 不带数字 = 全部撤回
+                if (tail.contains("一百") || tail.contains("全部")) pct = 100;
+                else if (tail.contains("七十五")) pct = 75;
+                else if (tail.contains("五十"))   pct = 50;
+                else {
+                    static const QRegularExpression rePct(QStringLiteral("(\\d{1,3})"));
+                    const auto pm = rePct.match(tail);
+                    if (pm.hasMatch()) pct = pm.captured(1).toInt();
+                }
+                pct = qBound(1, pct, 100);
+
                 auto git = g_botdb.find(info->appid_int);
                 if (git == g_botdb.end() || !git.value()) return "开启失败：本地没有该机器人的群数据库";
                 auto *db = git.value();
                 GroupRecord2 gid;
                 db->getGroupInfo(ev.groupId, gid);
-                if (recallLevelFromBitmap(gid.bitmap) == lv)
-                    return QString("本群已经开启 自动撤回（%1%）").arg(recallLevelPercent(lv));
+
+                const int curCustom = recallCustomPercent(gid.bitmap);
+                const int curLv = recallLevelFromBitmap(gid.bitmap);
+                const int curPct = curCustom > 0 ? curCustom
+                                                 : (curLv > 0 ? recallLevelPercent(curLv) : 0);
+                if (curPct == pct)
+                    return QString("本群已经开启 自动撤回（%1%）").arg(pct);
+
                 gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
-                if (lv & 1) gid.bitmap |= BIT_AUTO_RECALL;
-                if (lv & 2) gid.bitmap |= BIT_AUTO_RECALL_LV;
+                if (pct >= 100) {
+                    gid.bitmap |= BIT_AUTO_RECALL;             // 全部：仍走老挡位 1（账号设了概率时按账号概率）
+                    gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
+                } else {
+                    gid.bitmap = recallSetCustomPercent(gid.bitmap, pct);   // 本群自定义百分比
+                }
                 db->addGroup(ev.groupId, gid);
                 return QString("开启自动撤回成功（%1%） 撤回秒数在电脑端 机器人管理 页的「自动撤回(秒)」设置")
-                        .arg(recallLevelPercent(lv));
+                        .arg(pct);
             }
             if (ev.msg == "关自动撤回") {
-                if (recallLevelFromBitmap(ev.bitmap) == 0)  return "本群已经关闭 自动撤回";
+                if (recallCustomPercent(ev.bitmap) <= 0 && recallLevelFromBitmap(ev.bitmap) == 0)
+                    return "本群已经关闭 自动撤回";
                 auto git = g_botdb.find(info->appid_int);
                 if (git == g_botdb.end() || !git.value()) return "关闭失败：本地没有该机器人的群数据库";
                 auto *db = git.value();
                 GroupRecord2 gid;
                 db->getGroupInfo(ev.groupId, gid);
                 gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
+                gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
                 db->addGroup(ev.groupId, gid);
                 return "关闭自动撤回成功";
             }

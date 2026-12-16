@@ -84,17 +84,19 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.9.262"
-#define APP_BUILD_NUMBER 262
+#define APP_VERSION_STR "v1.6.9.264"
+#define APP_BUILD_NUMBER 264
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.6.9.262  (2026-12-15)
+## v1.6.9.264  (2026-12-16)
 Agent
 - 修复 切换模型不自动保存问题
 - 修复 grep_files 找不到文件问题
 - 增加 思考强度调整
 - 增加 自动审核模型
+- 修复 设置自动撤回百分之75 50 不可用问题
+- 优化 菜单发送内容为空时更新失败问题
 
 ## v1.6.8.258  (2026-12-15)
 - 优化 内置ai 缓存率

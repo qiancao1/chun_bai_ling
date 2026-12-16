@@ -1943,11 +1943,14 @@ static QString formatGroupStateSwitches(int appid, const QString &groupId)
     t += QString("　　自动同意加群：%1（代管 %2/20）\n")
              .arg(sw(bm & BIT_AUTO_JOJN)).arg(tuoguan);
     t += QString("　　违禁词检测：%1\n").arg(sw(bm & BIT_PUNISH));
-    // 自动撤回是「两位挡位」（0=未设置 1=全部 2=75% 3=50%），不能只显示开关
+    // 自动撤回：每群自定义百分比优先；否则两位挡位（0=未设 1=全部 2=75% 3=50%）
+    const int rcPct = recallCustomPercent(bm);
     const int reclv = recallLevelFromBitmap(bm);
+    const int rcShow = rcPct > 0 ? qMin(rcPct, 100)
+                                 : (reclv > 0 ? recallLevelPercent(reclv) : 0);
     t += QString("　　自动撤回：%1").arg(
-             reclv > 0 ? QString("✅ %1%").arg(recallLevelPercent(reclv))
-                       : QStringLiteral("❌ 关"));
+             rcShow > 0 ? QString("✅ %1%").arg(rcShow)
+                        : QStringLiteral("❌ 关"));
     return t;
 }
 
