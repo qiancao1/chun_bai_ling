@@ -1602,6 +1602,6 @@ QString QQBotClient::getAdData(const QString &startDate, const QString &endDate,
     }
 
 
-    return "暂时无接口";
+    return R"({"message":"暂时未开放能力"})";
 
 }

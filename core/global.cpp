@@ -39,14 +39,10 @@
 #include <algorithm>   // std::sort（指令整理排版按字数排序）
 #include "qq_bind_login.h"
 
-// AI 工作台「QQ 对话模式」的路由回调（见 global.h）。默认空 = 没人接管消息，
-// 于是所有消息照旧走内置指令 / 插件 / AI 兜底；只有工作台填了 appid+openid 并打开开关时才非空。
+
 std::function<bool(int, int, const QString &, const QString &, const QString &, const QString &)>
     g_aiQqRouter;
 
-// 工作台接管的私聊目标（AppWindow 写）。**必须带 appid + openid**：
-// 早先只是个全局 bool，结果工作台一进对话模式，所有人的私聊都不再兜底了 ——
-// 别人问一句「你好」，机器人彻底没反应（那条兜底本来是唯一的回音）。
 namespace {
 struct AiQqOwnBox {
     QMutex      mtx;
@@ -79,7 +75,7 @@ bool aiQqOwnMatch(int appid, int type, const QString &openid)
     AiQqOwnBox &b = aiQqOwn();
     QMutexLocker l(&b.mtx);
     if (b.appid <= 0 || b.ids.isEmpty() || appid != b.appid) return false;
-    for (const QString &id : b.ids)
+    for (const QString &id : std::as_const(b.ids))
         if (id.compare(openid, Qt::CaseInsensitive) == 0) return true;
     return false;
 }
@@ -3715,7 +3711,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 return "设置自动同意加群答案 完成 这里是不显示答案的 最长128直接 相当于42个中文 使用（,） 英文逗号分割多个关键词 可以不设置关键词 会全部通过 然后 没处理可能是 接口跳用超频率";
             }
             if (ev.msg == "设置入群提示") {
-                if(!ev.bot_admin) return wuqx;
+                //if(!ev.bot_admin) return wuqx;
                 if (!(ev.bitmap & BIT_ruqun))  return "当前已经设置 入群提示";
                 auto *db = g_botdb[info->appid_int];
                 GroupRecord2 gid;
@@ -3734,7 +3730,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             }
 
             if (ev.msg == "设置退群提示") {
-                if(!ev.bot_admin) return wuqx;
+                //if(!ev.bot_admin) return wuqx;
                 if (!(ev.bitmap & BIT_tuiqun))  return "当前已经设置 退群提示";
                 auto *db = g_botdb[info->appid_int];
                 GroupRecord2 gid;

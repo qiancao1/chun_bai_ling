@@ -2402,6 +2402,23 @@ QString AppWindow::inlineImages(const QString &html) const
             for (const QString &c : std::as_const(cands)) {
                 if (QFileInfo::exists(c)) { absPath = c; break; }
             }
+            // 正文按当初请求的名字写（.webp），实际出图存成了 .png（或反过来）：
+            // 同目录同名换扩展名再找一圈，别因为扩展名不同就整条当文本吐出来
+            if (absPath.isEmpty()) {
+                static const QStringList alts = { QStringLiteral("png"), QStringLiteral("jpg"),
+                                                  QStringLiteral("jpeg"), QStringLiteral("webp"),
+                                                  QStringLiteral("gif") };
+                for (const QString &c : std::as_const(cands)) {
+                    const QFileInfo cf(c);
+                    if (cf.absolutePath() == QLatin1String(".")) continue;
+                    const QString stem = cf.absolutePath() + QLatin1Char('/') + cf.completeBaseName();
+                    for (const QString &e : alts) {
+                        const QString cand = stem + QLatin1Char('.') + e;
+                        if (QFileInfo::exists(cand)) { absPath = cand; break; }
+                    }
+                    if (!absPath.isEmpty()) break;
+                }
+            }
             if (absPath.isEmpty()) {                    // 路径不对：保留原文
                 out += m.captured(0);
                 continue;
@@ -2560,6 +2577,29 @@ void AppWindow::showImagePreview(const QString &srcIn)
     if (path.startsWith(QLatin1String("file://"), Qt::CaseInsensitive)) path = QUrl(path).toLocalFile();
 
     QPixmap pm(path);
+    if (pm.isNull()) {
+        // ① 解码器按内容再试一次（扩展名和真实格式不一致时 QPixmap 可能挑错插件）
+        const QFileInfo fi0(path);
+        if (fi0.exists() && fi0.isFile()) {
+            QImageReader rr(path);
+            rr.setDecideFormatFromContent(true);
+            const QImage im = rr.read();
+            if (!im.isNull()) pm = QPixmap::fromImage(im);
+        }
+        // ② 同名换扩展名再找：旧消息写的是当时画的 .webp，后来重画成了 .png（或反过来）
+        if (pm.isNull() && fi0.absolutePath() != QLatin1String(".")) {
+            static const QStringList alts = { QStringLiteral("png"), QStringLiteral("jpg"),
+                                              QStringLiteral("jpeg"), QStringLiteral("webp"),
+                                              QStringLiteral("gif") };
+            const QString stem = fi0.absolutePath() + QLatin1Char('/') + fi0.completeBaseName();
+            for (const QString &e : std::as_const(alts)) {
+                const QString cand = stem + QLatin1Char('.') + e;
+                if (cand.compare(path, Qt::CaseInsensitive) == 0 || !QFileInfo::exists(cand)) continue;
+                QPixmap alt(cand);
+                if (!alt.isNull()) { pm = alt; path = cand; break; }
+            }
+        }
+    }
     if (pm.isNull()) {
         QMessageBox::information(this, QStringLiteral("打不开图片"),
                                  QStringLiteral("读不到这张图：\n%1\n\n文件可能被删了，或是网络图（只支持本地）。").arg(path));
@@ -4978,14 +5018,22 @@ void AppWindow::saveSession(bool quiet)
     if (newSession)
         m_sessionId = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
 
-    if (m_sessionTitle.isEmpty()) {
+    if (m_sessionTitle.isEmpty() || m_sessionTitle == QStringLiteral("未命名会话")) {
+        m_sessionTitle.clear();
         const QJsonArray msgs = sxw.value(QStringLiteral("messages")).toArray();
         for (const QJsonValue &v : msgs) {
             const QJsonObject m = v.toObject();
-            if (m.value(QStringLiteral("role")).toString() == QLatin1String("user")) {
-                m_sessionTitle = m.value(QStringLiteral("content")).toString().simplified().left(24);
-                break;
-            }
+            if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+            // 用户消息的 content 现在是数组（climg 总是拼成 [{type:text,text:...}, ...]），
+            // 以前直接 .toString() 对数组恒为空 → 每条新会话都叫「未命名会话」。走统一提取函数。
+            QString txt = msgContentText(m.value(QStringLiteral("content"))).simplified();
+            // 去掉里面的 markdown 图片标记（![alt](路径)），标题别显示一串本地路径
+            static const QRegularExpression reMdImg(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))"));
+            txt.remove(reMdImg);
+            txt = txt.simplified();
+            if (txt.isEmpty()) continue;
+            m_sessionTitle = txt.left(24);
+            break;
         }
     }
     if (m_sessionTitle.isEmpty()) m_sessionTitle = QStringLiteral("未命名会话");
@@ -7311,6 +7359,25 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
     else if (imgBytes.startsWith("GIF8"))                                          ext = QStringLiteral("gif");
     else if (imgBytes.size() > 12 && imgBytes.startsWith("RIFF")
              && imgBytes.mid(8, 4) == "WEBP")                                      ext = QStringLiteral("webp");
+
+    // 有的中转/模型会把图压成 webp 回（字节头 RIFF/WEBP），哪怕要的是 png；别人家拿到的都是 png，
+    // 而且运行时万一缺 qwebp 插件，QPixmap 读 webp 会报「读不到这张图」。要 png（没指定或 .png）
+    // 就转回 png 再落盘，别让文件名 / 格式跟着服务商跑。
+    {
+        const QString wantExt = QFileInfo(fileNameIn.trimmed()).suffix().toLower();
+        const bool wantPng = wantExt.isEmpty() || wantExt == QLatin1String("png");
+        if (ext == QLatin1String("webp") && wantPng) {
+            const QImage conv = QImage::fromData(imgBytes);
+            if (!conv.isNull()) {
+                QByteArray png;
+                QBuffer pbuf(&png);
+                if (pbuf.open(QIODevice::WriteOnly) && conv.save(&pbuf, "PNG")) {
+                    imgBytes = png;
+                    ext = QStringLiteral("png");
+                }
+            }
+        }
+    }
 
     // 目标路径：用户给了文件名就用，没有再按时间起名；扩展名以真实格式为准
     QString rel = QDir::fromNativeSeparators(fileNameIn.trimmed());
@@ -9793,6 +9860,21 @@ static QVector<QqSessRow> qqSessionRows(const QString &sessionsPath, const QStri
         QqSessRow r;
         r.file  = fi.absoluteFilePath();
         r.title = o.value(QStringLiteral("title")).toString().trimmed();
+        if (r.title.isEmpty() || r.title == QStringLiteral("未命名会话")) {
+            // 老文件/in-flight 保存的「未命名会话」：现从第一条用户消息推一个标题出来
+            static const QRegularExpression reMdImg(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))"));
+            const QJsonArray msgs = o.value(QStringLiteral("messages")).toArray();
+            for (const QJsonValue &mv : msgs) {
+                const QJsonObject mo = mv.toObject();
+                if (mo.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+                QString txt = msgContentText(mo.value(QStringLiteral("content"))).simplified();
+                txt.remove(reMdImg);
+                txt = txt.simplified();
+                if (txt.isEmpty()) continue;
+                r.title = txt.left(24);
+                break;
+            }
+        }
         if (r.title.isEmpty()) r.title = QStringLiteral("(未命名会话)");
         r.dir   = d;
         r.t     = fi.lastModified();
@@ -10527,7 +10609,11 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
             QString tail = rows[i].count > 0
                                ? QStringLiteral(" · %1 条").arg(rows[i].count) : QString();
             if (cur) tail += QStringLiteral("  ← 当前");
-            s += QStringLiteral("\n[%1 %2]()%3").arg(i + 1).arg(qqMdSafe(rows[i].title), tail);
+            // 序号放链接外面；链接文字 = 标题，点它真正发出去的是 #切换对话 N
+            // （以前写成 [1 标题]()：空目标会把方括号里的「1 标题」当指令发，不带 # 又会被当聊天内容）
+            s += QLatin1Char('\n') + QString::number(i + 1) + QLatin1Char(' ')
+               + QStringLiteral("[") + qqMdSafe(rows[i].title) + QStringLiteral("](#切换对话 ")
+               + QString::number(i + 1) + QLatin1Char(')') + tail;
         }
         s += QStringLiteral("\n\n发 [#切换对话 2]() 切过去（也可以直接发 #切换对话 标题里的字）。"
                             "换插件用 [#文件夹列表]()。");
@@ -10604,10 +10690,10 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
         QString s = QStringLiteral("插件文件夹（发 [#指定文件夹 2]() 或 [#指定文件夹 名字]() 切过去）：");
         for (int i = 0; i < paths.size(); ++i) {
             const bool cur = !key.isEmpty() && normPlugDir(paths[i]) == key;
-            s += QStringLiteral("\n[%1 %2]()%3")
-                     .arg(i + 1)
-                     .arg(qqMdSafe(QFileInfo(paths[i]).fileName()),
-                          cur ? QStringLiteral("  ← 当前") : QString());
+            s += QLatin1Char('\n') + QString::number(i + 1) + QLatin1Char(' ')
+               + QStringLiteral("[") + qqMdSafe(QFileInfo(paths[i]).fileName())
+               + QStringLiteral("](#指定文件夹 ") + QString::number(i + 1) + QLatin1Char(')')
+               + (cur ? QStringLiteral("  ← 当前") : QString());
         }
         if (!m_dir.isEmpty() && !paths.contains(QDir::cleanPath(QDir(m_dir).absolutePath())))
             s += QStringLiteral("\n（当前用的是列表外的目录：%1）")
@@ -10664,10 +10750,10 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
                 hint += QStringLiteral("\n\n插件文件夹：");
                 for (int i = 0; i < paths.size(); ++i) {
                     const bool cur = !key.isEmpty() && normPlugDir(paths[i]) == key;
-                    hint += QStringLiteral("\n[%1 %2]()%3")
-                                .arg(i + 1)
-                                .arg(qqMdSafe(QFileInfo(paths[i]).fileName()),
-                                     cur ? QStringLiteral("  ← 当前") : QString());
+                    hint += QLatin1Char('\n') + QString::number(i + 1) + QLatin1Char(' ')
+                          + QStringLiteral("[") + qqMdSafe(QFileInfo(paths[i]).fileName())
+                          + QStringLiteral("](#指定文件夹 ") + QString::number(i + 1) + QLatin1Char(')')
+                          + (cur ? QStringLiteral("  ← 当前") : QString());
                 }
             }
             qqSendText(hint);
