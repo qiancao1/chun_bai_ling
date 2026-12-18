@@ -633,6 +633,15 @@ public:
     QStringList ruleConfigBotLabels() const;
     QList<int>  ruleConfigBotAppids() const;
 
+    // ==================== 「按机器人标记插件」窗口用 ====================
+    // 口径与右侧「账号列表」的勾选完全一致：勾上 = 这台机器人启用该插件（appid 不在 info.appid 里），
+    // 勾掉 = 这台机器人禁用该插件（把 appid 记进 info.appid）。只改「按机器人」这一层，
+    // 不动插件自身的全局启用态（enabled）。apply 会按顺序给被改动的插件发 32 位同步并统一存盘一次。
+    int     botPluginMarkCount() const;
+    QString botPluginMarkLabel(int index) const;                    // 列表项文字（含类型 / 全局停用提示）
+    bool    botPluginMarkEnabled(int index, int appid) const;       // 该机器人下这个插件是否启用
+    void    applyBotPluginMark(int appid, const QList<bool> &enabled); // enabled[i] 与 m_pluginList 同序
+
     void initPluginList(const QList<PluginInfo> &plugins);
     void appendPlugin(const PluginInfo &info);
     void insertPlugin(int index, const PluginInfo &info);

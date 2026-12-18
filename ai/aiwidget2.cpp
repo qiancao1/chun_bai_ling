@@ -455,6 +455,50 @@ static QString normalizeInlineB64Images(const QString &content)
     if (out.size() > 10000) out = out.left(10000); // 防止异常内容撑爆上下文
     return out;
 }
+// 清掉历史上下文里残留的 data:image/...;base64 图片（早期版本把 b64 写进了 aidb 库，见 2026-12-13/12-18）：
+// 解码落盘成 tmp/image/ai/<md5>.<ext>，image_url.url 换成本地路径。落库前跑，库里就再也不存 b64 了。
+// 随后 convertContextImagesToBase64 在**落库之后**才跑（只作用于发给模型的请求副本），
+// 所以这种「只有本地路径、没有 http 链接」的老图模型照样看得见。返回清掉的张数。
+static int sanitizeB64ImagesInContext(QJsonObject &context)
+{
+    if (!context.contains("messages") || !context["messages"].isArray())
+        return 0;
+    int n = 0;
+    QJsonArray msgs = context["messages"].toArray();
+    for (int i = 0; i < msgs.size(); ++i) {
+        QJsonObject msg = msgs[i].toObject();
+        if (!msg["content"].isArray()) continue;
+        QJsonArray content = msg["content"].toArray();
+        bool changed = false;
+        for (int j = 0; j < content.size(); ++j) {
+            QJsonObject item = content[j].toObject();
+            if (item["type"].toString() != QLatin1String("image_url")) continue;
+            QJsonObject imageUrlObj = item["image_url"].toObject();
+            const QString url = imageUrlObj["url"].toString();
+            if (!url.startsWith(QLatin1String("data:image/"))) continue;
+            const int comma = url.indexOf(QLatin1String(";base64,"));
+            if (comma < 0) continue;
+            QString ext = url.mid(11, comma - 11).toLower();     // "data:image/" 长 11
+            if (ext == QLatin1String("jpeg")) ext = QStringLiteral("jpg");
+            const QByteArray img = QByteArray::fromBase64(url.mid(comma + 8).toLatin1());  // ";base64," 长 8
+            if (img.isEmpty()) continue;
+            const QString relPath = saveImageByMd5(img, ext);
+            if (relPath.isEmpty()) continue;
+            imageUrlObj["url"] = relPath;
+            item["image_url"] = imageUrlObj;
+            content[j] = item;
+            changed = true;
+            ++n;
+        }
+        if (changed) {
+            msg["content"] = content;
+            msgs[i] = msg;
+        }
+    }
+    if (n > 0) context["messages"] = msgs;
+    return n;
+}
+
 static QString runActTags(QString text, const MessageEvent &ev, QQBotClient *bot, BotDB *db)
 {
     QRegularExpression reAct("<(del|mt):([^>]*)>");
@@ -1655,10 +1699,13 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
         info->context_len=5;
     trimContextByMessageCount(baseContext, info->context_len); //限制上下文
 
-    // 「已入上下文」基线条数 / 落库挪到状态块注入之后（见下面），这里先不取。
+    // 清历史里残留的 data:image b64（早先版本写进库的）→ 解码落盘成路径。
+    // 新消息本来就不带 b64 了（image_url 用消息标签里的 http 链接，见 appendPendingMessageToContext），
+    // 这一步只是把旧数据洗干净，别让 b64 继续躺在 aidb 里。
+    sanitizeB64ImagesInContext(baseContext);
 
-    convertContextImagesToBase64(baseContext);//图片转b64
-
+    // ⚠ b64 转换挪到「落库之后」（见下面）—— 以前（含 2026-12-13 那次调整）在落库前转，
+    //   结果 aidb 里存的是 data:image/...;base64，数据库被撑爆。落库那份必须是干净的。
 
     setSessionProcessing(openid, true);
 
@@ -1762,6 +1809,11 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
 
     aidb->put(info->appid+":"+openid,
               QJsonDocument(stripVolatileState(baseContext)).toJson(QJsonDocument::Compact));
+
+    // 落库之后才转 b64（只影响下面的请求副本 ctxPtr）：
+    //   - 带 http 链接的图（新消息）：convertContextImagesToBase64 只认「本地路径且文件存在」，不动它 → 请求里直接是链接，没有 b64；
+    //   - 只剩本地路径的老图（历史遗留，已由上面 sanitize 落盘）：这里临时转 b64 让模型看得见，不落库。
+    convertContextImagesToBase64(baseContext);
 
     int timeoutMs = 180000;
     // 异步请求：发出后立即返回，worker 线程被放回去干别的活。

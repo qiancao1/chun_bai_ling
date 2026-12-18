@@ -6,6 +6,7 @@
 #include <QFormLayout>
 #include <QMessageBox>
 #include <QFileDialog>
+#include <QComboBox>
 #include <QPixmap>
 #include <QDialog>
 #include <QDialogButtonBox>   // 「导入」弹窗的按钮行
@@ -578,7 +579,24 @@ void PluginPage::setupUi()
     middleLayout->setContentsMargins(5, 5, 5, 5);
     QLabel *middleTitle = new QLabel("账号列表");
     middleTitle->setStyleSheet("font-size: 16px; font-weight: bold; color: #222222; margin: 4px;");
-    middleLayout->addWidget(middleTitle);
+    // 标题右侧：「标记插件」按钮 —— 按机器人快速勾选它启用/禁用的插件（原来只能一个插件一个插件切）
+    QPushButton *botPluginMarkBtn = new QPushButton("标记插件");
+    botPluginMarkBtn->setFixedSize(64, 24);
+    botPluginMarkBtn->setCursor(Qt::PointingHandCursor);
+    botPluginMarkBtn->setToolTip("选一个机器人，一次勾完它启用 / 禁用的插件列表");
+    botPluginMarkBtn->setStyleSheet(
+        "QPushButton { padding: 0px; font-size: 12px; font-weight: 700;"
+        "  color: #FF7F32; background: #FFF9F2;"
+        "  border: 1px solid #F0B680; border-radius: 6px; }"
+        "QPushButton:hover { background: #FFF0DE; border-color: #FF914D; }"
+        "QPushButton:pressed { background: #FFE3C0; }");
+    QHBoxLayout *middleTitleRow = new QHBoxLayout;
+    middleTitleRow->setContentsMargins(0, 0, 2, 0);
+    middleTitleRow->setSpacing(4);
+    middleTitleRow->addWidget(middleTitle);
+    middleTitleRow->addStretch();
+    middleTitleRow->addWidget(botPluginMarkBtn);
+    middleLayout->addLayout(middleTitleRow);
 
     rightCheckList = new QListWidget;
     rightCheckList->setFixedWidth(240);
@@ -762,6 +780,121 @@ void PluginPage::setupUi()
     connect(pluginListWidget->model(), &QAbstractItemModel::rowsMoved,
             this, &PluginPage::onPluginRowsMoved);
     connect(rightCheckList, &QListWidget::itemChanged, this, &PluginPage::onAccountCheckStateChanged);
+    connect(botPluginMarkBtn, &QPushButton::clicked, this, [this]() {
+        QDialog dlg(this);
+        dlg.setWindowTitle("按机器人标记插件");
+        dlg.resize(380, 540);
+        // 配色跟「编辑指令 / 商品定价」窗口保持一致
+        dlg.setStyleSheet(
+            "QDialog { background: #F5F5F5; }"
+            "QLabel { background: transparent; color: #222222; }"
+            "QPushButton { background: #FFF0DE; border: 1px solid #cccccc; border-radius: 4px;"
+            "              padding: 5px 12px; color: #111111; }"
+            "QPushButton:hover { background: #FFE3C0; }"
+            "QListWidget { background: #FFFFFF; border: 1px solid #cccccc;"
+            "              border-radius: 4px; color: #111111; }"
+            "QComboBox { background: #FFFFFF; border: 1px solid #cccccc; border-radius: 3px;"
+            "            padding: 1px 6px; margin: 2px; color: #111111; }"
+            "QComboBox QAbstractItemView { background: #FFFFFF; color: #111111;"
+            "                              selection-background-color: #FFE3C0; selection-color: #111111; }"
+            );
+
+        // 机器人下拉：去掉第 0 项「默认（全部机器人）」—— 这里只管具体某个号
+        const QStringList allLabels = ruleConfigBotLabels();
+        const QList<int>  allAppids = ruleConfigBotAppids();
+        QStringList botLabels = allLabels.mid(1);
+        QList<int>  botIds    = allAppids.mid(1);
+        if (botLabels.isEmpty()) {
+            QMessageBox::information(this, "按机器人标记插件", "还没有账号，先到「账号」页添加机器人。");
+            return;
+        }
+
+        QVBoxLayout *v = new QVBoxLayout(&dlg);
+        v->setContentsMargins(8, 8, 8, 8);
+        v->setSpacing(6);
+
+        QHBoxLayout *botRow = new QHBoxLayout;
+        QLabel *botLbl = new QLabel("机器人：");
+        botLbl->setStyleSheet("font-size: 13px;");
+        QComboBox *botCombo = new QComboBox;
+        botCombo->addItems(botLabels);
+        botRow->addWidget(botLbl);
+        botRow->addWidget(botCombo, 1);
+        v->addLayout(botRow);
+
+        QLabel *tip = new QLabel("勾上 = 这台机器人启用该插件；勾掉 = 这台机器人禁用该插件。\n"
+                                 "只改这台机器人的开关，不影响别的号，也不改插件的全局启用态。");
+        tip->setWordWrap(true);
+        tip->setStyleSheet("font-size: 12px; color: #555555;");
+        v->addWidget(tip);
+
+        QListWidget *list = new QListWidget;
+        list->setStyleSheet("QListWidget::item { padding: 3px 2px; }");
+        v->addWidget(list, 1);
+
+        auto fillList = [&](int appid) {
+            list->blockSignals(true);
+            list->clear();
+            for (int i = 0; i < botPluginMarkCount(); ++i) {
+                QListWidgetItem *it = new QListWidgetItem(botPluginMarkLabel(i));
+                it->setData(Qt::UserRole, i);
+                it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+                it->setCheckState(botPluginMarkEnabled(i, appid) ? Qt::Checked : Qt::Unchecked);
+                list->addItem(it);
+            }
+            list->blockSignals(false);
+        };
+
+        QHBoxLayout *btnRow = new QHBoxLayout;
+        QPushButton *allBtn  = new QPushButton("全选");
+        QPushButton *noneBtn = new QPushButton("全不选");
+        QPushButton *saveBtn = new QPushButton("保存");
+        QPushButton *cancelBtn = new QPushButton("取消");
+        btnRow->addWidget(allBtn);
+        btnRow->addWidget(noneBtn);
+        btnRow->addStretch(1);
+        btnRow->addWidget(saveBtn);
+        btnRow->addWidget(cancelBtn);
+        v->addLayout(btnRow);
+
+        auto setAll = [&](bool on) {
+            list->blockSignals(true);
+            for (int r = 0; r < list->count(); ++r)
+                list->item(r)->setCheckState(on ? Qt::Checked : Qt::Unchecked);
+            list->blockSignals(false);
+        };
+        connect(allBtn, &QPushButton::clicked, &dlg, [&]() { setAll(true); });
+        connect(noneBtn, &QPushButton::clicked, &dlg, [&]() { setAll(false); });
+        connect(botCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), &dlg, [&](int row) {
+            if (row < 0 || row >= botIds.size()) return;
+            fillList(botIds.at(row));
+        });
+        connect(saveBtn, &QPushButton::clicked, &dlg, [&]() {
+            const int row = botCombo->currentIndex();
+            if (row < 0 || row >= botIds.size()) return;
+            QList<bool> marks;
+            marks.reserve(list->count());
+            for (int r = 0; r < list->count(); ++r)
+                marks.append(list->item(r)->checkState() == Qt::Checked);
+            applyBotPluginMark(botIds.at(row), marks);
+            dlg.accept();
+        });
+        connect(cancelBtn, &QPushButton::clicked, &dlg, &QDialog::reject);
+
+        // 默认选中当前正在看的那台号（对不上就选第一台）
+        int startRow = 0;
+        {
+            int curAppid = -1;
+            const int selRow = rightCheckList ? rightCheckList->currentRow() : -1;
+            if (selRow >= 0 && rightCheckList->item(selRow))
+                curAppid = rightCheckList->item(selRow)->data(Qt::UserRole).toInt();
+            const int at = botIds.indexOf(curAppid);
+            if (at >= 0) startRow = at;
+        }
+        botCombo->setCurrentIndex(startRow);
+        fillList(botIds.value(startRow, 0));
+        dlg.exec();
+    });
     connect(pluginListWidget, &QListWidget::currentRowChanged, this, &PluginPage::onPluginSelected);
     connect(addPluginBtn, &QPushButton::clicked, [this](){ LoadPlugin_DLL(); });
     connect(addScriptBtn, &QPushButton::clicked, [this](){ LoadPlugin_Script(); });
@@ -7610,6 +7743,51 @@ QList<int> PluginPage::ruleConfigBotAppids() const
         out << acc->appid_int;
     }
     return out;
+}
+
+// ==================== 「按机器人标记插件」窗口：只读视图 / 批量提交 ====================
+int PluginPage::botPluginMarkCount() const
+{
+    return m_pluginList.size();
+}
+
+QString PluginPage::botPluginMarkLabel(int index) const
+{
+    if (index < 0 || index >= m_pluginList.size()) return QString();
+    const PluginInfo &p = m_pluginList[index];
+    QString name = p.name.isEmpty() ? QStringLiteral("未命名") : p.name;
+    QString s = QString("%1  [%2]").arg(name, pluginTypeName(p.type));
+    if (!p.enabled) s += QStringLiteral("  （插件本身已停用）");
+    return s;
+}
+
+bool PluginPage::botPluginMarkEnabled(int index, int appid) const
+{
+    if (index < 0 || index >= m_pluginList.size()) return false;
+    // 与右侧账号列表同一口径：appid 在 info.appid 里 = 对该机器人禁用
+    return !m_pluginList[index].appid.contains(appid);
+}
+
+void PluginPage::applyBotPluginMark(int appid, const QList<bool> &enabled)
+{
+    if (appid <= 0) return;
+    bool any = false;
+    for (int i = 0; i < m_pluginList.size(); ++i) {
+        const bool want = (i < enabled.size()) ? enabled.at(i) : true;
+        PluginInfo &info = m_pluginList[i];
+        const bool cur = !info.appid.contains(appid);
+        if (cur == want) continue;
+        if (want)
+            info.appid.removeAll(appid);
+        else if (!info.appid.contains(appid))
+            info.appid.append(appid);
+        // 与右侧单个勾选走同一条通知：只发不等，别在窗口里卡 5 秒
+        sendData32NoWait(11, info, joinIntListFast(info.appid, ","));
+        any = true;
+    }
+    if (!any) return;
+    savePlugins();
+    updateAccountCheckList(currentSelected_index);   // 右侧勾选状态跟着刷新
 }
 
 bool PluginPage::hasBotRuleConfig(int index, int appid) const

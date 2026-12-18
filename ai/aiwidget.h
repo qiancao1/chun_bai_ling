@@ -63,6 +63,9 @@ struct FunctionData {
 struct PendingMessage {
     QString text;
     QStringList imagePaths; // 本地缓存图片路径（绝对路径）
+    // 与 imagePaths 一一对应：消息标签里原来的 http 链接（QQ 图床）。
+    // 上下文 image_url 用这个链接，不再转 b64；空 = 没链接，退回用本地路径。
+    QStringList imageUrls;
 };
 
 // 群决策：一次 systemone 结构化决策的结果（文档 https://allgpt.apifox.cn/528549547e0）

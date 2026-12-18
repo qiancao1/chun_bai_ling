@@ -2969,7 +2969,7 @@ PendingMessage AiWidget::parseImageTagsAndDownload(const QString &msg)
             QString localPath = downloadImage(url, hash);
             if (!localPath.isEmpty()) {
                 result.imagePaths.append(localPath);
-
+                result.imageUrls.append(url);   // 原始 http 链接：上下文 image_url 用这个，不再转 b64
                 text.replace(match.captured(0), "![img](" + localPath + ")");
             } else {
 
@@ -3003,12 +3003,19 @@ void AiWidget::appendPendingMessageToContext(QJsonObject &context, const Pending
         content.append(textItem);
     }
 
-    // 图片部分（存本地路径）
-    for (const QString &path : pm.imagePaths) {
+    // 图片部分：image_url 优先用消息标签里原始的 http 链接（QQ 图床链接模型可直接访问），
+    // **不再转 b64**（b64 会把上下文和 aidb 数据库撑爆）。没链接的（历史遗留）才退回本地路径，
+    // 那种由 flushPendingMessagesTail 在落库之后临时转 b64 发给模型（只进请求、不落库）。
+    // 文本部分保留 ![img](本地路径) 标签不动。
+    for (int i = 0; i < pm.imagePaths.size(); ++i) {
+        const QString &path = pm.imagePaths.at(i);
+        const QString url = (i < pm.imageUrls.size() && !pm.imageUrls.at(i).trimmed().isEmpty())
+                                ? pm.imageUrls.at(i).trimmed()
+                                : path;
         QJsonObject imageItem;
         imageItem["type"] = "image_url";
         QJsonObject imageUrlObj;
-        imageUrlObj["url"] = path; // 绝对路径
+        imageUrlObj["url"] = url;
         imageItem["image_url"] = imageUrlObj;
         content.append(imageItem);
     }
