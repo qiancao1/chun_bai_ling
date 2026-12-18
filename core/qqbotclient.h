@@ -387,7 +387,7 @@ private:
 
     void fetchGatewayUrl(Callback calls);
     // token 刷新已改由主线程定时任务 onRefreshReplyFinished() 统一处理
-    void initjgt(QJsonObject &json, const QJsonArray &prompt_keyboard, const QString &message_reference, const QString &msgid, const QString &is_wakeup , int logindex, int index);
+    void initjgt(int type, QJsonObject &json, const QJsonArray &prompt_keyboard, const QString &message_reference, const QString &msgid, const QString &is_wakeup , int logindex, int index);
     // info = 平台给的**裸 file_info**（上传函数直接返回它，不再有 "[类型,path=…]" 包装）
     // fileType：1图片/2视频/3音频/4文件，**只用于日志** —— 写回日志时还原成
     //   "[<类型>,path=…,]" 形态，UI(chatpage) 靠它认媒体标签并把整段从气泡正文里剥掉；0 = 不包装

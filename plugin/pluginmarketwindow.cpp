@@ -1399,7 +1399,7 @@ void PluginMarketWindow::applyStyleSheet()
             background: #f0f0f0;
         }
         QComboBox::down-arrow {
-            image: url(:/arrow_down.png); /* 或自定义 */
+            image: url(:/icons/arrow_down.png);
             width: 12px;
             height: 12px;
         }

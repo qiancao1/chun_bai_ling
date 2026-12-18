@@ -728,7 +728,7 @@ QString QQBotClient::send_Media(int type,const QString &openid,const QString &pn
     else if(noref && !multiPart) return "{}";
     else seq_index = 2;
 
-    initjgt(json, QJsonArray(),"",realMsgId,is_wakeup,seq_index,index);
+    initjgt(type,json, QJsonArray(),"",realMsgId,is_wakeup,seq_index,index);
     QString url= get_url(type,openid,"messages");
     if(ctx.openid.isEmpty()){
         QString response= PostSync(url, json,QString(), 30000);
@@ -765,7 +765,7 @@ QString QQBotClient::send_messages(int type, const QString &openid, const QStrin
     }
     json["noref"] = noref;
     json["content"] = text;
-    initjgt(json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
+    initjgt(type,json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
     QString url = get_url(type, openid, "messages");
     if(ctx.openid.isEmpty()) {
         QString response = PostSync(url, json,QString(), 30000);
@@ -797,7 +797,7 @@ QString QQBotClient::send_messages_ark(int type, const QString &openid,const QSt
     json["msg_type"] = 3;
     json["ark"] = ark;
 
-    initjgt(json, prompt_keyboard, "", realMsgId, is_wakeup, seq_index,ctx.index);
+    initjgt(type,json, prompt_keyboard, "", realMsgId, is_wakeup, seq_index,ctx.index);
     QString url = get_url(type, openid, "messages");
 
     if (!ctx.openid.isEmpty())
@@ -871,7 +871,7 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
 
         }
     }
-    initjgt(json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
+    initjgt(type,json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
     QString url;
     url = get_url(type,openid, "messages");
 
@@ -885,6 +885,7 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
         json["reward_data"] = "...";
         json["target_user_openid"] = is_wakeup;
     }
+
     PostAsync(url, json, "", 30000,
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
@@ -1023,7 +1024,7 @@ QString QQBotClient::send_messages_mb(int type, const QString &openid,const QStr
             json["keyboard"] = obj;
         }
     }
-    initjgt(json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
+    initjgt(type,json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
     QString url = get_url(type,openid,"messages");
     if(ctx.openid.isEmpty()) {
         QString response = PostSync(url, json,QString(), 30000);

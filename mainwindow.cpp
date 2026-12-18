@@ -89,6 +89,10 @@
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.7.10.270  (2026-12-18)
+- 优化 早期智能体建议按钮 改为新版自动建议按钮
+
+
 ## v1.7.0.269  (2026-12-18)
 - 优化 QQ转发agent 支持文件了
 - 优化 agent图片太大问题
@@ -2778,7 +2782,9 @@ void MainWindow::applyStyleSheet()
             background: #f0f0f0;
         }
         QComboBox::down-arrow {
-            image: url(:/arrow_down.png); /* 或自定义 */
+            /* 原来写的是 :/arrow_down.png —— 资源里根本没这张图，QSS 一说「自定义箭头」Qt 就不画原生箭头了，
+               结果所有下拉框右侧只剩一块空白灰块。图标已补到 icons/arrow_down.png 并登记进 resources.qrc。 */
+            image: url(:/icons/arrow_down.png);
             width: 12px;
             height: 12px;
         }

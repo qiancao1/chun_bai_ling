@@ -546,14 +546,18 @@ void BotRuleConfigWidget::oninitbot(int appid)
         account->mdbtnlist.clear();
         for (const auto& rule : rules) {
             if(!rule.enabled) continue;
-            QJsonParseError parseError;
-            QJsonDocument jsonDoc = QJsonDocument::fromJson(rule.buttonText.toUtf8(), &parseError);
-            if (parseError.error != QJsonParseError::NoError) {
-                continue;
-            }
-            if(rule.remark.isEmpty() || jsonDoc.isEmpty()) continue;
+            if(rule.remark.isEmpty()) continue;
             mdbtn bt;
-            bt.btnjson = jsonDoc.object();
+            // 按钮JSON 允许留空：只用候选词（hxc）的场景不用写按钮结构（不必再填 {}）
+            const QString btnText = rule.buttonText.trimmed();
+            if (!btnText.isEmpty()) {
+                QJsonParseError parseError;
+                QJsonDocument jsonDoc = QJsonDocument::fromJson(btnText.toUtf8(), &parseError);
+                if (parseError.error != QJsonParseError::NoError) {
+                    continue;
+                }
+                bt.btnjson = jsonDoc.object();
+            }
             bt.zl   = rule.remark.split("|||");//指令
             if(rule.jzc.isEmpty())
                 bt.jzc.clear();

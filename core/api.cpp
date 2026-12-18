@@ -6104,7 +6104,7 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
 
 
 
-void QQBotClient::initjgt(QJsonObject &json,const QJsonArray &prompt_keyboard,const QString &message_reference, const QString &msgid, const QString &is_wakeup,int logindex,int index)
+void QQBotClient::initjgt(int type,QJsonObject &json,const QJsonArray &prompt_keyboard,const QString &message_reference, const QString &msgid, const QString &is_wakeup,int logindex,int index)
 {
     if (!message_reference.isEmpty()) {
         QJsonObject refObj;
@@ -6123,17 +6123,10 @@ void QQBotClient::initjgt(QJsonObject &json,const QJsonArray &prompt_keyboard,co
         json["msg_id"] = msgid;
     else
         json["event_id"] = msgid;
-
     if (!prompt_keyboard.isEmpty()) {
-        json["prompt_keyboard"] = QJsonObject{
-            {"keyboard", QJsonObject{
-                            {"content", QJsonObject{
-                                            {"rows", QJsonArray{
-                                                         QJsonObject{{"buttons", prompt_keyboard}}
-                                                     }}
-                                        }}
-                        }}
-        };
+        // 统一按新格式：suggest_prompt = [{"text": "..."}, ...]（建议回复，用户点一下直接发出）
+        // 源头 bianl 里已经按这个格式组装好了，这里不再按 type 分流，也不再转换。
+        json["suggest_prompt"] = prompt_keyboard;
     }
     if(m_info->action_button){
         QJsonObject js;
@@ -6248,6 +6241,43 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
     mb = extractBetween(text,"#mb:#","#mb:#");
     if(!mb.isEmpty())
         text=replaceBetweenAll(text,"#mb:#","#mb:#","");
+
+    // #sp:#aaa|||bbb|||ccc#sp:#：显式指定 suggest_prompt（建议回复，每项 {"text": "..."}）。
+    // 日常直接用 ||| 分隔纯文本即可，不用手组 JSON；也兼容 JSON 数组写法
+    // （[{"text":"..."}] 或 ["..."]）。最多保留 3 条（与候选词随机取 3 个的上限一致）。
+    QJsonArray spTag;
+    {
+        const QString sp_data = extractBetween(text, "#sp:#", "#sp:#");
+        if (!sp_data.isEmpty())
+        {
+            text = replaceBetweenAll(text, "#sp:#", "#sp:#", "");
+            auto appendSpText = [&spTag](const QString &raw) {
+                if (spTag.size() >= 3) return;
+                const QString t = raw.trimmed();
+                if (t.isEmpty()) return;
+                spTag.append(QJsonObject{{"text", t}});
+            };
+            const QString trimmed = sp_data.trimmed();
+            bool parsedJson = false;
+            if (trimmed.startsWith(QLatin1Char('['))) {
+                QJsonParseError spErr;
+                const QJsonDocument spDoc = QJsonDocument::fromJson(trimmed.toUtf8(), &spErr);
+                if (spErr.error == QJsonParseError::NoError && spDoc.isArray()) {
+                    parsedJson = true;
+                    for (const QJsonValue &v : spDoc.array()) {
+                        if (v.isObject())
+                            appendSpText(v.toObject().value("text").toString());
+                        else if (v.isString())
+                            appendSpText(v.toString());
+                    }
+                }
+            }
+            if (!parsedJson) {
+                for (const QString &part : trimmed.split("|||"))
+                    appendSpText(part);
+            }
+        }
+    }
     int index = mapTypeToTabIndex(type);
 
     Message log2;
@@ -6306,13 +6336,10 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
                         break;
                     }
                 }
-                QJsonObject button;
-                button["id"] = QString("A%1").arg(QRandomGenerator::global()->bounded(40, 23124));
-                QJsonObject renderData;
-                renderData["label"] = bt.hxc[idx];
-                renderData["style"] = 2;
-                button["render_data"] = renderData;
-                prompt_keyboard.append(button);
+                // suggest_prompt 新格式：每项就是 {"text": "..."}（见 initjgt）
+                const QString hxcText = bt.hxc[idx].trimmed();
+                if (hxcText.isEmpty()) continue;
+                prompt_keyboard.append(QJsonObject{{"text", hxcText}});
             }
             keyboard = bt.btnjson;
             isok=true;
@@ -6320,6 +6347,10 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
         }
         if(isok) break;
     }
+
+    // 显式 #sp:# 标签优先：命中 md 按钮规则生成的候选词会被它覆盖
+    if (!spTag.isEmpty())
+        prompt_keyboard = spTag;
 
     if (keyboard.isUndefined() || keyboard.isNull() || (keyboard.isObject() && keyboard.toObject().isEmpty()))
     {

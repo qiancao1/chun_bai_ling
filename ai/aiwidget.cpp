@@ -139,6 +139,115 @@ AiWidget::~AiWidget()
 
 void AiWidget::setupUi()
 {
+    // 本页专属样式（2026-12-18）：全局 QSS 没有 QCheckBox/表格等规则，这里按主窗口的
+    // 米白+橙主题补一份，全部用 #aiWidget 限定作用域，不污染其它页面。
+    // 勾选图标 icons/check_white.png 已加进 resources.qrc。
+    setObjectName(QStringLiteral("aiWidget"));
+    setStyleSheet(QString::fromUtf8(R"(
+        #aiWidget QTabWidget::pane {
+            border: 1px solid #F0E3D3;
+            border-radius: 10px;
+            background: #FFFDFA;
+            top: -1px;
+        }
+        #aiWidget QTabBar::tab {
+            background: transparent;
+            color: #687589;
+            border: none;
+            border-radius: 8px;
+            padding: 7px 16px;
+            margin-right: 4px;
+            margin-bottom: 4px;
+            font-weight: 600;
+        }
+        #aiWidget QTabBar::tab:hover { background: #FFF6EA; color: #FF914D; }
+        #aiWidget QTabBar::tab:selected { background: #FFF0DE; color: #FF7F32; }
+        #aiWidget QCheckBox {
+            spacing: 6px;
+            padding: 4px 6px;
+            border-radius: 6px;
+            color: #3D4A5C;
+        }
+        #aiWidget QCheckBox:hover { background: #FFF6EA; color: #FF7F32; }
+        #aiWidget QCheckBox:disabled { color: #B8B2A7; }
+        #aiWidget QCheckBox::indicator {
+            width: 16px;
+            height: 16px;
+            border: 1px solid #D9C7B4;
+            border-radius: 5px;
+            background: #FFFFFF;
+        }
+        #aiWidget QCheckBox::indicator:hover { border-color: #FFB066; }
+        #aiWidget QCheckBox::indicator:checked {
+            background: #FF7F32;
+            border-color: #FF7F32;
+            image: url(:/icons/check_white.png);
+        }
+        #aiWidget QCheckBox::indicator:disabled { background: #F3EFE9; border-color: #E6DED3; }
+        #aiWidget QLineEdit, #aiWidget QComboBox, #aiWidget QSpinBox {
+            min-height: 22px;
+            padding: 3px 10px;
+            border-radius: 6px;
+            border: 1px solid #E6D9C9;
+            background: #FFFFFF;
+        }
+        /* 右侧要给下拉箭头/上下箭头留位置，否则文字压住箭头（全局 QComboBox 原本是 30px） */
+        #aiWidget QComboBox { padding: 3px 30px 3px 10px; }
+        #aiWidget QSpinBox { padding: 3px 22px 3px 10px; }
+        /* 下拉箭头（全局样式引用的是不存在的 :/arrow_down.png，这里直接指到新补的图标） */
+        #aiWidget QComboBox::drop-down {
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 26px;
+            border: none;
+            border-left: 1px solid #F0E3D3;
+            border-top-right-radius: 6px;
+            border-bottom-right-radius: 6px;
+            background: #FBF4EA;
+        }
+        #aiWidget QComboBox::down-arrow {
+            image: url(:/icons/arrow_down.png);
+            width: 12px;
+            height: 12px;
+        }
+        #aiWidget QLineEdit:focus, #aiWidget QComboBox:focus, #aiWidget QSpinBox:focus {
+            border: 1px solid #FFB066;
+        }
+        #aiWidget QTextEdit, #aiWidget QPlainTextEdit {
+            border: 1px solid #E6D9C9;
+            border-radius: 6px;
+            background: #FFFFFF;
+        }
+        #aiWidget QTextEdit:focus, #aiWidget QPlainTextEdit:focus { border: 1px solid #FFB066; }
+        #aiWidget QTableWidget {
+            border: 1px solid #EFE2D2;
+            border-radius: 8px;
+            background: #FFFFFF;
+            gridline-color: #F4EEE7;
+            alternate-background-color: #FFFBF5;
+        }
+        #aiWidget QHeaderView::section {
+            background: #FAF3EA;
+            color: #687589;
+            border: none;
+            border-bottom: 1px solid #EFE2D2;
+            border-right: 1px solid #F4EEE7;
+            padding: 6px 8px;
+            font-weight: 600;
+        }
+        #aiWidget QPushButton#aiPrimaryBtn {
+            background: #FF7F32;
+            border: 1px solid #FF7F32;
+            color: #FFFFFF;
+            border-radius: 8px;
+            padding: 6px 18px;
+            font-weight: 700;
+        }
+        #aiWidget QPushButton#aiPrimaryBtn:hover { background: #FF914D; border-color: #FF914D; }
+        #aiWidget QPushButton#aiPrimaryBtn:pressed { background: #E86E23; }
+        #aiWidget QLabel#pluginToolHint { color: #8A8172; font-size: 12px; }
+    )"));
+
     // ---------- 主布局 ----------
     QGridLayout *mainLayout = new QGridLayout(this);
     mainLayout->setContentsMargins(0, 0, 0, 0);
@@ -157,17 +266,18 @@ void AiWidget::setupUi()
     tabWidget->addTab(tab1, "首页");
 
     QGridLayout *grid1 = new QGridLayout(tab1);
-    grid1->setContentsMargins(0, 0, 0, 0);
-    grid1->setSpacing(0);
+    grid1->setContentsMargins(12, 12, 12, 12);
+    grid1->setSpacing(10);
 
     // ---- 右侧：详细信息区域 ----
     QVBoxLayout *rightLayout = new QVBoxLayout();
-    rightLayout->setSpacing(2);
-    rightLayout->setContentsMargins(2, 2, 2, 2);
+    rightLayout->setSpacing(8);
+    rightLayout->setContentsMargins(0, 0, 0, 0);
 
     // 第一行：复选框 + 保存机器人按钮
     QGridLayout *hboxChecks = new QGridLayout();
-    hboxChecks->setSpacing(2);
+    hboxChecks->setHorizontalSpacing(10);
+    hboxChecks->setVerticalSpacing(4);
 
 
 
@@ -187,6 +297,7 @@ void AiWidget::setupUi()
     hboxChecks->addWidget(chkChannel,0,3);
     hboxChecks->addWidget(chkChannelPersonal,0,4);
     btnSaveRobot = new QPushButton("保存机器人", tab1);
+    btnSaveRobot->setObjectName(QStringLiteral("aiPrimaryBtn"));
     hboxChecks->addWidget(btnSaveRobot,0,5);
 
     hboxChecks->addWidget(chkAtTrigger,1,0);
@@ -201,7 +312,9 @@ void AiWidget::setupUi()
     rightLayout->addLayout(hboxChecks);
     QGridLayout *hboxChecks2 = new QGridLayout();
 
-    hboxChecks2->setSpacing(2);
+    hboxChecks2->setHorizontalSpacing(10);
+    hboxChecks2->setVerticalSpacing(8);
+
     feibaimd     = new QCheckBox("白名单", tab1);
     set_qy = new QLineEdit(tab1);
     set_qy->setPlaceholderText("设置ai白名单模式 1");
@@ -299,7 +412,7 @@ void AiWidget::setupUi()
     rightLayout->addLayout(hboxChecks2);
 
     QHBoxLayout *hboxSettings = new QHBoxLayout();
-    hboxSettings->setSpacing(2);
+    hboxSettings->setSpacing(8);
     settingListWidget = new QListWidget(tab1);
     settingListWidget->setMaximumWidth(150);
     settingTextEdit = new QTextEdit(tab1);
@@ -309,8 +422,8 @@ void AiWidget::setupUi()
 
 
     QHBoxLayout *hboxButtons = new QHBoxLayout();
-    hboxButtons->setSpacing(2);
-    hboxButtons->setContentsMargins(2, 2, 2, 2);
+    hboxButtons->setSpacing(8);
+    hboxButtons->setContentsMargins(0, 6, 0, 0);
 
     lblSettingName = new QLabel("设定名：", tab1);
     editSettingName = new QLineEdit(tab1);
@@ -334,8 +447,8 @@ void AiWidget::setupUi()
 
     // 使用水平布局分三列（边距显式 0：QLayout 默认会带 9px 的样式边距，那也算"空白"）
     QHBoxLayout *hLayoutTab2 = new QHBoxLayout(tab2);
-    hLayoutTab2->setSpacing(2);
-    hLayoutTab2->setContentsMargins(0, 0, 0, 0);
+    hLayoutTab2->setSpacing(10);
+    hLayoutTab2->setContentsMargins(12, 12, 12, 12);
 
 
     // ----- 左侧：模型名列表 -----
@@ -483,8 +596,8 @@ void AiWidget::setupUi()
     tabWidget->addTab(tab3, "工具");
 
     QHBoxLayout *hLayoutTab3 = new QHBoxLayout(tab3);
-    hLayoutTab3->setSpacing(2);
-    hLayoutTab3->setContentsMargins(2, 2, 2, 2);
+    hLayoutTab3->setSpacing(10);
+    hLayoutTab3->setContentsMargins(12, 12, 12, 12);
 
     // ----- 左侧：函数备注列表 -----
     QVBoxLayout *vLayoutFuncList = new QVBoxLayout();
@@ -594,8 +707,8 @@ void AiWidget::setupUi()
     tabWidget->addTab(tab4, "插件工具");
 
     QHBoxLayout *hLayoutTab4 = new QHBoxLayout(tab4);
-    hLayoutTab4->setSpacing(2);
-    hLayoutTab4->setContentsMargins(2, 2, 2, 2);
+    hLayoutTab4->setSpacing(10);
+    hLayoutTab4->setContentsMargins(12, 12, 12, 12);
 
     // ----- 左侧：插件列表 -----
     QVBoxLayout *vLayoutPtLeft = new QVBoxLayout();
@@ -617,6 +730,7 @@ void AiWidget::setupUi()
 
     // 提示里点名当前机器人：勾选是**按机器人**存的，换机器人这页的勾会跟着变
     pluginToolHintLabel = new QLabel(pluginToolHintText(), tab4);
+    pluginToolHintLabel->setObjectName(QStringLiteral("pluginToolHint"));
     pluginToolHintLabel->setWordWrap(true);
     vLayoutPtRight->addWidget(pluginToolHintLabel);
 
@@ -3557,9 +3671,17 @@ void AiWidget::trimContextByMessageCount(QJsonObject &context, int maxMessages)
         if (i == 0 && !systemMsg.isEmpty()) continue;  // 跳过 system
         nonSystem.append(msgs[i]);
     }
-    while (nonSystem.size() > maxMessages) {
-        nonSystem.removeAt(0);   // 删除最早的一条
+    // 2026-12-18：超上限时一次性砍一半，别一条一条删。
+    // 以前是 while(size > max) 每次只删到刚好 max —— 每来一条新消息就砍掉最早一条，
+    // 请求前缀（system + 历史）每轮都在变 → prompt 缓存整段 miss，每次都重算一大截。
+    // 现在：没超 max 一字不动（前缀稳定，缓存命中）；超了就一次裁到最近一半左右，
+    // 之后十几二十轮只是往尾部追加，前缀和缓存都不用重算；再顶到上限才再砍一次。
+    if (nonSystem.size() > maxMessages) {
+        const int keep = qMax(2, maxMessages / 2);
+        while (nonSystem.size() > keep)
+            nonSystem.removeAt(0);   // 批量删除最早的消息
     }
+    // 开头别停在 assistant / tool 中间（保留的第一条必须是 user，回合才完整）
     while (!nonSystem.isEmpty() && nonSystem[0].toObject()["role"].toString() != "user") {
         nonSystem.removeAt(0);
     }
