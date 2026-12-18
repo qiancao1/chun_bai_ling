@@ -12,6 +12,10 @@
 #include <QMessageBox>
 #include <QStandardPaths>
 #include <QDir>
+#include <QDialog>
+#include <QLineEdit>
+#include <QShortcut>
+#include <QTextDocument>
 
 
 // ---------- 默认存储路径 ----------
@@ -95,11 +99,13 @@ void ForbiddenWordPage::setupUI() {
 
     m_saveBtn = new QPushButton("导出到文件", wordsGroup);
     m_importBtn = new QPushButton("批量导入", wordsGroup);
+    m_findBtn = new QPushButton("查找", wordsGroup);
     m_countLabel = new QLabel(wordsGroup);
 
     QHBoxLayout *btnLayout = new QHBoxLayout;
     btnLayout->addWidget(m_saveBtn);
     btnLayout->addWidget(m_importBtn);
+    btnLayout->addWidget(m_findBtn);
     btnLayout->addStretch();
     btnLayout->addWidget(m_countLabel);
 
@@ -140,6 +146,91 @@ void ForbiddenWordPage::setupUI() {
     connect(m_importBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onBatchImport);
     connect(testBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onTestFilter);
     connect(m_wordsEdit, &QTextEdit::textChanged, this, &ForbiddenWordPage::onWordsTextChanged);
+    connect(m_findBtn, &QPushButton::clicked, this, &ForbiddenWordPage::showFindDialog);
+
+    // 文本框里按 Ctrl+F 弹查找对话框
+    QShortcut *findShortcut = new QShortcut(QKeySequence::Find, m_wordsEdit);
+    findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(findShortcut, &QShortcut::activated, this, &ForbiddenWordPage::showFindDialog);
+}
+
+void ForbiddenWordPage::showFindDialog() {
+    if (!m_findDialog) {
+        m_findDialog = new QDialog(this);
+        m_findDialog->setWindowTitle("查找违禁词");
+        m_findDialog->setModal(false);
+        m_findEdit = new QLineEdit(m_findDialog);
+        m_findEdit->setPlaceholderText("输入要查找的词");
+        m_findEdit->setMinimumWidth(200);
+        QPushButton *prevBtn = new QPushButton("查找上一个", m_findDialog);
+        QPushButton *nextBtn = new QPushButton("查找下一个", m_findDialog);
+        nextBtn->setDefault(true);
+        QPushButton *closeBtn = new QPushButton("关闭", m_findDialog);
+        m_findStatusLabel = new QLabel(m_findDialog);
+
+        QHBoxLayout *row = new QHBoxLayout;
+        row->addWidget(prevBtn);
+        row->addWidget(nextBtn);
+        row->addWidget(closeBtn);
+        row->addStretch();
+
+        QVBoxLayout *lay = new QVBoxLayout(m_findDialog);
+        lay->addWidget(m_findEdit);
+        lay->addLayout(row);
+        lay->addWidget(m_findStatusLabel);
+
+        connect(nextBtn, &QPushButton::clicked, this, [this]() {
+            findInWords(m_findEdit->text().trimmed(), false);
+        });
+        connect(prevBtn, &QPushButton::clicked, this, [this]() {
+            findInWords(m_findEdit->text().trimmed(), true);
+        });
+        connect(m_findEdit, &QLineEdit::returnPressed, this, [this]() {
+            findInWords(m_findEdit->text().trimmed(), false);
+        });
+        connect(m_findEdit, &QLineEdit::textChanged, this, [this]() {
+            if (m_findStatusLabel) m_findStatusLabel->clear();
+        });
+        connect(closeBtn, &QPushButton::clicked, m_findDialog, &QDialog::hide);
+    }
+
+    // 文本框里选中了单行文字则预填，省得再敲
+    const QString sel = m_wordsEdit->textCursor().selectedText().trimmed();
+    if (!sel.isEmpty() && !sel.contains(QChar(0x2029)) && !sel.contains(QLatin1Char('\n')))
+        m_findEdit->setText(sel);
+
+    m_findDialog->show();
+    m_findDialog->raise();
+    m_findDialog->activateWindow();
+    m_findEdit->setFocus();
+    m_findEdit->selectAll();
+}
+
+void ForbiddenWordPage::findInWords(const QString &text, bool backward) {
+    if (text.isEmpty()) {
+        if (m_findStatusLabel) m_findStatusLabel->setText("请输入要查找的内容");
+        return;
+    }
+
+    QTextDocument::FindFlags flags;
+    if (backward) flags |= QTextDocument::FindBackward;
+
+    bool found = m_wordsEdit->find(text, flags);
+    if (!found) {
+        // 到头了就从另一端绕回去再找一次（循环查找）
+        QTextCursor c = m_wordsEdit->textCursor();
+        c.movePosition(backward ? QTextCursor::End : QTextCursor::Start);
+        m_wordsEdit->setTextCursor(c);
+        found = m_wordsEdit->find(text, flags);
+    }
+
+    if (found) {
+        // find() 已经把光标移到匹配处并选中，这里只保证滚到可见位置
+        m_wordsEdit->ensureCursorVisible();
+        if (m_findStatusLabel) m_findStatusLabel->clear();
+    } else if (m_findStatusLabel) {
+        m_findStatusLabel->setText(QString("未找到「%1」").arg(text));
+    }
 }
 
 void ForbiddenWordPage::refreshWordsEdit() {

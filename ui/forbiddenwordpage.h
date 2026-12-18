@@ -86,6 +86,9 @@ public:
     }
 };
 
+class QDialog;
+class QLineEdit;
+
 // ---------- 违禁词过滤页面 ----------
 class ForbiddenWordPage : public QWidget {
     Q_OBJECT
@@ -108,6 +111,8 @@ private slots:
     void onBatchImport();
     void onWordsTextChanged();   // 文本框内容变化（一行一个词）
     void onTestFilter();
+    void showFindDialog();       // 查找对话框（Ctrl+F）
+    void findInWords(const QString &text, bool backward);
 
 private:
     void setupUI();
@@ -125,9 +130,13 @@ private:
     QLabel *m_countLabel;
     QPushButton *m_saveBtn;
     QPushButton *m_importBtn;
+    QPushButton *m_findBtn;
     QTextEdit *m_testInputEdit;
     QLabel *m_testResultLabel;
     QTimer *m_saveTimer;
+    QDialog *m_findDialog = nullptr;
+    QLineEdit *m_findEdit = nullptr;
+    QLabel *m_findStatusLabel = nullptr;
 
     QStringList m_forbiddenWords;
     ForbiddenWordAhoCorasick *m_ac;
