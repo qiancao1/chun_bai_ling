@@ -183,9 +183,11 @@ private:
     QString tools_fun(const QString &tool_name, const QString &args, const QString &model);
     // p3 = 尺寸，可空；接受 1024x1024 / 16:9 / 竖图 这类写法
     // p4 = 参考图，可空；逗号分隔多张（相对插件目录 / 绝对路径 / http 链接），给了就是图生图改图
+    // p5 = 一次要几张（1-4，默认 1）；返回多张时文件名自动加 _2 _3…
     QString drawImageTool(const QString &prompt, const QString &fileName,
                           const QString &size = QString(),
-                          const QString &refImage = QString());   // draw_image 工具实现
+                          const QString &refImage = QString(),
+                          int count = 1);   // draw_image 工具实现
     // 工作笔记（AI笔记.md）：清空上下文后靠它接上进度
     QString readNoteForPrompt(int maxChars) const;   // 系统提示里带的那段（太长只带尾部）
     QString buildSystemPrompt();                     // g_system + 文件目录 + 笔记
@@ -262,6 +264,7 @@ private:
     bool         m_qqNoDialog = false;
     QString      m_qqNoDialogErr;
     QStringList  m_qqTools;                 // 本轮工具摘要（"✏ 改 ui.py +18 −15"）
+    QStringList  m_qqPendingFiles;          // QQ 发来的文件（本地绝对路径），攒到下一次真提问时带进正文
     QStringList  m_qqCode;                  // 本轮执行类工具跑的内容（run_python/exec_cmd，已拼成代码块消息）
     QStringList  m_qqImages;                // 本轮画成功的图（要发回 QQ）
     // QQ 发送串行队列：一条发完再发下一条。

@@ -2962,6 +2962,14 @@ void QQBotClient::DeleteAsync(const QString &url, const QJsonObject &jsonData, c
 
 
 
+// 头像缓存键：qlogo 链接带 t=上次修改时间，t 不变说明头像没改；没有 t 时退回整条 URL
+static QString avatarCacheKey(const QString &url)
+{
+    QUrlQuery q((QUrl(url)));
+    QString t = q.queryItemValue("t");
+    return t.isEmpty() ? url : t;
+}
+
 void QQBotClient::fetchSelfInfo()
 {
     if (!m_info->online) return;
@@ -2986,7 +2994,7 @@ void QQBotClient::fetchSelfInfo()
         QString share_url = obj.value("share_url").toString();
 
         m_info->botqq= extractBetween(share_url,"robot_uin=","&");
-        //qDebug() << obj;
+        qDebug() << obj;
         if (uid.isEmpty()) {
             m_info->nickname = "请检查ip白名单";
             AppendEventLog(QString::fromUtf8(data) ,0xff);
@@ -3004,7 +3012,16 @@ void QQBotClient::fetchSelfInfo()
             // 存成 <appid>_sq.png：和 chatpage 的头像缓存同一套命名。
             // 那边存的是「正方形原图」、绘制时自己裁圆角，名字一致才不会重复下一份自己的头像。
             QString avatarPath = avatarDir + m_info->appid + "_sq.png";
-            downloadAvatar(avatarUrl, avatarPath);
+            // 头像文件已存在且链接里的 t（修改时间）没变就不重复下载
+            const QString cacheKey = avatarCacheKey(avatarUrl);
+            QString savedKey;
+            QFile keyFile(avatarPath + ".t");
+            if (keyFile.open(QIODevice::ReadOnly)) {
+                savedKey = QString::fromUtf8(keyFile.readAll()).trimmed();
+                keyFile.close();
+            }
+            if (!QFile::exists(avatarPath) || savedKey != cacheKey)
+                downloadAvatar(avatarUrl, avatarPath);
             m_info->avatarPath = avatarPath;
         }
         if (g_cqev && m_info && g_cqev->appid == m_info->appid_int) {
@@ -3025,12 +3042,18 @@ void QQBotClient::downloadAvatar(const QString &url, const QString &savePath)
 {
     QNetworkRequest request(url);
     QNetworkReply *reply = m_nam.get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, savePath]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, savePath, url]() {
         if (reply->error() == QNetworkReply::NoError) {
             QFile file(savePath);
             if (file.open(QIODevice::WriteOnly)) {
                 file.write(reply->readAll());
                 file.close();
+                // 记录本次下载对应的缓存键（t），下次登录 t 没变就跳过下载
+                QFile keyFile(savePath + ".t");
+                if (keyFile.open(QIODevice::WriteOnly)) {
+                    keyFile.write(avatarCacheKey(url).toUtf8());
+                    keyFile.close();
+                }
                 emit avatarDownloaded();
             }
         }

@@ -89,6 +89,9 @@
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.7.0.268  (2026-12-16)
+- 优化 一些已知问题
+
 ## v1.6.9.265  (2026-12-16)
 Agent
 - 修复 切换模型不自动保存问题

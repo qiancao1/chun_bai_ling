@@ -992,12 +992,12 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
     if (name == QLatin1String("loadimg")) {
         chipImages = imgPathsFromArg(args, m_dir);
     } else if (name == QLatin1String("draw_image")) {
-        // 返回形如「已生成图片：assets/xxx.png（...）」，路径相对插件目录
+        // 返回形如「已生成图片：assets/xxx.png（...）」，多张时每张各一行；全部收进预览
         static const QRegularExpression reDrawn(QStringLiteral("已生成图片：([^（\\n\\r]+)"));
-        const auto md = reDrawn.match(result);
-        if (md.hasMatch()) {
-            const QString full = QFileInfo(QDir(m_dir).filePath(md.captured(1).trimmed())).absoluteFilePath();
-            if (QFileInfo::exists(full)) chipImages << full;
+        for (auto it = reDrawn.globalMatch(result); it.hasNext(); ) {
+            const QString full = QFileInfo(QDir(m_dir).filePath(it.next().captured(1).trimmed()))
+                                     .absoluteFilePath();
+            if (QFileInfo::exists(full) && !chipImages.contains(full)) chipImages << full;
         }
     }
     if (chipImages.size() > 4) chipImages = chipImages.mid(0, 4);
@@ -1202,15 +1202,16 @@ static QString thumbFor(const QString &srcIn, int maxSide)
 // 图片类工具的结果（draw_image 画的、loadimg 看的）直接贴进对话流：
 // 以前只有一个「🖼 看 xxx.png」标签，画完想看一眼效果还得点开弹窗。
 // 出图走和正文同一条路（<a href="img:.."><img></a> + attachRichLabel），
-// 单击图 = 大图预览；尺度 360 和正文一致，最多 4 张，别把右栏撑成瀑布。
+// 单击图 = 大图预览；多张走 FlowLayout 同一行横排、宽度不够自动换行，最多 4 张。
 void AppWindow::addToolImage(const QStringList &images)
 {
     if (!m_streamLayout || images.isEmpty()) return;
 
     QWidget *row = new QWidget(m_streamHost);
-    QVBoxLayout *v = new QVBoxLayout(row);
-    v->setContentsMargins(0, 2, 0, 6);
-    v->setSpacing(4);
+    FlowLayout *flow = new FlowLayout(row, 0, 8, 8);     // 横向间距 8 / 换行后纵向间距 8
+
+    // 单张也别大：1 张 180，2 张 140，3 张以上 120 —— 预览只是扫一眼，点开才是原图
+    const int kMax = images.size() <= 1 ? 180 : (images.size() == 2 ? 140 : 120);
 
     int shown = 0;
     for (const QString &p : images) {
@@ -1222,32 +1223,42 @@ void AppWindow::addToolImage(const QStringList &images)
         if (!sz.isValid() || sz.width() <= 0 || sz.height() <= 0) continue;
 
         int w = sz.width(), h = sz.height();
-        const int kMax = 360;
         if (w > kMax || h > kMax) {
             const double k = qMin(double(kMax) / w, double(kMax) / h);
             w = qMax(1, qRound(w * k));
             h = qMax(1, qRound(h * k));
         }
 
-        // src 用缩略图（最多 680，够 HiDPI 两倍），href 保留原图 —— 点开才是原尺寸
+        // 每张自己一个小竖列：图（边框贴着图，别撑满整行）+ 下方文件名/尺寸
+        QWidget *cell = new QWidget(row);
+        QVBoxLayout *cv = new QVBoxLayout(cell);
+        cv->setContentsMargins(0, 0, 0, 0);
+        cv->setSpacing(2);
+
+        // src 用缩略图（最大 480，够 HiDPI 2 倍），href 保留原图 —— 点开才是原尺寸
         // ⚠ 变量别叫 small：rpcndr.h 里 `#define small char`，会变成 QString char。
         const QString url      = QUrl::fromLocalFile(p).toString();
-        const QString thumbUrl = QUrl::fromLocalFile(thumbFor(p, 680)).toString();
-        QLabel *img = new QLabel(row);
+        const QString thumbUrl = QUrl::fromLocalFile(thumbFor(p, 480)).toString();
+        QLabel *img = new QLabel(cell);
         img->setTextFormat(Qt::RichText);
         img->setText(QStringLiteral("<a href=\"img:%1\" style=\"text-decoration:none;\">"
                                     "<img src=\"%2\" width=\"%3\" height=\"%4\"></a>")
                          .arg(url.toHtmlEscaped(), thumbUrl.toHtmlEscaped()).arg(w).arg(h));
         img->setStyleSheet(QStringLiteral("background:#FFFFFF; border:1px solid #EFE2D2;"
                                           " border-radius:8px; padding:4px;"));
+        img->setAlignment(Qt::AlignCenter);
+        img->setFixedSize(w + 12, h + 12);       // 4px padding×2 + 1px border×2，边框只包住图
         img->setCursor(Qt::PointingHandCursor);
         attachRichLabel(img);
 
-        QLabel *cap = new QLabel(QStringLiteral("<span style='color:#9A9384; font-size:12px;'>%1　%2×%3</span>")
-                                     .arg(QFileInfo(p).fileName().toHtmlEscaped())
-                                     .arg(sz.width()).arg(sz.height()), row);
-        v->addWidget(img);
-        v->addWidget(cap);
+        QLabel *cap = new QLabel(QStringLiteral("<span style='color:#9A9384; font-size:11px;'>%1</span>")
+                                     .arg(QFileInfo(p).fileName().toHtmlEscaped()), cell);
+        cap->setFixedWidth(w + 12);              // 别让长文件名把这一格撑宽
+        cap->setToolTip(QStringLiteral("%1　%2×%3")
+                            .arg(QFileInfo(p).fileName()).arg(sz.width()).arg(sz.height()));
+        cv->addWidget(img, 0, Qt::AlignLeft);
+        cv->addWidget(cap, 0, Qt::AlignLeft);
+        flow->addWidget(cell);
         m_shownImgPaths.insert(p);
         ++shown;
     }
@@ -1454,7 +1465,7 @@ void AppWindow::showDetailDialog(const QString &title, const QString &html, cons
         QVBoxLayout *bv = new QVBoxLayout(box);
         bv->setContentsMargins(0, 0, 0, 0);
         bv->setSpacing(8);
-        for (const QString &p : shownImgs) {
+        for (const QString &p : std::as_const(shownImgs)) {
             // setScaledSize 之后只解出小图（JPEG 更快）；以前 QImage(p) 是先整张解再 scaled，
             // 一张 8K 图弹窗要愣两秒。
             QImageReader rr(p);
@@ -3157,7 +3168,7 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     newBtn->setToolTip(QStringLiteral("输入文件夹名，创建一个新的插件目录"));
     newBtn->setFixedHeight(32);
     connect(newBtn, &QPushButton::clicked, this, &AppWindow::onNewSession);
-    QHBoxLayout *h = new QHBoxLayout(left);
+    QHBoxLayout *h = new QHBoxLayout();
     h->addWidget(newChatBtn);
     h->addWidget(newBtn);
     v->addLayout(h);
@@ -3759,12 +3770,8 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     v->setSpacing(10);
 
     // ── 顶部不占行：动作流从最上面开始，路径/开关都放到输入框下面那一行 ──
-    pathLabel = new QLabel(QStringLiteral("未选择文件夹"), right);
-    pathLabel->setObjectName(QStringLiteral("aiPath"));
-    pathLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    // 长路径不许把窗口撑宽：宽度交给布局压，文本自己省略中间
-    pathLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    pathLabel->setMinimumWidth(80);
+    // 底部「plugins\测试」路径标签已按用户要求去掉（不再创建 pathLabel）；
+    // updatePathLabel() 对空指针直接返回，别处调用不用改。
 
     // 新建 / 打开 / 模型选择都在左栏底部（buildLeftPanel 里建）
     // 命令确认方式：g_config["ai_confirm_mode"] = ask / auto / off（默认 ask）
@@ -3941,11 +3948,11 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     m_statusLabel->setObjectName(QStringLiteral("aiStatus"));
     updateTokenStatus();      // 先把「输入 0 · 补全 0 · 缓存 -」摆上，别留空白
 
-    // ── 输入框下面一行：路径（可压缩省略）+ 状态 + 开关/按钮 ──
+    // ── 输入框下面一行：状态 + 开关/按钮（路径标签已去掉）──
     QHBoxLayout *bar = new QHBoxLayout;
     bar->setSpacing(8);
     bar->setContentsMargins(0, 0, 0, 0);
-    bar->addWidget(pathLabel, 1);
+    bar->addStretch(1);
     bar->addWidget(m_statusLabel, 0);
     bar->addSpacing(2);
     bar->addWidget(autosh);
@@ -4070,18 +4077,17 @@ void AppWindow::updateTokenStatus()
     if (m_lastUsageRaw.isEmpty()) {
         m_statusLabel->setToolTip(
             QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
-                           "缓存命中 %4 / 输入 %5%6\n\n"
+                           "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
                            "接口这次没返回 usage 明细（连缓存字段都没有），命中率无从计算。")
                 .arg(inTok).arg(outTok).arg(inTok + outTok)
                 .arg(hitTok).arg(inTok).arg(rateTxt));
     } else {
         m_statusLabel->setToolTip(
             QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
-                           "缓存命中 %4 / 输入 %5%6\n\n"
+                           "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
                            "接口原样返回的 usage：\n%7")
                 .arg(inTok).arg(outTok).arg(inTok + outTok)
-                .arg(hitTok).arg(inTok).arg(rateTxt)
-                .arg(m_lastUsageRaw));
+                .arg(hitTok).arg(inTok).arg(rateTxt,m_lastUsageRaw));
     }
 }
 
@@ -4112,6 +4118,18 @@ static QString normPlugDir(const QString &d)
 {
     if (d.trimmed().isEmpty()) return QString();
     return QDir::cleanPath(QDir(d).absolutePath()).toLower();
+}
+
+// 会话文件里的「QQ 攒着待带的文件」：读出来并存进 dst，再从请求体（sxw）里摘掉这个字段。
+// 字段只留在会话文件里，绝不进 sxw —— 免得被当成未知参数发给网关。
+static void takeQqPendingFiles(QJsonObject &o, QStringList &dst)
+{
+    const QJsonArray a = o.value(QStringLiteral("qq_pending_files")).toArray();
+    for (const QJsonValue &v : a) {
+        const QString p = v.toString();
+        if (!p.isEmpty() && !dst.contains(p)) dst << p;
+    }
+    o.remove(QStringLiteral("qq_pending_files"));
 }
 
 void AppWindow::Folder()
@@ -4237,6 +4255,10 @@ void AppWindow::Folder()
             m_lastChatMs = sxwInDir.value(QStringLiteral("updated")).toVariant().toLongLong();
     }
 
+    // QQ 攒着的待带文件：跟着上下文走（会话文件里存着），并从 sxw 摘掉别进请求体
+    m_qqPendingFiles.clear();
+    takeQqPendingFiles(sxw, m_qqPendingFiles);
+
     const QString model = sxw.value(QStringLiteral("model")).toString();
     {
         // 读会话摆下拉框不算「用户改模型」：别顺手改全局配置（也不能触发保存又写一遍文件）
@@ -4291,6 +4313,25 @@ static QString msgContentText(const QJsonValue &v)
         return parts.join(QStringLiteral("\n"));
     }
     return v.toString();
+}
+
+// 会话标题：取第一条「真正的」用户消息前 24 字。
+// ⚠ 上下文压缩会在 messages 开头插一条 role=user 的「[上下文压缩] …」说明，
+// 它排在原始用户消息前面，不能把它当标题；[图片] 占位和 markdown 图片标记也去掉。
+static QString deriveSessionTitle(const QJsonArray &msgs)
+{
+    static const QRegularExpression reMdImg(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))"));
+    for (const QJsonValue &v : msgs) {
+        const QJsonObject m = v.toObject();
+        if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
+        QString txt = msgContentText(m.value(QStringLiteral("content"))).simplified();
+        if (txt.startsWith(QStringLiteral("[上下文压缩]"))) continue;
+        txt.remove(reMdImg);
+        txt = txt.simplified();
+        if (txt.isEmpty() || txt == QStringLiteral("[图片]")) continue;
+        return txt.left(24);
+    }
+    return QString();
 }
 
 // 把 sxw["messages"] 画成动作流：用户气泡 / AI 正文 / 工具标签
@@ -4622,7 +4663,11 @@ void AppWindow::reloadHistory()
         f.close();
 
         QString title = o.value(QStringLiteral("title")).toString().trimmed();
-        if (title.isEmpty()) title = QStringLiteral("(未命名会话)");
+        if (title.isEmpty() || title == QStringLiteral("未命名会话")
+            || title.startsWith(QStringLiteral("[上下文压缩]"))) {
+            const QString dt = deriveSessionTitle(o.value(QStringLiteral("messages")).toArray());
+            title = dt.isEmpty() ? QStringLiteral("(未命名会话)") : dt;
+        }
         // 列表显示「最后对话时间」而不是文件修改时间：自动保存/草稿也会动文件，
         // 老会话没有 last_chat 就退回 updated，再没有才用文件 mtime。
         qint64 ts = o.value(QStringLiteral("last_chat")).toVariant().toLongLong();
@@ -4989,6 +5034,12 @@ static QString sessionSign(const QJsonObject &o)
     sig += QLatin1Char('|');
     sig += o.value(QStringLiteral("model")).toString();   // 只换模型也要能写盘（否则静默保存会跳过）
     sig += QLatin1Char('|');
+    const QJsonArray pf = o.value(QStringLiteral("qq_pending_files")).toArray();
+    for (const QJsonValue &v : std::as_const(pf)) {
+        sig += QLatin1Char('#');
+        sig += v.toString();
+    }
+    sig += QLatin1Char('|');
     sig += QString::number(o.value(QStringLiteral("_streaming")).toString().size());
     for (const QJsonValue &v : std::as_const(msgs)) {
         const QJsonObject m = v.toObject();
@@ -5018,23 +5069,13 @@ void AppWindow::saveSession(bool quiet)
     if (newSession)
         m_sessionId = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
 
-    if (m_sessionTitle.isEmpty() || m_sessionTitle == QStringLiteral("未命名会话")) {
-        m_sessionTitle.clear();
-        const QJsonArray msgs = sxw.value(QStringLiteral("messages")).toArray();
-        for (const QJsonValue &v : msgs) {
-            const QJsonObject m = v.toObject();
-            if (m.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
-            // 用户消息的 content 现在是数组（climg 总是拼成 [{type:text,text:...}, ...]），
-            // 以前直接 .toString() 对数组恒为空 → 每条新会话都叫「未命名会话」。走统一提取函数。
-            QString txt = msgContentText(m.value(QStringLiteral("content"))).simplified();
-            // 去掉里面的 markdown 图片标记（![alt](路径)），标题别显示一串本地路径
-            static const QRegularExpression reMdImg(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))"));
-            txt.remove(reMdImg);
-            txt = txt.simplified();
-            if (txt.isEmpty()) continue;
-            m_sessionTitle = txt.left(24);
-            break;
-        }
+    if (m_sessionTitle.isEmpty() || m_sessionTitle == QStringLiteral("未命名会话")
+        || m_sessionTitle.startsWith(QStringLiteral("[上下文压缩]"))) {
+        // 用户消息的 content 现在是数组（climg 总是拼成 [{type:text,text:...}, ...]），
+        // 以前直接 .toString() 对数组恒为空 → 每条新会话都叫「未命名会话」。
+        // 走 deriveSessionTitle：自动跳过压缩说明、去掉图片标记。
+        const QString t = deriveSessionTitle(sxw.value(QStringLiteral("messages")).toArray());
+        m_sessionTitle = t.isEmpty() ? QStringLiteral("未命名会话") : t;
     }
     if (m_sessionTitle.isEmpty()) m_sessionTitle = QStringLiteral("未命名会话");
 
@@ -5045,6 +5086,15 @@ void AppWindow::saveSession(bool quiet)
     // 最后对话时间：不是「文件保存时间」（草稿/自动保存也会改 updated），
     // 而是最后一次真正发出请求的时间。用来判断服务商的前缀缓存是否已过期。
     if (m_lastChatMs > 0) out[QStringLiteral("last_chat")] = m_lastChatMs;
+
+    // QQ 发来、还没跟着真正问题一起带进上下文里的文件（重启后还在；发送时会被拼进正文并清空）
+    if (!m_qqPendingFiles.isEmpty()) {
+        QJsonArray pf;
+        for (const QString &p : m_qqPendingFiles) pf.append(p);
+        out[QStringLiteral("qq_pending_files")] = pf;
+    } else {
+        out.remove(QStringLiteral("qq_pending_files"));
+    }
 
     // 正在生成、还没写进 messages 的那段正文：存到 _streaming 里（**不进 messages** ——
     // 消息里多出未知字段，严格的网关会直接 400）。重开时由 Folder() 接回历史。
@@ -5171,6 +5221,9 @@ void AppWindow::openSession(const QString &file)
     sxw.remove(QStringLiteral("updated"));
     sxw.remove(QStringLiteral("last_chat"));
     sxw.remove(QStringLiteral("_streaming"));   // 半截正文草稿字段，不是请求体的一部分
+    // QQ 攒着待带的文件跟着这条会话走（切会话就换成它自己的），字段从 sxw 摘掉
+    m_qqPendingFiles.clear();
+    takeQqPendingFiles(sxw, m_qqPendingFiles);
     // 最后对话时间（没有就退回保存时间）：切回来隔太久 → 下次发之前先压缩
     m_lastChatMs = o.value(QStringLiteral("last_chat")).toVariant().toLongLong();
     if (m_lastChatMs <= 0)
@@ -5270,10 +5323,13 @@ void AppWindow::内置函数()
                          "该换模型或改提示词就改，别拿同一句硬重试；"
                          "① 尺寸 p3：填 16:9 / 9:16 / 1:1 / 方图 / 横图 / 竖图（这个模型只认比例，像素只作参考）；"
                          "② 改图/图生图 p4：给参考图路径（相对插件目录，可用逗号分隔多张，也可 http 链接），"
-                         "提示词里直接写「把这张图改成…」「去掉背景，只保留人物」这种要求 —— 有 p4 就是改图，没有就是新画",
+                         "提示词里直接写「把这张图改成…」「去掉背景，只保留人物」这种要求 —— 有 p4 就是改图，没有就是新画；"
+                         "③ 一次多张 p5：填 2-4 会尽量一次出多张（直出接口走 n 字段，对话式绘图模型在提示词里要求出多张），"
+                         "多张时返回里每张各有一行「已生成图片：路径（…）」，文件名自动加 _2 _3 不覆盖",
                          {"提示词 描述画什么/改成什么样 越具体越好", "保存路径 可空 默认 assets/draw_时间.png",
                           "比例 可空 如 16:9、9:16、1:1、方图、横图、竖图；不填=模型默认",
-                          "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张"});
+                          "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张",
+                          "张数 可空 默认 1 最多 4：一次要几张；多张时文件名自动加 _2 _3…"});
     内置函数("list_files", "列目录（递归最多 12 层、默认最多 1000 条）。不限于插件目录：p1 可以是子目录、..、~ 或绝对路径（盘符开头）。带文件大小；python 文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）。开工先调它看清结构。"
                             "★ 文件多时别裸列：p2 给扩展名（支持多个 如 py,json）、找文件夹用 p3=dirs（只列当层文件夹，不递归不列文件）", {"目录 可空=插件根目录；也可给子目录 / .. / 绝对路径", "扩展名过滤 可空 支持多个 如 .py 或 py,json；文件多时必须给", "模式 可空=全部（递归列文件）；dirs/dir/folders/文件夹 = 只列当层文件夹", "最多条数 可空 默认 1000 最多 2000"});    内置函数("read_file", "读取文件。默认按文本读（p2/p3 = 起始行/行数）；p4 给 hex 或 base64 就按字节读，此时 p2/p3 = 起始字节/字节数 —— 看文件头、核对魔数、判断某个文件到底是什么格式时用（会先报「头部识别」：PNG/ZIP/PE/ELF/PDF/SQLite…）", {"文件路径 相对插件目录，也可绝对路径", "文本：起始行 从1开始 可空默认1；hex/base64：起始字节 可空默认0", "文本：读多少行 可空默认400 最多2000；hex/base64：字节数 可空默认256 最多4096", "格式 可空=按文本读；hex=十六进制+ASCII；base64"});
     内置函数("grep_files", "按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定目录 可空=整个插件；也可给 .. 或绝对路径；也可以直接给一个文件（如 core.py）就只搜它", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
@@ -5692,10 +5748,40 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
         fill(QStringLiteral("p3"), QStringList() << QStringLiteral("size") << QStringLiteral("resolution")
                                                  << QStringLiteral("dimensions") << QStringLiteral("aspect_ratio")
                                                  << QStringLiteral("aspect") << QStringLiteral("ratio"));
-        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("image") << QStringLiteral("ref_image")
-                                                 << QStringLiteral("reference") << QStringLiteral("reference_image")
-                                                 << QStringLiteral("input_image") << QStringLiteral("source")
-                                                 << QStringLiteral("base_image") << QStringLiteral("origin"));
+        // 参考图：模型可能给单张字符串，也可能给 JSON 数组 ["a.png","b.png"]（多张图生图）——
+        // 数组统一拼成逗号分隔，再交给 splitRefImages 逐张读成 data URL。
+        if (!hasVal(QStringLiteral("p4"))) {
+            const QStringList refKeys = QStringList()
+                << QStringLiteral("p4") << QStringLiteral("参考图") << QStringLiteral("参考")
+                << QStringLiteral("reference") << QStringLiteral("reference_image")
+                << QStringLiteral("ref_image") << QStringLiteral("ref") << QStringLiteral("refs")
+                << QStringLiteral("image") << QStringLiteral("images") << QStringLiteral("input_image")
+                << QStringLiteral("source") << QStringLiteral("base_image") << QStringLiteral("origin")
+                << QStringLiteral("image_url") << QStringLiteral("image_urls") << QStringLiteral("urls");
+            for (const QString &k : refKeys) {
+                const QJsonValue v = o.value(k);
+                if (v.isUndefined() || v.isNull()) continue;
+                QString s;
+                if (v.isArray()) {
+                    QStringList parts;
+                    for (const QJsonValue &iv : v.toArray()) {
+                        QString t = iv.toString().trimmed();
+                        if (t.isEmpty() && iv.isObject())
+                            t = iv.toObject().value(QStringLiteral("url")).toString().trimmed();
+                        if (!t.isEmpty()) parts << t;
+                    }
+                    s = parts.join(QLatin1Char(','));
+                } else {
+                    s = v.toVariant().toString().trimmed();
+                }
+                if (!s.isEmpty()) { o.insert(QStringLiteral("p4"), s); break; }
+            }
+        }
+        // 张数：n / count / 张数 等别名都归到 p5
+        fill(QStringLiteral("p5"), QStringList() << QStringLiteral("n") << QStringLiteral("count")
+                                                 << QStringLiteral("num") << QStringLiteral("number")
+                                                 << QStringLiteral("数量") << QStringLiteral("张数")
+                                                 << QStringLiteral("张"));
     } else if (name == QLatin1String("grep_files")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("pattern") << QStringLiteral("query")
                                                  << QStringLiteral("keyword") << QStringLiteral("search"));
@@ -6803,7 +6889,21 @@ static QString imageToDataUrl(const QString &pathIn, QString *err)
 // 参考图可以一次给多张：逗号 / 分号 / 竖线 / 换行都能当分隔（Windows 路径里没有这些字符）
 static QStringList splitRefImages(const QString &in)
 {
-    QString t = in;
+    QString t = in.trimmed();
+    // 有的模型直接把数组以 JSON 文本塞进来：["a.png","b.png"] → 拆成多行
+    if (t.startsWith(QLatin1Char('[')) && t.endsWith(QLatin1Char(']'))) {
+        const QJsonDocument d = QJsonDocument::fromJson(t.toUtf8());
+        if (d.isArray()) {
+            QStringList parts;
+            for (const QJsonValue &v : d.array()) {
+                const QString s = v.isString()
+                                      ? v.toString().trimmed()
+                                      : v.toObject().value(QStringLiteral("url")).toString().trimmed();
+                if (!s.isEmpty()) parts << s;
+            }
+            t = parts.join(QLatin1Char('\n'));
+        }
+    }
     t.replace(QLatin1Char('|'),  QLatin1Char('\n'));
     t.replace(QLatin1Char(','),  QLatin1Char('\n'));
     t.replace(QLatin1Char(';'),  QLatin1Char('\n'));
@@ -7034,12 +7134,15 @@ static bool looksLikeImageBytes(const QByteArray &b)
 }
 
 QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNameIn,
-                                const QString &sizeIn, const QString &refIn)
+                                const QString &sizeIn, const QString &refIn, int countIn)
 {
     const QString prompt = promptIn.trimmed();
     if (prompt.isEmpty()) return QStringLiteral("错误：draw_image 需要提示词 (p1)");
     if (m_dir.isEmpty())  return QStringLiteral("错误：还没打开插件目录，画出来的图没地方放");
     if (!ai_ui)           return QStringLiteral("错误：AI 模块还没初始化好");
+
+    // 一次要几张：1-4（多了既慢又容易被网关截断）；直出接口用 n 字段，对话式模型只认提示词
+    const int wantN = qBound(1, countIn <= 0 ? 1 : countIn, 4);
 
     // 记下开画时的目录：等待期间窗口是活的，用户可能切了插件/换了文件夹，
     // 出来的图必须落在**当初要的那个目录**，不能跟着 m_dir 跑到别处去。
@@ -7133,14 +7236,21 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                                      "不要无视参考图重新画一张。")
                             .arg(refUrls.size()).arg(refNames.join(QStringLiteral("、")));
     }
+    if (wantN > 1) {
+        sendPrompt += QStringLiteral("\n\n【出图数量】请一次输出 %1 张不同的图（同一要求下的不同方案/构图），"
+                                     "每张都要完整出图，不要拼成一张九宫格或多余的分镜。").arg(wantN);
+    }
 
     // 请求体按 variant 组装，失败可以降级重试：
-    //   bit0 = 去掉 size/width/height（个别接口把它当非法参数）
-    //   bit1 = image_url 用字符串而不是 {url:...}（少数网关只认这种）
+    //   bit1 = 去掉 size/width/height（个别接口把它当非法参数）
+    //   bit2 = image_url 用字符串而不是 {url:...}（少数网关只认这种）
+    //   bit4 = 去掉 n（个别接口不认张数字段，靠提示词那边仍会尽量出多张）
     const auto buildBody = [&](int variant) {
         QJsonObject b;
         b[QStringLiteral("model")]  = model;
         b[QStringLiteral("stream")] = false;
+        if (wantN > 1 && !(variant & 4))
+            b[QStringLiteral("n")] = wantN;
         if (hasSize && !(variant & 1)) {
             b[QStringLiteral("size")]   = QStringLiteral("%1x%2").arg(sizeW).arg(sizeH);
             b[QStringLiteral("width")]  = sizeW;    // 有些接口用 width/height 而不是 size
@@ -7194,6 +7304,16 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
         return s.contains(QStringLiteral("image")) || s.contains(QStringLiteral("multimodal"))
             || s.contains(QStringLiteral("invalid"));
     };
+    // n 字段被拒：报错里带 n（单字母/引号包着 'n'）且有 unrecognized/unknown/invalid 之类
+    const auto looksLikeNReject = [](const QString &msg) {
+        const QString s = msg.toLower();
+        if (!(s.contains(QStringLiteral("unrecognized")) || s.contains(QStringLiteral("unknown"))
+              || s.contains(QStringLiteral("unsupported")) || s.contains(QStringLiteral("invalid"))
+              || s.contains(QStringLiteral("extra")) || s.contains(QStringLiteral("参数"))))
+            return false;
+        static const QRegularExpression rxn(QStringLiteral("(^|[^a-z_])n([^a-z_]|$)"));
+        return rxn.match(s).hasMatch();
+    };
     for (int ifIdx : std::as_const(ifaces)) {
         if (ifIdx < 0 || ifIdx >= ai_ui->globalInterfaces.size()) continue;
         const auto &iface = ai_ui->globalInterfaces[ifIdx];
@@ -7241,6 +7361,10 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                         variant |= 2;
                         continue;
                     }
+                    if (wantN > 1 && !(variant & 4) && looksLikeNReject(errText)) {
+                        variant |= 4;
+                        continue;
+                    }
                     break;
                 }
                 got = true;
@@ -7261,49 +7385,143 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                                           : drawErrBrief(errText));
     }
 
-    // ── 从返回里抠图片：① chat content 里的 data:image base64 / http 链接
-    //                    ② 直出格式 data[0].b64_json / data[0].url
-    QByteArray imgBytes;
-    QString    imgUrl;
-    QString    rawText;
+    // ── 从返回里抠图片：① chat content 里的 data:image base64 / http 链接（可能多张）
+    //                    ② 直出格式 data[] 的每一项（b64_json / url；n>1 时本来就会有多项）
+    // 一次回多张时全部收下来按顺序落盘，别只拿第一张
+    struct ImgSrc {
+        QByteArray bytes;
+        QString    url;
+    };
+    QVector<ImgSrc> srcs;
+    QString rawText;
+
+    // 各种回法统一归一：有的模型回 data:image/...;base64,... 也有的直接给裸 base64，
+    // 有的走 data[].b64_json，有的在 message.images / content parts / 顶层 images 里，
+    // 字段名也五花八门（image_url、url、source.data、b64_json、base64、data…）
+    const auto decodeB64ToSrc = [&srcs](QString s) -> bool {
+        s.remove('\n'); s.remove('\r'); s.remove(' '); s.remove('\t');
+        if (s.isEmpty()) return false;
+        const QByteArray b = QByteArray::fromBase64(s.toLatin1());
+        if (b.isEmpty()) return false;
+        srcs.append({ b, QString() });
+        return true;
+    };
+    std::function<bool(const QJsonValue &)> addImgVal;
+    addImgVal = [&](const QJsonValue &v) -> bool {
+        if (v.isString()) {
+            const QString s = v.toString().trimmed();
+            if (s.isEmpty()) return false;
+            if (s.startsWith(QLatin1String("data:image"), Qt::CaseInsensitive)) {
+                const int comma = s.indexOf(QLatin1Char(','));
+                return comma > 0 && decodeB64ToSrc(s.mid(comma + 1));
+            }
+            if (s.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)
+                || s.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)
+                || s.startsWith(QLatin1Char('/'))) {
+                srcs.append({ QByteArray(), s });
+                return true;
+            }
+            // 裸 base64：没 data: 前缀，也没有换行之外的杂物；太短的不当图（普通文本）
+            if (s.size() >= 200) {
+                static const QRegularExpression rxBare(QStringLiteral("^[A-Za-z0-9+/=\\s]+$"));
+                if (rxBare.match(s).hasMatch()) return decodeB64ToSrc(s);
+            }
+            return false;
+        }
+        if (v.isObject()) {
+            const QJsonObject o = v.toObject();
+            const QString ty = o.value(QStringLiteral("type")).toString().toLower();
+            if (ty == QLatin1String("text") || ty == QLatin1String("input_text")
+                || ty == QLatin1String("output_text"))
+                return false;
+            // image_url 可能是字符串 / {url:...} / {data, media_type}
+            const QJsonValue iu = o.value(QStringLiteral("image_url"));
+            if (!iu.isUndefined() && addImgVal(iu)) return true;
+            // Anthropic / Gemini 风格：source: {type:"base64", media_type, data}
+            const QJsonObject so = o.value(QStringLiteral("source")).toObject();
+            if (!so.isEmpty()) {
+                const QJsonValue sd = so.value(QStringLiteral("data"));
+                if (!sd.isUndefined() && addImgVal(sd)) return true;
+            }
+            static const QStringList keys = {
+                QStringLiteral("b64_json"), QStringLiteral("b64"), QStringLiteral("base64"),
+                QStringLiteral("image_base64"), QStringLiteral("image"), QStringLiteral("data"),
+                QStringLiteral("url") };
+            for (const QString &k : keys) {
+                const QJsonValue vv = o.value(k);
+                if (vv.isString() && !vv.toString().trimmed().isEmpty()) {
+                    if (addImgVal(vv)) return true;
+                }
+            }
+        }
+        return false;
+    };
 
     const QJsonArray choices = resp.value(QStringLiteral("choices")).toArray();
-    if (!choices.isEmpty()) rawText = choices.first().toObject()
-                                          .value(QStringLiteral("message")).toObject()
-                                          .value(QStringLiteral("content")).toString();
+    if (!choices.isEmpty()) {
+        const QJsonObject msgObj = choices.first().toObject()
+                                       .value(QStringLiteral("message")).toObject();
+        const QJsonValue cv = msgObj.value(QStringLiteral("content"));
+        if (cv.isString()) {
+            rawText = cv.toString();
+        } else if (cv.isArray()) {
+            // 多模态回法：content 是 parts 数组，text 拼回正文，图片可能在 image_url / source / data 里
+            for (const QJsonValue &pv : cv.toArray()) {
+                const QJsonObject po = pv.toObject();
+                const QString ty = po.value(QStringLiteral("type")).toString().toLower();
+                const QString pt = po.value(QStringLiteral("text")).toString();
+                if (!pt.isEmpty() && ty != QLatin1String("image") && ty != QLatin1String("image_url")) {
+                    rawText += pt;
+                    continue;
+                }
+                addImgVal(pv);
+            }
+        }
+        // OpenRouter 等把图放 message.images 数组里（元素同 parts：image_url.url 或字符串）
+        const QJsonArray msgImgs = msgObj.value(QStringLiteral("images")).toArray();
+        for (const QJsonValue &iv : msgImgs) addImgVal(iv);
+    }
+    // 顶层 images（个别中转直出）
+    const QJsonArray topImgs = resp.value(QStringLiteral("images")).toArray();
+    for (const QJsonValue &iv : topImgs) addImgVal(iv);
 
     static const QRegularExpression rxB64(
         QStringLiteral("data:image/([A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=\\s]+)"));
-    QRegularExpressionMatch m = rxB64.match(rawText);
-    if (m.hasMatch())
-        imgBytes = QByteArray::fromBase64(m.captured(2).remove('\n').remove('\r')
-                                           .remove(' ').toLatin1());
-
-    if (imgBytes.isEmpty()) {
+    for (auto it = rxB64.globalMatch(rawText); it.hasNext(); ) {
+        QRegularExpressionMatch m = it.next();
+        const QByteArray b = QByteArray::fromBase64(m.captured(2).remove('\n').remove('\r')
+                                                    .remove(' ').toLatin1());
+        if (!b.isEmpty()) srcs.append({ b, QString() });
+    }
+    if (srcs.isEmpty()) {
         static const QRegularExpression rxMd(
             QStringLiteral("!\\[[^\\]]*\\]\\((https?://[^)\\s]+)\\)"));
-        QRegularExpressionMatch mm = rxMd.match(rawText);
-        if (mm.hasMatch()) imgUrl = mm.captured(1);
-    }
-    if (imgBytes.isEmpty() && imgUrl.isEmpty()) {
-        const QJsonArray dataArr = resp.value(QStringLiteral("data")).toArray();
-        if (!dataArr.isEmpty()) {
-            const QJsonObject d0 = dataArr.first().toObject();
-            const QString b64 = d0.value(QStringLiteral("b64_json")).toString();
-            if (!b64.isEmpty()) imgBytes = QByteArray::fromBase64(b64.toLatin1());
-            else imgUrl = d0.value(QStringLiteral("url")).toString();
+        for (auto it = rxMd.globalMatch(rawText); it.hasNext(); ) {
+            QRegularExpressionMatch mm = it.next();
+            srcs.append({ QByteArray(), mm.captured(1) });
         }
     }
+    if (srcs.isEmpty()) {
+        const QJsonArray dataArr = resp.value(QStringLiteral("data")).toArray();
+        for (const QJsonValue &dv : dataArr) addImgVal(dv);
+    }
 
+    // 要下载的链接逐个拉（data URI 就地解、/ 开头按成功接口 origin 补全、
+    // 匿名拿 401/403 的用成功的那个 key 带 Bearer 再试一次）；个别失败不影响其它张
     QString fetchErr;
-    // 有的接口把 data URI 直接塞进 url 字段，或者给个 /files/xxx.png 的相对路径 ——
-    // 直接拿去当 http 链接下，必然「没拿到内容」。
-    if (imgBytes.isEmpty() && !imgUrl.isEmpty()) {
+    QString firstFailUrl, firstFailErr;
+    bool    hasFail = false;
+    int     failCount = 0;
+    for (ImgSrc &is : srcs) {
+        if (!is.bytes.isEmpty()) continue;
+        QString imgUrl = is.url;
         if (imgUrl.startsWith(QLatin1String("data:image"), Qt::CaseInsensitive)) {
             const int comma = imgUrl.indexOf(QLatin1Char(','));
-            if (comma > 0) imgBytes = QByteArray::fromBase64(imgUrl.mid(comma + 1).toLatin1());
-            imgUrl.clear();
-        } else if (imgUrl.startsWith(QLatin1Char('/')) && !okIfaceUrl.isEmpty()) {
+            if (comma > 0) is.bytes = QByteArray::fromBase64(imgUrl.mid(comma + 1).toLatin1());
+            is.url.clear();
+            continue;
+        }
+        if (imgUrl.startsWith(QLatin1Char('/')) && !okIfaceUrl.isEmpty()) {
             const QUrl base(okIfaceUrl);
             if (base.isValid() && !base.host().isEmpty()) {
                 imgUrl = base.scheme() + QStringLiteral("://") + base.host()
@@ -7311,40 +7529,50 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                          + imgUrl;
             }
         }
-    }
-    if (imgBytes.isEmpty() && !imgUrl.isEmpty()) {
         const QString shown = drawErrBrief(imgUrl, 160);
-        imgBytes = fetchImageBytes(imgUrl, &fetchErr, 60000);
+        QByteArray b = fetchImageBytes(imgUrl, &fetchErr, 60000);
         // 有些中转把图放在自己的域名下（/files/xxx.png），下载同样要鉴权 ——
         // 匿名拿就是 401/403/空 body，看起来像"链接坏了"。用成功的那个 key 再试一次。
-        if (imgBytes.isEmpty() && !okIfaceKey.isEmpty()
+        if (b.isEmpty() && !okIfaceKey.isEmpty()
             && (fetchErr.contains(QStringLiteral("401")) || fetchErr.contains(QStringLiteral("403"))
                 || fetchErr.contains(QStringLiteral("没收到响应"))
                 || fetchErr.contains(QStringLiteral("等待超时")))) {
             QHash<QString, QString> h;
             h.insert(QStringLiteral("Authorization"), QStringLiteral("Bearer ") + okIfaceKey);
             QString e2;
-            imgBytes = fetchImageBytes(imgUrl, &e2, 60000, h);
-            if (!imgBytes.isEmpty()) fetchErr.clear();
+            b = fetchImageBytes(imgUrl, &e2, 60000, h);
+            if (!b.isEmpty()) fetchErr.clear();
             else fetchErr += QStringLiteral("；带 key 重试也失败：") + e2;
         }
-        if (imgBytes.isEmpty())
+        if (b.isEmpty()) {
+            ++failCount;
+            if (!hasFail) { hasFail = true; firstFailUrl = shown; firstFailErr = fetchErr; }
+            continue;
+        }
+        is.bytes = b;
+    }
+
+    // 200 但返回错误页/登录页：不算图片，别原样存成 .png 再报成功
+    QVector<QByteArray> imgs;
+    for (const ImgSrc &is : srcs)
+        if (!is.bytes.isEmpty() && looksLikeImageBytes(is.bytes)) imgs.append(is.bytes);
+
+    if (imgs.isEmpty()) {
+        if (hasFail) {
             return QStringLiteral("错误：图片链接下载失败（%1）：%2\n"
                                   "（这是接口返回的图地址，本机拉不下来。已经试过多连接分段、断点续传和 "
                                   "HTTP/1.1：如果是「只收到 X / 共 Y」就是线路太慢，可以让用户直接打开链接保存；"
                                   "如果是 403/404/HTML 页面，才是防盗链或链接失效。"
                                   "无论如何，把链接原样发给用户，他那边用浏览器通常能打开）")
-                .arg(shown, fetchErr);
-    }
-    // 200 但返回错误页/登录页：以前会原样存成 .png，然后「已生成图片」地报成功
-    if (!imgBytes.isEmpty() && !looksLikeImageBytes(imgBytes)) {
-        QString head = QString::fromUtf8(imgBytes.left(512));
-        if (head.trimmed().isEmpty()) head = QStringLiteral("（不是文本，也不是已知图片格式）");
-        return QStringLiteral("错误：链接返回的不是图片：%1\n"
-                              "（多半是防盗链 / 登录页 / 403 页面，不是真正的图片数据）")
-            .arg(drawErrBrief(head, 200));
-    }
-    if (imgBytes.isEmpty()) {
+                .arg(firstFailUrl, firstFailErr);
+        }
+        if (!srcs.isEmpty()) {
+            QString head = QString::fromUtf8(srcs.first().bytes.left(512));
+            if (head.trimmed().isEmpty()) head = QStringLiteral("（不是文本，也不是已知图片格式）");
+            return QStringLiteral("错误：链接返回的不是图片：%1\n"
+                                  "（多半是防盗链 / 登录页 / 403 页面，不是真正的图片数据）")
+                .arg(drawErrBrief(head, 200));
+        }
         QString hint = drawErrBrief(rawText);
         if (hint.isEmpty())
             hint = drawErrBrief(QString::fromUtf8(QJsonDocument(resp).toJson(QJsonDocument::Compact)));
@@ -7353,19 +7581,32 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
             .arg(model, hint);
     }
 
-    // 按魔数定扩展名，别信模型说的格式
-    QString ext = QStringLiteral("png");
-    if (imgBytes.startsWith(QByteArray("\xFF\xD8\xFF")))                          ext = QStringLiteral("jpg");
-    else if (imgBytes.startsWith("GIF8"))                                          ext = QStringLiteral("gif");
-    else if (imgBytes.size() > 12 && imgBytes.startsWith("RIFF")
-             && imgBytes.mid(8, 4) == "WEBP")                                      ext = QStringLiteral("webp");
+    // 目标路径：用户给了文件名就用，没有再按时间起名；扩展名以真实格式为准
+    QString baseRel = QDir::fromNativeSeparators(fileNameIn.trimmed());
+    if (baseRel.isEmpty())
+        baseRel = QStringLiteral("assets/draw_%1").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
+    static const QStringList exts = { QStringLiteral(".png"), QStringLiteral(".jpg"),
+                                      QStringLiteral(".jpeg"), QStringLiteral(".webp"),
+                                      QStringLiteral(".gif") };
+    for (const QString &e : exts)
+        if (baseRel.endsWith(e, Qt::CaseInsensitive)) { baseRel.chop(e.size()); break; }
+    const QString wantExt = QFileInfo(fileNameIn.trimmed()).suffix().toLower();
+    const bool wantPng = wantExt.isEmpty() || wantExt == QLatin1String("png");
 
-    // 有的中转/模型会把图压成 webp 回（字节头 RIFF/WEBP），哪怕要的是 png；别人家拿到的都是 png，
-    // 而且运行时万一缺 qwebp 插件，QPixmap 读 webp 会报「读不到这张图」。要 png（没指定或 .png）
-    // 就转回 png 再落盘，别让文件名 / 格式跟着服务商跑。
-    {
-        const QString wantExt = QFileInfo(fileNameIn.trimmed()).suffix().toLower();
-        const bool wantPng = wantExt.isEmpty() || wantExt == QLatin1String("png");
+    QStringList lines;
+    for (int i = 0; i < imgs.size(); ++i) {
+        QByteArray imgBytes = imgs.at(i);
+
+        // 按魔数定扩展名，别信模型说的格式
+        QString ext = QStringLiteral("png");
+        if (imgBytes.startsWith(QByteArray("\xFF\xD8\xFF")))                          ext = QStringLiteral("jpg");
+        else if (imgBytes.startsWith("GIF8"))                                          ext = QStringLiteral("gif");
+        else if (imgBytes.size() > 12 && imgBytes.startsWith("RIFF")
+                 && imgBytes.mid(8, 4) == "WEBP")                                      ext = QStringLiteral("webp");
+
+        // 有的中转/模型会把图压成 webp 回（字节头 RIFF/WEBP），哪怕要的是 png；别人家拿到的都是 png，
+        // 而且运行时万一缺 qwebp 插件，QPixmap 读 webp 会报「读不到这张图」。要 png（没指定或 .png）
+        // 就转回 png 再落盘，别让文件名 / 格式跟着服务商跑。
         if (ext == QLatin1String("webp") && wantPng) {
             const QImage conv = QImage::fromData(imgBytes);
             if (!conv.isNull()) {
@@ -7377,51 +7618,53 @@ QString AppWindow::drawImageTool(const QString &promptIn, const QString &fileNam
                 }
             }
         }
+
+        // 多张时第一张用原名，后面的加 _2 _3 … 别互相覆盖
+        QString rel = baseRel;
+        if (i > 0) rel += QStringLiteral("_%1").arg(i + 1);
+        rel += QLatin1Char('.') + ext;
+
+        const QString full = QDir(outDir).filePath(rel);
+        QDir().mkpath(QFileInfo(full).absolutePath());
+        QFile f(full);
+        if (!f.open(QIODevice::WriteOnly)) return QStringLiteral("错误：写图片失败（%1）").arg(f.errorString());
+        const qint64 wroteImg = f.write(imgBytes);
+        f.flush();
+        f.close();
+        if (wroteImg != imgBytes.size())
+            return QStringLiteral("错误：图片只写入 %1/%2 字节（%3），文件不完整，重画一次")
+                       .arg(wroteImg).arg(imgBytes.size()).arg(full);
+
+        // 只读文件头拿宽高：8K 的图整张解码好几秒，只为拼一句「，7680x4320」不值
+        const QSize isz = QImageReader(full).size();
+        const bool imgOk = isz.isValid() && isz.width() > 0 && isz.height() > 0;
+        const QString sizeTxt = imgOk ? QStringLiteral("，%1x%2").arg(isz.width()).arg(isz.height())
+                                      : QString();
+        // 这类绘图模型只吃「比例」，像素数只能算建议 —— 所以只核对宽高比，别拿像素差吓唬自己
+        QString reqTxt;
+        if (hasSize) {
+            const double want = double(sizeW) / double(sizeH);
+            const double gotR = imgOk ? double(isz.width()) / double(isz.height()) : 0.0;
+            const bool off = gotR > 0.0 && qAbs(gotR - want) / want > 0.10;
+            reqTxt = off
+                ? QStringLiteral("；⚠ 要 %1 的比例，实际出来是 %2x%3，比例差得多"
+                                 "（把「%4」写进提示词再画一次，或换个支持该比例的模型）")
+                      .arg(sizeDesc).arg(isz.width()).arg(isz.height()).arg(sizeDesc)
+                : QStringLiteral("；比例 %1 已对上").arg(sizeDesc);
+        }
+        if (hasImg)
+            reqTxt += QStringLiteral("；改图参考 %1 张").arg(refUrls.size());
+
+        lines << QStringLiteral("已生成图片：%1（%2 KB%3，模型 %4%5）")
+                     .arg(rel).arg(imgBytes.size() / 1024).arg(sizeTxt, model, reqTxt);
     }
 
-    // 目标路径：用户给了文件名就用，没有再按时间起名；扩展名以真实格式为准
-    QString rel = QDir::fromNativeSeparators(fileNameIn.trimmed());
-    if (rel.isEmpty())
-        rel = QStringLiteral("assets/draw_%1").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
-    static const QStringList exts = { QStringLiteral(".png"), QStringLiteral(".jpg"),
-                                      QStringLiteral(".jpeg"), QStringLiteral(".webp"),
-                                      QStringLiteral(".gif") };
-    for (const QString &e : exts)
-        if (rel.endsWith(e, Qt::CaseInsensitive)) { rel.chop(e.size()); break; }
-    rel += QLatin1Char('.') + ext;
-
-    const QString full = QDir(outDir).filePath(rel);
-    QDir().mkpath(QFileInfo(full).absolutePath());
-    QFile f(full);
-    if (!f.open(QIODevice::WriteOnly)) return QStringLiteral("错误：写图片失败（%1）").arg(f.errorString());
-    const qint64 wroteImg = f.write(imgBytes);
-    f.flush();
-    f.close();
-    if (wroteImg != imgBytes.size())
-        return QStringLiteral("错误：图片只写入 %1/%2 字节（%3），文件不完整，重画一次")
-                   .arg(wroteImg).arg(imgBytes.size()).arg(full);
-
-    // 只读文件头拿宽高：8K 的图整张解码好几秒，只为拼一句「，7680x4320」不值
-    const QSize isz = QImageReader(full).size();
-    const bool imgOk = isz.isValid() && isz.width() > 0 && isz.height() > 0;
-    const QString sizeTxt = imgOk ? QStringLiteral("，%1x%2").arg(isz.width()).arg(isz.height())
-                                  : QString();
-    // 这类绘图模型只吃「比例」，像素数只能算建议 —— 所以只核对宽高比，别拿像素差吓唬自己
-    QString reqTxt;
-    if (hasSize) {
-        const double want = double(sizeW) / double(sizeH);
-        const double gotR = imgOk ? double(isz.width()) / double(isz.height()) : 0.0;
-        const bool off = gotR > 0.0 && qAbs(gotR - want) / want > 0.10;
-        reqTxt = off
-            ? QStringLiteral("；⚠ 要 %1 的比例，实际出来是 %2x%3，比例差得多"
-                             "（把「%4」写进提示词再画一次，或换个支持该比例的模型）")
-                  .arg(sizeDesc).arg(isz.width()).arg(isz.height()).arg(sizeDesc)
-            : QStringLiteral("；比例 %1 已对上").arg(sizeDesc);
-    }
-    if (hasImg)
-        reqTxt += QStringLiteral("；改图参考 %1 张").arg(refUrls.size());
-    return QStringLiteral("已生成图片：%1（%2 KB%3，模型 %4%5）")
-        .arg(rel).arg(imgBytes.size() / 1024).arg(sizeTxt, model, reqTxt);
+    if (lines.size() == 1 && failCount == 0) return lines.first();
+    QString out = QStringLiteral("已生成图片（共 %1 张）：\n").arg(imgs.size()) + lines.join(QLatin1Char('\n'));
+    if (failCount > 0)
+        out += QStringLiteral("\n（另有 %1 张没下载下来：%2，链接可直接发给用户）")
+                   .arg(failCount).arg(firstFailUrl);
+    return out;
 }
 
 // 等「被扣下的插件消息」—— **GUI 线程版**。
@@ -7729,7 +7972,8 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     } else if (tool_name == "draw_image") {
         // ---------- 画图（用左栏「画图」下拉选的模型）----------
         result = drawImageTool(obj["p1"].toString(), obj["p2"].toString(),
-                               obj["p3"].toString(), obj["p4"].toString());
+                               obj["p3"].toString(), obj["p4"].toString(),
+                               argInt(obj, QStringLiteral("p5"), 1));
 
     } else if (tool_name == "list_files") {
         // ---------- 列目录（递归，可按扩展名过滤；p3=dirs 只列当层文件夹）----------
@@ -9588,6 +9832,8 @@ void AppWindow::newChat()
     // 1. 当前上下文清空（插件目录里的 ui.py 这些东西一个都不动）
     sxw.remove(QStringLiteral("messages"));
     sxw.remove(QStringLiteral("usage"));
+    m_qqPendingFiles.clear();                   // 新对话：上一条攒着待带的 QQ 文件也清掉
+    sxw.remove(QStringLiteral("qq_pending_files"));
     W_file(m_dir + QStringLiteral("/ai对话.json"),
            QJsonDocument(sxw).toJson(QJsonDocument::Indented));
 
@@ -9833,6 +10079,108 @@ QString qqLocalizeImages(const QString &text, QStringList *notes)
     return out;
 }
 
+// QQ 发来的文件：[file,name=xx,type=...,size=...,url=https://...]
+// → 下到 tmp/ai_qq/files/<文件名>，路径放进 *paths（单发文件时不触发 AI，攒到最后一次提问带上）。
+// 无论下没下成，文件标签都从正文里剥掉。
+static QString qqLocalizeFiles(const QString &text, QStringList *paths, QStringList *notes)
+{
+    if (!text.contains(QStringLiteral("[file"))) return text;
+    static const QRegularExpression reFile(QStringLiteral(R"(\[file([^\]]*)\])"));
+    static const QRegularExpression reName(QStringLiteral(R"(name=([^,\]]*))"));
+    static const QRegularExpression reUrl(QStringLiteral(R"(url=([^\]]*))"));
+
+    const QString dir = QDir(QCoreApplication::applicationDirPath())
+                            .filePath(QStringLiteral("tmp/ai_qq/files"));
+    QDir().mkpath(dir);
+
+    auto safeName = [](QString n) {
+        n = n.trimmed();
+        n.replace(QLatin1String("%5D"), QStringLiteral("]"));
+        n = QFileInfo(n).fileName();                    // 去掉任何目录成分，防 ../ 写出目录
+        QString out;
+        const QString bad = QStringLiteral("\\/:*?\"<>|");
+        for (const QChar &ch : n) {
+            if (ch.unicode() < 32 || bad.contains(ch)) out += QLatin1Char('_');
+            else out += ch;
+        }
+        out = out.trimmed();
+        if (out.isEmpty() || out == QLatin1String(".") || out == QLatin1String(".."))
+            out = QStringLiteral("file");
+        return out;
+    };
+
+    QString out = text;
+    QVector<QPair<QString, QString>> subs;
+    QRegularExpressionMatchIterator it = reFile.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString inner = m.captured(1);
+        const QString rawName = reName.match(inner).captured(1).trimmed();
+        const QString src     = reUrl.match(inner).captured(1).trimmed();
+        const QString name    = safeName(rawName);
+
+        QByteArray bytes;
+        QString err;
+        if (src.startsWith(QLatin1String("http"), Qt::CaseInsensitive)) {
+            bytes = fetchImageBytes(src, &err, 300000);
+        } else if (!src.isEmpty() && QFileInfo::exists(src)) {
+            QFile f(src);
+            if (f.open(QIODevice::ReadOnly)) bytes = f.readAll();
+            else err = f.errorString();
+        } else if (src.isEmpty()) {
+            err = QStringLiteral("链接为空");
+        } else {
+            err = QStringLiteral("本地路径不存在");
+        }
+
+        QString local;
+        if (!bytes.isEmpty()) {
+            // 同名文件：内容完全一样就复用；不一样就在后面加 _2、_3，别把之前的覆盖了
+            const QFileInfo nfi(name);
+            const QString stem = nfi.completeBaseName();
+            const QString suf  = nfi.suffix().isEmpty() ? QString()
+                                                        : QLatin1Char('.') + nfi.suffix();
+            QString target = QDir(dir).filePath(name);
+            int seq = 2;
+            while (QFile::exists(target)) {
+                QFile ef(target);
+                if (ef.size() == bytes.size() && ef.open(QIODevice::ReadOnly)
+                    && ef.readAll() == bytes) {
+                    local = QFileInfo(target).absoluteFilePath();
+                    break;
+                }
+                target = QDir(dir).filePath(stem + QLatin1Char('_')
+                                            + QString::number(seq++) + suf);
+            }
+            if (local.isEmpty()) {
+                QFile f(target);
+                if (f.open(QIODevice::WriteOnly)) {
+                    const qint64 wrote = f.write(bytes);
+                    f.flush();
+                    f.close();
+                    if (wrote == bytes.size())
+                        local = QFileInfo(target).absoluteFilePath();
+                    else
+                        err = QStringLiteral("只写入 %1/%2 字节").arg(wrote).arg(bytes.size());
+                } else {
+                    err = f.errorString();
+                }
+            }
+        }
+
+        if (local.isEmpty()) {
+            if (notes) *notes << QStringLiteral("⚠ 文件「%1」没下下来%2")
+                                     .arg(name, err.isEmpty() ? QString()
+                                                              : QStringLiteral("：") + err);
+        } else if (paths) {
+            paths->append(local);
+        }
+        subs.append({m.captured(0), QString()});
+    }
+    for (const auto &kv : subs) out.replace(kv.first, kv.second);
+    return out;
+}
+
 // ── QQ 里「对话列表 / 切换对话」共用：扫一遍会话文件 ──
 // onlyDir 非空 = 只看这个插件目录的会话；limit<=0 表示不限。
 struct QqSessRow { QString file; QString title; QString dir; QDateTime t; int count = 0; };
@@ -9860,20 +10208,12 @@ static QVector<QqSessRow> qqSessionRows(const QString &sessionsPath, const QStri
         QqSessRow r;
         r.file  = fi.absoluteFilePath();
         r.title = o.value(QStringLiteral("title")).toString().trimmed();
-        if (r.title.isEmpty() || r.title == QStringLiteral("未命名会话")) {
-            // 老文件/in-flight 保存的「未命名会话」：现从第一条用户消息推一个标题出来
-            static const QRegularExpression reMdImg(QStringLiteral(R"(!\[[^\]]*\]\([^)]*\))"));
-            const QJsonArray msgs = o.value(QStringLiteral("messages")).toArray();
-            for (const QJsonValue &mv : msgs) {
-                const QJsonObject mo = mv.toObject();
-                if (mo.value(QStringLiteral("role")).toString() != QLatin1String("user")) continue;
-                QString txt = msgContentText(mo.value(QStringLiteral("content"))).simplified();
-                txt.remove(reMdImg);
-                txt = txt.simplified();
-                if (txt.isEmpty()) continue;
-                r.title = txt.left(24);
-                break;
-            }
+        if (r.title.isEmpty() || r.title == QStringLiteral("未命名会话")
+            || r.title.startsWith(QStringLiteral("[上下文压缩]"))) {
+            // 老文件/in-flight 保存的「未命名会话」，或标题被压缩说明抢了的：
+            // 现从第一条真正的用户消息推一个标题出来
+            const QString dt = deriveSessionTitle(o.value(QStringLiteral("messages")).toArray());
+            if (!dt.isEmpty()) r.title = dt;
         }
         if (r.title.isEmpty()) r.title = QStringLiteral("(未命名会话)");
         r.dir   = d;
@@ -10778,21 +11118,55 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     }
 
     // ── 其余都当 AI 对话内容 ──
+    if (t.isEmpty()) return true;
+
+    QString say = t;
+
+    // QQ 发来的文件：[file,name=xx,url=https://...] → 下到 tmp/ai_qq/files/<文件名>。
+    // 只发文件（后面没正文）→ 只保存 + 把路径攒进 m_qqPendingFiles，**不触发 AI**；
+    // 等真正提问时再把攒的路径拼到消息末尾一起带过去。
+    if (say.contains(QStringLiteral("[file"))) {
+        QStringList got, fnotes;
+        say = qqLocalizeFiles(say, &got, &fnotes);
+        if (!fnotes.isEmpty()) qqSendText(fnotes.join(QLatin1Char('\n')));
+        bool pendingAdded = false;
+        for (const QString &p : got)
+            if (!m_qqPendingFiles.contains(p)) { m_qqPendingFiles << p; pendingAdded = true; }
+        if (pendingAdded) saveSessionNow();      // 立刻写进会话文件（qq_pending_files），重启/切回还在
+        if (say.trimmed().isEmpty()) {
+            if (!got.isEmpty()) {
+                QString ack = QStringLiteral("📎 已收到文件并保存（先攒着，接着发问题时会自动带上）：");
+                for (const QString &p : got)
+                    ack += QStringLiteral("\n- ") + QDir::toNativeSeparators(p);
+                qqSendText(ack);
+            }
+            return true;
+        }
+    }
+
     if (m_dir.isEmpty()) {
         qqSendText(QStringLiteral("还没选插件目录。先发 [#指定文件夹 插件名]() 或 [#新建插件 名字]()。"));
         return true;
     }
-    if (t.isEmpty()) return true;
 
     // QQ 发来的图：[image,name=xx,url=https://...] → 下到 tmp/ai_qq/ 换成 ![](本地路径)，
     // 后面 climg 会把它压成 image_url 放进上下文（跟粘贴/加图片走同一条路）。
     // 下载过程不吱声（用户要求：别回「收到图片正在下载」这种话），只有真下不下来才说一句。
-    QString say = t;
     if (say.contains(QStringLiteral("[image"))) {
         QStringList notes;
         say = qqLocalizeImages(say, &notes);
         if (!notes.isEmpty()) qqSendText(notes.join(QLatin1Char('\n')));
         if (say.trimmed().isEmpty()) return true;
+    }
+
+    // 之前只发文件攒下来的路径，跟着这次真正的问题一起带进去（带完就清空）
+    if (!m_qqPendingFiles.isEmpty()) {
+        QString note = QStringLiteral("\n\n【QQ发来的文件，已保存在本机，可用 read_file 查看】");
+        for (const QString &p : m_qqPendingFiles)
+            note += QStringLiteral("\n- ") + QDir::toNativeSeparators(p);
+        say += note;
+        m_qqPendingFiles.clear();
+        saveSessionNow();      // 会话文件里的待带列表同步清空，别让重启后又带一遍
     }
 
     if (m_stream || m_run || m_drawing) {
@@ -10922,6 +11296,8 @@ void AppWindow::clearChat()
     // 1. 内存 + 插件目录那份
     sxw.remove("messages");
     sxw.remove("usage");          // 用量一起归零，不然重开会话又把旧数字读回来
+    m_qqPendingFiles.clear();     // QQ 攒着待带的文件一起清掉
+    sxw.remove("qq_pending_files");
     W_file(m_dir+"/ai对话.json",QJsonDocument(sxw).toJson(QJsonDocument::Indented));
 
     // 2. 左边那条会话记录：文件删掉、id 清掉
