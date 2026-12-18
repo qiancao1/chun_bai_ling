@@ -1108,6 +1108,7 @@ void AiWidget::Ai_postAsync(const QString &model, const QString &msg, int timeou
     QJsonObject obj;
     obj["model"] = model;
     appendPendingMessageToContext(obj, parseImageTagsAndDownload(msg)); //下载
+    migrateImagesToKgCdn(obj);                                          //转存图床
     convertContextImagesToBase64(obj);
 
     if (timeoutMs <= 0) timeoutMs = 30000;
@@ -1703,6 +1704,11 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
     // 新消息本来就不带 b64 了（image_url 用消息标签里的 http 链接，见 appendPendingMessageToContext），
     // 这一步只是把旧数据洗干净，别让 b64 继续躺在 aidb 里。
     sanitizeB64ImagesInContext(baseContext);
+
+    // 把上下文里的图片转存一份到 KG 图床（腾讯 COS），image_url 换图床 CDN 链接。
+    // QQ 多媒体链接带时效 rkey，模型服务端拉取会 400（Failed to download image）；
+    // 图床链接长期有效，且落库的就是它（新消息的 QQ 链接、历史遗留链接一起换）。
+    migrateImagesToKgCdn(baseContext);
 
     // ⚠ b64 转换挪到「落库之后」（见下面）—— 以前（含 2026-12-13 那次调整）在落库前转，
     //   结果 aidb 里存的是 data:image/...;base64，数据库被撑爆。落库那份必须是干净的。

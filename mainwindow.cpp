@@ -87,12 +87,12 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.1.275"
-#define APP_BUILD_NUMBER 275
+#define APP_VERSION_STR "v1.7.1.276"
+#define APP_BUILD_NUMBER 276
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.1.275  (2026-12-18)
+## v1.7.1.276  (2026-12-18)
 - 优化 早期智能体建议按钮 改为新版自动建议按钮
 - 增加 #sp:#aaa|||bbb|||ccc#sp:# 标签
 - 优化 下拉选择框图标
@@ -103,6 +103,7 @@ QString Homev=R"(
 - 优化 agent图片太大问题
 - 优化 ai对话 去除b64
 - 增加 账号对 插件快速启用
+- 优化 ai对话图片处理
 
 ## v1.6.9.265  (2026-12-16)
 Agent

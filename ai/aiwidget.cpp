@@ -3261,6 +3261,313 @@ void AiWidget::trimToolResponses(QJsonObject &context, int maxToolMessages, int 
     //qDebug() << "[trimToolResponses] 共" << totalTools << "条 tool 消息，保留最近"
     //         << maxToolMessages << "条完整，其余截断至" << truncateLimit << "字节";
 }
+// ── KG 图床（腾讯 COS）转存 ─────────────────────────────────────────────
+// 用户发的图：本地缓存里已经有一份（tmp/image/<md5>.png），再转存一份到
+// https://commpic.kg.qq.com（腾讯 COS），上下文 image_url 改用这个 CDN 链接。
+// 为什么：QQ 多媒体链接带时效 rkey，模型服务端拉取会直接 400（Failed to download image）；
+// 转存后的 CDN 链接长期有效，而且数据库里存的也是它（不再存 b64）。
+//
+// 流程（对照桌面 kg.php：preupload → PUT → postupload）：
+//   1. POST https://tj.y.qq.com/matrix/transmit  route=/api/kg/qnu/web/preupload
+//      → stParam.vHost / sFileName / sFileID / sAuth
+//   2. PUT  https://<vHost><sFileName>  Authorization: sAuth
+//   3. POST 同上 route=/api/kg/qnu/web/postupload（确认上传；PHP 里也不检查它的结果）
+//   4. 返回 CDN 链接 https://commpic.kg.qq.com<sFileName>（优先用 postupload 返回的 stCommRsp.sUrl）
+//
+// ⚠ 域名/区域固定用 preupload 返回的 vHost（commonpic-...cos.ap-shanghai.myqcloud.com）+ sAuth：
+//   · 改广州域名实测 404 NoSuchBucket（COS 桶是区域性的，这个桶只建在上海）；
+//   · 内网域名 cos-internal.ap-shanghai.tencentcos.cn 只在腾讯云内网 DNS 里有解析，公网机器拉不起来；
+//     用户确认不走内网，直接公网 PUT（签名 sAuth 含 content-length;host，不要动 Host）。
+// ⚠ 同一张图按内容 MD5 在进程内只传一次；连续失败 3 次熔断 10 分钟，避免图床抽风时每条
+//   消息都白等三轮 HTTP（本函数在消息处理线程同步跑）。
+namespace {
+
+struct KgCdnShared {
+    QMutex lock;
+    QHash<QString, QString> cache;   // 图片内容 MD5 → 图床 CDN 链接
+    int failCount = 0;
+    qint64 failAtMs = 0;
+};
+
+KgCdnShared &kgCdnState()
+{
+    static KgCdnShared s;
+    return s;
+}
+
+// 把 JSON 字符串里再嵌套的 JSON 解出来（transmit 的响应是 {"data":"{...}"} 这种嵌套串）
+QJsonValue kgDeepParse(const QJsonValue &v)
+{
+    if (v.isString()) {
+        const QString str = v.toString().trimmed();
+        if (str.startsWith(QLatin1Char('{')) || str.startsWith(QLatin1Char('['))) {
+            QJsonParseError pe;
+            const QJsonDocument d = QJsonDocument::fromJson(str.toUtf8(), &pe);
+            if (pe.error == QJsonParseError::NoError) {
+                if (d.isObject()) return kgDeepParse(QJsonValue(d.object()));
+                if (d.isArray())  return kgDeepParse(QJsonValue(d.array()));
+            }
+        }
+        return v;
+    }
+    if (v.isObject()) {
+        QJsonObject o = v.toObject();
+        if (o.contains(QStringLiteral("data")))
+            o["data"] = kgDeepParse(o.value(QStringLiteral("data")));
+        return o;
+    }
+    return v;
+}
+
+QString kgFirstString(const QJsonValue &v)
+{
+    if (v.isArray()) {
+        const QJsonArray a = v.toArray();
+        return a.isEmpty() ? QString() : a.first().toString();
+    }
+    return v.toString();
+}
+
+// 发一次 /matrix/transmit，返回解析后的 data 对象（preupload 里就是带 stParam 的那层）
+QJsonObject kgTransmit(const QString &route, const QJsonObject &bodyRaw, int timeoutMs, QString *error)
+{
+    static const QString ua = QStringLiteral(
+        "Mozilla/5.0 (Linux; Android 15; PGKM10 Build/AP3A.240617.008; wv) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Version/4.0 Chrome/109.0.5414.86 MQQBrowser/6.2 TBS/047601 "
+        "Mobile Safari/537.36 QQJSSDK/1.3 /ANDROIDQQMUSIC/20050008 QQMusic/20.5.0.8 H5/1 "
+        "NetType/WIFI Mskin/white isNorch/1 statusBar/93 topBar/208 topBarShrink/139 Pixel/1080 "
+        "Mcolor/3ce68eff  Bcolor/0  skinid[902] skin_css/skin2_1_902 navigationBar/41 channel/60009 "
+        "teenMode/0 ReleasedForAndroid[0] isWebviewPreload/1 NewDeviceLevel/20 DeviceLevel/50 "
+        "DeviceScore/616.14 H5TestFPS/0 model130200/1 coldStartToWebInit/162 isTbsPreloadFinish/1 "
+        "isFirstLoaded/1 isWebCoreSwitchHit/0 TraceId/ct11.u6685867747.t1787430207207");
+
+    QJsonObject hData;
+    hData["method"] = "POST";
+    hData["route"] = "l5://192002625:188959";
+    hData["url"] = route;
+    QJsonObject meta;
+    meta["hData"] = hData;
+    QJsonObject payload;
+    payload["transmitType"] = 2;
+    payload["Meta"] = meta;
+    payload["body_raw"] = bodyRaw;
+    payload["tpp_flag"] = false;
+
+    QHash<QString, QString> headers;
+    headers["Content-Type"] = "application/json";
+    headers["User-Agent"] = ua;
+    headers["x-session-id"] = "WXR9dbm8AqJTy_Sox93aZ_vMcBU1TXQ9eR3h_d0BvB4=";
+    headers["origin"] = "https://i2.y.qq.com";
+    headers["x-requested-with"] = "com.tencent.qqmusic";
+    headers["sec-fetch-site"] = "same-site";
+    headers["sec-fetch-mode"] = "cors";
+    headers["sec-fetch-dest"] = "empty";
+    headers["referer"] = "https://i2.y.qq.com/";
+    headers["accept-language"] = "zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7";
+
+    QString resp;
+    try {
+        resp = NetManager::instance()->post(QStringLiteral("https://tj.y.qq.com/matrix/transmit"),
+                                            QJsonDocument(payload).toJson(QJsonDocument::Compact),
+                                            headers, timeoutMs).get();
+    } catch (const std::exception &e) {
+        if (error) *error = QString::fromUtf8(e.what());
+        return QJsonObject();
+    } catch (...) {
+        if (error) *error = QStringLiteral("network error");
+        return QJsonObject();
+    }
+
+    QJsonParseError pe;
+    const QJsonDocument doc = QJsonDocument::fromJson(resp.toUtf8(), &pe);
+    if (pe.error != QJsonParseError::NoError || !doc.isObject()) {
+        if (error) *error = QStringLiteral("bad json: ") + resp.left(120);
+        return QJsonObject();
+    }
+    QJsonObject obj = kgDeepParse(doc.object().value(QStringLiteral("data"))).toObject();
+    if (obj.contains(QStringLiteral("data")))
+        obj = kgDeepParse(obj.value(QStringLiteral("data"))).toObject();
+    if (obj.isEmpty() && error)
+        *error = QStringLiteral("empty transmit data: ") + resp.left(160);
+    return obj;
+}
+
+QString kgGuessMime(const QByteArray &d)
+{
+    if (d.startsWith("\x89PNG\r\n\x1a\n")) return QStringLiteral("image/png");
+    if (d.startsWith("\xFF\xD8\xFF"))      return QStringLiteral("image/jpeg");
+    if (d.startsWith("GIF87a") || d.startsWith("GIF89a")) return QStringLiteral("image/gif");
+    if (d.size() > 12 && d.startsWith("RIFF") && d.mid(8, 4) == "WEBP") return QStringLiteral("image/webp");
+    if (d.startsWith("BM"))                return QStringLiteral("image/bmp");
+    return QStringLiteral("image/png");
+}
+
+// 转存本地图片到 KG 图床，成功返回 CDN 链接；失败返回空串。
+QString uploadImageToKgCdn(const QString &localPath, QString *error = nullptr)
+{
+    QFile file(localPath);
+    if (!file.open(QIODevice::ReadOnly)) {
+        if (error) *error = QStringLiteral("open failed: ") + localPath;
+        return QString();
+    }
+    const QByteArray bytes = file.readAll();
+    file.close();
+    if (bytes.isEmpty()) {
+        if (error) *error = QStringLiteral("empty file");
+        return QString();
+    }
+
+    const QString md5 = QString::fromLatin1(
+        QCryptographicHash::hash(bytes, QCryptographicHash::Md5).toHex());
+    KgCdnShared &st = kgCdnState();
+    {
+        QMutexLocker lk(&st.lock);
+        const auto it = st.cache.constFind(md5);
+        if (it != st.cache.constEnd())
+            return it.value();
+        if (st.failCount >= 3) {
+            if (QDateTime::currentMSecsSinceEpoch() - st.failAtMs < 10LL * 60 * 1000) {
+                if (error) *error = QStringLiteral("kg cdn backoff");
+                return QString();
+            }
+            st.failCount = 0;   // 过了 10 分钟重新给机会
+        }
+    }
+
+    auto fail = [&st, error](const QString &why) -> QString {
+        {
+            QMutexLocker lk(&st.lock);
+            ++st.failCount;
+            st.failAtMs = QDateTime::currentMSecsSinceEpoch();
+        }
+        if (error) *error = why;
+        return QString();
+    };
+
+    QJsonObject commObj; commObj["uUID"] = 10000;
+    QJsonObject bizObj;  bizObj["uBizID"] = 2164;
+
+    // 1) preupload 拿上传地址与签名
+    QJsonObject fileObj;
+    fileObj["uFileType"] = 0;
+    fileObj["uFileSize"] = bytes.size();
+    fileObj["sMethod"] = "PUT";
+    fileObj["sFileId"] = "";
+    QJsonObject raw;
+    raw["stComm"] = commObj;
+    raw["stBiz"] = bizObj;
+    raw["stFile"] = fileObj;
+
+    QString err;
+    const QJsonObject mid = kgTransmit(QStringLiteral("/api/kg/qnu/web/preupload"), raw, 10000, &err);
+    if (mid.isEmpty())
+        return fail(QStringLiteral("preupload: ") + err);
+
+    const QJsonObject stParam = mid.value(QStringLiteral("stParam")).toObject();
+    const QString sFileName = stParam.value(QStringLiteral("sFileName")).toString();
+    const QString sFileID = stParam.value(QStringLiteral("sFileID")).toString();
+    const QString sAuth = stParam.value(QStringLiteral("sAuth")).toString();
+    const QString pubHost = kgFirstString(stParam.value(QStringLiteral("vHost")));
+    if (sFileName.isEmpty() || sFileID.isEmpty() || pubHost.isEmpty() || sAuth.isEmpty())
+        return fail(QStringLiteral("preupload missing fields: ")
+                    + QString::fromUtf8(QJsonDocument(mid).toJson(QJsonDocument::Compact).left(160)));
+
+    // 2) PUT 上传到 COS（固定公网 vHost，Host 头由 URL 自动带）
+    const QString mime = kgGuessMime(bytes);
+    bool putOk = false;
+    {
+        const QString url = QStringLiteral("https://") + pubHost + sFileName;
+        QHash<QString, QString> ph;
+        ph["Authorization"] = sAuth;
+        ph["Content-Type"] = mime;
+        ph["Accept"] = "application/json, text/plain, */*";
+        ph["Origin"] = "https://i2.y.qq.com";
+        ph["Referer"] = "https://i2.y.qq.com/";
+        try {
+            NetManager::instance()->put(url, bytes, ph, 30000).get();
+            putOk = true;
+        } catch (...) {
+            putOk = false;
+        }
+    }
+    if (!putOk)
+        return fail(QStringLiteral("PUT failed"));
+
+    // 3) postupload 确认（失败不拦，照 PHP 返回链接）
+    QJsonObject pFile;
+    pFile["uFileType"] = 0;
+    pFile["uFileSize"] = bytes.size();
+    pFile["sMethod"] = "PUT";
+    pFile["sFileId"] = sFileID;
+    QJsonObject pRaw;
+    pRaw["stComm"] = commObj;
+    pRaw["stBiz"] = bizObj;
+    pRaw["stFile"] = pFile;
+    const QJsonObject pobj = kgTransmit(QStringLiteral("/api/kg/qnu/web/postupload"), pRaw, 8000, nullptr);
+
+    QString cdnUrl = pobj.value(QStringLiteral("stCommRsp")).toObject()
+                         .value(QStringLiteral("sUrl")).toString();
+    if (cdnUrl.isEmpty())
+        cdnUrl = QStringLiteral("https://commpic.kg.qq.com") + sFileName;
+
+    {
+        QMutexLocker lk(&st.lock);
+        st.failCount = 0;
+        st.cache.insert(md5, cdnUrl);
+    }
+    return cdnUrl;
+}
+
+} // namespace
+
+void AiWidget::migrateImagesToKgCdn(QJsonObject &context)
+{
+    if (!context.contains("messages") || !context["messages"].isArray())
+        return;
+    QJsonArray messages = context["messages"].toArray();
+    for (int i = 0; i < messages.size(); ++i) {
+        QJsonObject msg = messages[i].toObject();
+        if (!msg.contains("content") || !msg["content"].isArray())
+            continue;
+        QJsonArray content = msg["content"].toArray();
+        bool changed = false;
+        for (int j = 0; j < content.size(); ++j) {
+            QJsonObject item = content[j].toObject();
+            if (item["type"].toString() != QLatin1String("image_url") ||
+                !item.contains("image_url") || !item["image_url"].isObject())
+                continue;
+            QJsonObject imageUrlObj = item["image_url"].toObject();
+            const QString url = imageUrlObj["url"].toString();
+            if (url.isEmpty() || url.startsWith(QLatin1String("data:")))
+                continue;   // b64 归 sanitizeB64ImagesInContext 先落盘，这里不处理
+            if (url.contains(QLatin1String("commpic.kg.qq.com")))
+                continue;   // 已经是 KG 图床链接
+
+            // 本地文件来源：本地路径直接用；http 链接（QQ 图）按 parseImageTagsAndDownload
+            // 的命名规则找本地缓存 tmp/image/<md5(url)>.png。
+            const bool isHttp = url.startsWith(QLatin1String("http://"), Qt::CaseInsensitive)
+                             || url.startsWith(QLatin1String("https://"), Qt::CaseInsensitive);
+            const QString localPath = isHttp
+                ? (QStringLiteral("tmp/image/") + generateHash(url) + QStringLiteral(".png"))
+                : url;
+            if (!QFile::exists(localPath))
+                continue;   // 本地没缓存（过期/老图）→ 保留原样
+            const QString cdnUrl = uploadImageToKgCdn(localPath);
+            if (cdnUrl.isEmpty())
+                continue;   // 上传失败 → 保留原样（本地路径会由 convertContextImagesToBase64 兜底）
+            imageUrlObj["url"] = cdnUrl;
+            item["image_url"] = imageUrlObj;
+            content[j] = item;
+            changed = true;
+        }
+        if (changed) {
+            msg["content"] = content;
+            messages[i] = msg;
+        }
+    }
+    context["messages"] = messages;
+}
+
 void AiWidget::convertContextImagesToBase64(QJsonObject &context)
 {
     if (!context.contains("messages") || !context["messages"].isArray())
@@ -4023,6 +4330,7 @@ QString AiWidget::Ai_post(const QString &model,const QString &msg,int timeoutMs)
     QJsonObject obj;
     obj["model"]=model;
     appendPendingMessageToContext(obj, parseImageTagsAndDownload(msg)); //下载
+    migrateImagesToKgCdn(obj);                                          //转存图床
     convertContextImagesToBase64(obj);
 
     if(timeoutMs<=0) timeoutMs=30000;

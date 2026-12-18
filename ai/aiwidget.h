@@ -260,6 +260,9 @@ private:
 
     void trimContextImages(QJsonObject &context, int maxImageMessages = 3);
     void convertContextImagesToBase64(QJsonObject &context);
+    // 把上下文里的图片转存到 KG 图床（腾讯 COS），image_url.url 换成图床 CDN 链接。
+    // 已转存的跳过；QQ 链接按本地缓存文件转存；找不到本地文件/上传失败保留原样。
+    void migrateImagesToKgCdn(QJsonObject &context);
 
 
     // --- UI 控件指针 ---
