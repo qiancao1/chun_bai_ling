@@ -84,13 +84,14 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.6.9.265"
-#define APP_BUILD_NUMBER 265
+#define APP_VERSION_STR "v1.6.9.268"
+#define APP_BUILD_NUMBER 268
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.0.268  (2026-12-16)
-- 优化 一些已知问题
+## v1.7.0.268  (2026-12-18)
+- 优化 QQ转发agent 支持文件了
+- 优化 agent图片太大问题
 
 ## v1.6.9.265  (2026-12-16)
 Agent

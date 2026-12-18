@@ -3,10 +3,10 @@
 #define FORBIDDENWORDPAGE_H
 
 #include <QWidget>
-#include <QTableWidget>
 #include <QPushButton>
 #include <QTextEdit>
 #include <QLabel>
+#include <QTimer>
 #include <QVector>
 #include <QQueue>
 #include <QHash>
@@ -104,16 +104,16 @@ public:
     void webuiReload() { loadFromDefaultFile(); }
 
 private slots:
-    void onAddRow();
-    void onDeleteRow();
     void onSave();           // 导出到用户指定文件
     void onBatchImport();
-    void onTableDataChanged();
+    void onWordsTextChanged();   // 文本框内容变化（一行一个词）
     void onTestFilter();
 
 private:
     void setupUI();
-    void refreshTable();
+    void refreshWordsEdit();                     // 把词表刷进文本框
+    void updateCountLabel();
+    void flushPendingWords();                    // 立刻重建自动机 + 落盘（测试/导入前调用）
     void buildAutomaton();                       // 重建AC自动机
     QVector<QPair<int,int>> getMatchIntervals(const QString &text) const;
     void saveToDefaultFile();                    // 自动保存到默认路径
@@ -121,14 +121,13 @@ private:
 
     static QString defaultFilePath();
 
-    static constexpr int COLUMN_COUNT = 8;
-    QTableWidget *m_tableWidget;
-    QPushButton *m_addBtn;
-    QPushButton *m_deleteBtn;
+    QTextEdit *m_wordsEdit;
+    QLabel *m_countLabel;
     QPushButton *m_saveBtn;
     QPushButton *m_importBtn;
     QTextEdit *m_testInputEdit;
     QLabel *m_testResultLabel;
+    QTimer *m_saveTimer;
 
     QStringList m_forbiddenWords;
     ForbiddenWordAhoCorasick *m_ac;

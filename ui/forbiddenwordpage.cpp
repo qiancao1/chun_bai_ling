@@ -25,7 +25,7 @@ void ForbiddenWordPage::loadFromDefaultFile() {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) {
 
-        refreshTable();
+        refreshWordsEdit();
         buildAutomaton();
         saveToDefaultFile();   // 保存示例到文件
         return;
@@ -47,7 +47,7 @@ void ForbiddenWordPage::loadFromDefaultFile() {
         m_forbiddenWords = words;
     m_forbiddenWords.removeDuplicates();   // Qt 内置方法，原地去重
 
-    refreshTable();
+    refreshWordsEdit();
     buildAutomaton();
 
     // 读进来的是老 GBK 词库 → 顺手转存成 UTF-8，之后 WebUI / 别的工具直接读都不会乱码
@@ -88,147 +88,96 @@ ForbiddenWordPage::~ForbiddenWordPage() {
 }
 
 void ForbiddenWordPage::setupUI() {
-    m_tableWidget = new QTableWidget(this);
-    m_tableWidget->setColumnCount(COLUMN_COUNT);
-    QStringList headers;
-    for (int i = 0; i < COLUMN_COUNT; ++i)
-        headers << QString("违禁词%1").arg(i+1);
-    m_tableWidget->setHorizontalHeaderLabels(headers);
-    m_tableWidget->horizontalHeader()->setStretchLastSection(true);
-    m_tableWidget->setEditTriggers(QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
-    m_tableWidget->setSelectionBehavior(QAbstractItemView::SelectItems);
+    // ---------- 左：违禁词文本框（纯文本，一行一个词） ----------
+    QGroupBox *wordsGroup = new QGroupBox("违禁词（一行一个）", this);
+    m_wordsEdit = new QTextEdit(wordsGroup);
+    m_wordsEdit->setPlaceholderText("每行输入一个违禁词");
 
-    m_addBtn = new QPushButton("添加行", this);
-    m_deleteBtn = new QPushButton("删除行", this);
-    m_saveBtn = new QPushButton("导出到文件", this);
-    m_importBtn = new QPushButton("批量导入", this);
+    m_saveBtn = new QPushButton("导出到文件", wordsGroup);
+    m_importBtn = new QPushButton("批量导入", wordsGroup);
+    m_countLabel = new QLabel(wordsGroup);
 
     QHBoxLayout *btnLayout = new QHBoxLayout;
-    btnLayout->addWidget(m_addBtn);
-    btnLayout->addWidget(m_deleteBtn);
     btnLayout->addWidget(m_saveBtn);
     btnLayout->addWidget(m_importBtn);
     btnLayout->addStretch();
+    btnLayout->addWidget(m_countLabel);
 
+    QVBoxLayout *wordsLayout = new QVBoxLayout(wordsGroup);
+    wordsLayout->addWidget(m_wordsEdit, 1);
+    wordsLayout->addLayout(btnLayout);
+
+    // ---------- 右：过滤测试 ----------
     QGroupBox *testGroup = new QGroupBox("过滤测试", this);
     QLabel *inputLabel = new QLabel("输入文本:", testGroup);
     m_testInputEdit = new QTextEdit(testGroup);
-    m_testInputEdit->setMaximumHeight(100);
     QPushButton *testBtn = new QPushButton("过滤", testGroup);
     QLabel *resultLabel = new QLabel("过滤结果:", testGroup);
     m_testResultLabel = new QLabel(testGroup);
     m_testResultLabel->setWordWrap(true);
+    m_testResultLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     m_testResultLabel->setFrameStyle(QFrame::Box | QFrame::Sunken);
+    m_testResultLabel->setAlignment(Qt::AlignTop | Qt::AlignLeft);
     QVBoxLayout *testLayout = new QVBoxLayout(testGroup);
     testLayout->addWidget(inputLabel);
-    testLayout->addWidget(m_testInputEdit);
+    testLayout->addWidget(m_testInputEdit, 1);
     testLayout->addWidget(testBtn);
     testLayout->addWidget(resultLabel);
-    testLayout->addWidget(m_testResultLabel);
+    testLayout->addWidget(m_testResultLabel, 1);
 
-    QVBoxLayout *mainLayout = new QVBoxLayout(this);
-    mainLayout->addWidget(m_tableWidget);
-    mainLayout->addLayout(btnLayout);
-    mainLayout->addWidget(testGroup);
+    // ---------- 左右布局 ----------
+    QHBoxLayout *mainLayout = new QHBoxLayout(this);
+    mainLayout->addWidget(wordsGroup, 1);
+    mainLayout->addWidget(testGroup, 1);
 
-    connect(m_addBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onAddRow);
-    connect(m_deleteBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onDeleteRow);
+    // 输入停顿后再重建自动机并落盘，避免每敲一个字都重建 AC
+    m_saveTimer = new QTimer(this);
+    m_saveTimer->setSingleShot(true);
+    m_saveTimer->setInterval(400);
+    connect(m_saveTimer, &QTimer::timeout, this, &ForbiddenWordPage::flushPendingWords);
+
     connect(m_saveBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onSave);
     connect(m_importBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onBatchImport);
     connect(testBtn, &QPushButton::clicked, this, &ForbiddenWordPage::onTestFilter);
-    connect(m_tableWidget, &QTableWidget::cellChanged, this, &ForbiddenWordPage::onTableDataChanged);
+    connect(m_wordsEdit, &QTextEdit::textChanged, this, &ForbiddenWordPage::onWordsTextChanged);
 }
 
-void ForbiddenWordPage::refreshTable() {
-    if (m_updating) return;
+void ForbiddenWordPage::refreshWordsEdit() {
     m_updating = true;
-    m_tableWidget->blockSignals(true);
-
-    int wordCount = m_forbiddenWords.size();
-    int rowCount = (wordCount + COLUMN_COUNT - 1) / COLUMN_COUNT;
-    if (rowCount == 0) rowCount = 1;
-    m_tableWidget->setRowCount(rowCount);
-
-    for (int row = 0; row < rowCount; ++row) {
-        for (int col = 0; col < COLUMN_COUNT; ++col) {
-            int idx = row * COLUMN_COUNT + col;
-            QString text = (idx < wordCount) ? m_forbiddenWords[idx] : QString();
-            QTableWidgetItem *item = m_tableWidget->item(row, col);
-            if (!item) {
-                item = new QTableWidgetItem(text);
-                m_tableWidget->setItem(row, col, item);
-            } else {
-                item->setText(text);
-            }
-        }
-    }
-
-    m_tableWidget->blockSignals(false);
+    m_wordsEdit->blockSignals(true);
+    m_wordsEdit->setPlainText(m_forbiddenWords.join(QLatin1Char('\n')));
+    m_wordsEdit->blockSignals(false);
     m_updating = false;
+    updateCountLabel();
 }
 
-void ForbiddenWordPage::onTableDataChanged() {
+void ForbiddenWordPage::updateCountLabel() {
+    if (m_countLabel)
+        m_countLabel->setText(QString("共 %1 个").arg(m_forbiddenWords.size()));
+}
+
+void ForbiddenWordPage::flushPendingWords() {
+    if (m_saveTimer && m_saveTimer->isActive())
+        m_saveTimer->stop();
+    buildAutomaton();
+    saveToDefaultFile();
+}
+
+void ForbiddenWordPage::onWordsTextChanged() {
     if (m_updating) return;
     QStringList newList;
-    int rows = m_tableWidget->rowCount();
-    for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < COLUMN_COUNT; ++c) {
-            QTableWidgetItem *item = m_tableWidget->item(r, c);
-            if (item && !item->text().trimmed().isEmpty()) {
-                newList.append(item->text().trimmed());
-            }
-        }
+    const QStringList lines = m_wordsEdit->toPlainText().split(QLatin1Char('\n'));
+    for (const QString &rawLine : lines) {
+        const QString line = rawLine.trimmed();   // 顺带去掉 \r
+        if (!line.isEmpty())
+            newList << line;
     }
-    // 手动比较，避免 QList::operator !=
-    if (newList.size() != m_forbiddenWords.size()) {
-        m_forbiddenWords = newList;
-        buildAutomaton();
-        saveToDefaultFile();
-    } else {
-        bool same = true;
-        for (int i = 0; i < newList.size(); ++i) {
-            if (newList[i] != m_forbiddenWords[i]) {
-                same = false;
-                break;
-            }
-        }
-        if (!same) {
-            m_forbiddenWords = newList;
-            buildAutomaton();
-            saveToDefaultFile();
-        }
-    }
-}
+    newList.removeDuplicates();
+    if (newList == m_forbiddenWords) return;
 
-void ForbiddenWordPage::onAddRow() {
-    for (int i = 0; i < COLUMN_COUNT; ++i)
-        m_forbiddenWords.append(QString());
-    refreshTable();
-    buildAutomaton();
-    saveToDefaultFile();
-    int newRow = m_tableWidget->rowCount() - 1;
-    if (newRow >= 0) m_tableWidget->scrollToBottom();
-}
-
-void ForbiddenWordPage::onDeleteRow() {
-    int row = m_tableWidget->currentRow();
-    if (row < 0) {
-        QMessageBox::information(this, "提示", "请先选中要删除的行");
-        return;
-    }
-    int startIdx = row * COLUMN_COUNT;
-    int endIdx = startIdx + COLUMN_COUNT;
-    if (startIdx >= m_forbiddenWords.size()) {
-        QMessageBox::warning(this, "警告", "所选行没有有效内容");
-        return;
-    }
-    for (int i = endIdx - 1; i >= startIdx; --i) {
-        if (i < m_forbiddenWords.size())
-            m_forbiddenWords.removeAt(i);
-    }
-    refreshTable();
-    buildAutomaton();
-    saveToDefaultFile();
+    m_forbiddenWords = newList;
+    updateCountLabel();
+    m_saveTimer->start();   // 稍后重建自动机 + 保存
 }
 
 void ForbiddenWordPage::onSave() {
@@ -263,6 +212,13 @@ void ForbiddenWordPage::onBatchImport() {
     QString fileName = QFileDialog::getOpenFileName(this, "导入违禁词列表", "",
                                                     "文本文件 (*.txt)");
     if (fileName.isEmpty()) return;
+
+    // 先把文本框里还没落盘的改动同步掉，避免后续 append 被定时器覆盖
+    if (m_saveTimer && m_saveTimer->isActive()) {
+        m_saveTimer->stop();
+        buildAutomaton();
+        saveToDefaultFile();
+    }
 
     QFile file(fileName);
     if (!file.open(QIODevice::ReadOnly)) {
@@ -315,7 +271,7 @@ void ForbiddenWordPage::onBatchImport() {
 
     // ========== 第四步：追加过滤后的新词并更新 ==========
     m_forbiddenWords.append(filteredWords);
-    refreshTable();
+    refreshWordsEdit();
     buildAutomaton();
     saveToDefaultFile();
 
@@ -328,6 +284,9 @@ void ForbiddenWordPage::onBatchImport() {
 }
 
 void ForbiddenWordPage::onTestFilter() {
+    // 输入框里刚改的词还没重建自动机时先补上（否则老自动机 + 新词表索引对不上）
+    if (m_saveTimer && m_saveTimer->isActive())
+        flushPendingWords();
     QString input = m_testInputEdit->toPlainText();
     QString filtered = filterText(input);
     m_testResultLabel->setText(filtered);
