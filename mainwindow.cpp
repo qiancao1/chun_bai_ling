@@ -80,20 +80,25 @@
 #include <QApplication>     // qApp->installEventFilter / setOverrideCursor
 #include <QPushButton>
 #include <QTextBrowser>     // ⚠ 不能用 QTextEdit：本 TU 里被 #define 成 PlaceholderTextEdit
+#include <QTextBlockFormat> // 标签说明正文行距
+#include <QTextCursor>
+#include <QDesktopServices> // 「标签说明」里打开 data/tags_help.md
 #include <QScreen>
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.0.269"
-#define APP_BUILD_NUMBER 269
+#define APP_VERSION_STR "v1.7.1.275"
+#define APP_BUILD_NUMBER 275
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.10.270  (2026-12-18)
+## v1.7.1.275  (2026-12-18)
 - 优化 早期智能体建议按钮 改为新版自动建议按钮
-
-
-## v1.7.0.269  (2026-12-18)
+- 增加 #sp:#aaa|||bbb|||ccc#sp:# 标签
+- 优化 下拉选择框图标
+- 优化 ai插件 上下文删除方式 导致缓存率 异常问题
+- 优化 无模型 无接口时 添加接口 不显示问题
+- 增加 标签说明 窗口
 - 优化 QQ转发agent 支持文件了
 - 优化 agent图片太大问题
 - 优化 ai对话 去除b64
@@ -789,6 +794,275 @@ void showClickableLicenseInfo()
     msgBox.exec();
     if (msgBox.clickedButton() == licenseBtn)
         showThirdPartyLicenseDialog();
+}
+
+// ========== 标签与语法说明（标题栏「标签说明」） ==========
+// 正文放程序目录 data/tags_help.md（Markdown）：首次打开自动写出内置初稿，之后用户可以直接改 md
+// 补新标签、重开弹窗即生效，不用重新编译。文件被删掉会重新生成初稿。
+static QString tagHelpFilePath()
+{
+    return QCoreApplication::applicationDirPath() + QStringLiteral("/data/tags_help.md");
+}
+
+static QString defaultTagHelpMarkdown()
+{
+    return QString::fromUtf8(R"HELP(# 标签与语法说明
+
+适用：插件回复、AI 回复、菜单 / 关键词问答、定时与订阅消息、群管「默认按钮」等所有发给 QQ 的正文。
+标签都由框架在**发送前**解析并从正文中摘掉，不会出现在消息里；格式写错不会报错，只会原样当普通文字发出去。
+
+## 一、按钮：#b:#...#b:#
+
+把按钮 JSON 写在 `#b:#` 和 `#b:#` 之间，支持整段 keyboard：
+
+- `{"keyboard":{"content":{"rows":[{"buttons":[ ... ]}]}}}`
+- `{"content":{"rows":[ ... ]}}`
+- `{"rows":[ ... ]}`
+- `[{"buttons":[ ... ]}]`（数组 = 多行）
+
+不想手写 JSON 时可以用简化写法（一行 = 一排按钮，每个 `[...]` = 一个按钮，9 个字段用英文逗号分隔，不用全写）：
+
+`#b:#[显示文字,点击后发送的内容,类型,enter,reply,style,弹窗内容,确认文字,取消文字]#b:#`
+
+- 类型：留空 = 2（点击后把「发送内容」发回来）；0 跳转链接；1 回调
+- enter：填 1 = 点一下立即发送；reply：填 1 = 点击时引用原消息
+- style：按钮样式 0~4，留空 = 1；填 9999 = 小号字
+- 最后三个：填了就先弹确认框（弹窗内容 / 确认文字 / 取消文字）
+
+示例：`#b:#[签到,签到,2,1]#b:#`
+
+注意：
+
+- 只有 Markdown 消息（msg_type=2）能真正挂上按钮；纯文本通道带不了键盘。
+- 一条消息只认第一段 `#b:#...#b:#`。
+- 同时命中「按钮规则」时以规则里配的按钮为准；都没带时用群管「默认按钮」兜底。
+
+## 二、建议回复：#sp:#...#sp:#
+
+写法：`#sp:#建议一|||建议二|||建议三#sp:#`
+
+- 用三个竖线 `|||` 分隔，最多 3 条，超出丢弃
+- 也支持 JSON 数组：`#sp:#["建议一","建议二"]#sp:#` 或 `[{"text":"建议一"}]`
+- 写了它就覆盖「按钮规则」自动挑的候选词
+
+## 三、图片
+
+- 新写法：`![说明](本地路径或http链接)`
+- 指定尺寸：`![#宽px #高px](路径)`，高度写 `0px` = 自适应；不写尺寸时自动补 1000 宽自适应
+- 旧写法仍然支持：`[image,path=路径]`、`[image,url=链接,x=宽,y=高]`
+
+## 四、语音 / 视频 / 文件
+
+- 语音：`[audio,path=路径]`
+- 视频：`[video,path=路径]`
+- 文件：`[file,path=路径]`
+
+路径可以是本地路径，也可以是插件上传拿到的 file_info（或 `plugin:名字` 走缓存）。
+
+## 五、蓝字 / 链接 / 引用
+
+- `[显示文字](点击后发送的内容)`：在 QQ 里显示成可点蓝字，点一下就把括号里的内容发出去；括号留空则发送「显示文字」本身，例如 `[开始游戏]()`
+- `[显示文字](https://...)`：网页链接
+- `[ref,msg_idx=消息ID]`：引用指定消息（标签会被删掉；只剩引用没有正文时平台会报错，记得带正文）
+
+## 六、请求接口：[get url=...] / [post url=...]
+
+- `[get url=接口地址]` 或 `[post url=接口地址 #data#{"a":1}#data#]`：先把这段发请求
+- 不写字段：整个标签被替换成接口返回的原文
+- 后面跟字段路径（空格分隔，如 `data.temp data.city`）：标签被删除，取到的值按顺序替换正文里的 `%1`、`%2` …
+- 例：`温度：[get url=https://api.example.com/weather data.temp]`
+- POST 的请求体用 `#data#...#data#` 包住（或写 `data=...`，不含空格）
+
+## 七、发送方式前缀（写在正文最开头）
+
+- `#^` 开头：这条强制按普通文本发送
+- `#$` 开头：这条强制按 Markdown 发送
+- 前缀会被自动摘掉，不会发给对方；不写就按账号当前设置
+
+## 八、整条 Markdown 报文（高级）：#mb:#...#mb:#
+
+`#mb:#` 里放整段 Markdown 消息对象 JSON，框架会把它原样作为消息的 `markdown` 字段发出。
+一般用不到，普通发 Markdown 请直接写正文或用 `#$` 前缀。
+
+## 九、定时 / 订阅回复里的 #python
+
+定时任务、订阅的回复内容第一行写 `#python` 表示下面是一段 Python 代码，
+把要发送的文字赋给 `__result__`；不写 `#python` 就当普通文字原样发送。
+)HELP");
+}
+
+// 标签说明的 Markdown → 富文本 HTML：观感对齐 AI 对话正文（AppWindow::mdToHtml）——
+// 行内代码「浅橙底 + 深橙字」高亮、标题放大加粗、列表缩进、行距放松。
+// 不用 QTextBrowser::setMarkdown：它自带样式太素（code 就是一段同色等宽字，截图里一片灰）。
+static QString tagHelpInlineHtml(const QString &text)
+{
+    // 按反引号切段：奇数段是行内代码（原样高亮），偶数段才做 **粗体** / *斜体*，
+    // 这样代码里的星号不会被当格式吃掉。
+    const QStringList parts = text.split(QLatin1Char('`'));
+    QString out;
+    out.reserve(text.size() * 2 + 64);
+    for (int i = 0; i < parts.size(); ++i) {
+        if (i % 2 == 1) {
+            out += QStringLiteral(
+                "<span style=\"background-color:#F5EFE6; color:#8A5A2B; font-family:Consolas;\">"
+                "&nbsp;%1&nbsp;</span>").arg(parts.at(i).toHtmlEscaped());
+            continue;
+        }
+        QString t = parts.at(i).toHtmlEscaped();
+        static const QRegularExpression boldRe(QStringLiteral("\\*\\*([^*\\n]+)\\*\\*"));
+        static const QRegularExpression italicRe(QStringLiteral("(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)"));
+        t.replace(boldRe, QStringLiteral("<b>\\1</b>"));
+        t.replace(italicRe, QStringLiteral("<i>\\1</i>"));
+        out += t;
+    }
+    return out;
+}
+
+static QString tagHelpMarkdownToHtml(const QString &md)
+{
+    QString html = QStringLiteral(
+        "<div style=\"color:#333B44; font-family:'Microsoft YaHei UI'; font-size:13px;\">");
+    bool inUl = false;
+    bool inCode = false;
+    QString codeBuf;
+
+    const auto closeUl = [&html, &inUl]() {
+        if (inUl) { html += QStringLiteral("</ul>"); inUl = false; }
+    };
+    const auto flushCode = [&]() {
+        if (!inCode) return;
+        inCode = false;
+        if (codeBuf.isEmpty()) return;
+        // 代码块底色：QTextDocument 不吃块级 CSS 背景，用表格 bgcolor 才画得出来
+        html += QStringLiteral(
+            "<table bgcolor=\"#F7F1E8\" width=\"100%\" cellspacing=\"0\" cellpadding=\"6\" border=\"0\">"
+            "<tr><td style=\"color:#5C4632; font-family:Consolas; font-size:12px;\">%1</td></tr></table>")
+            .arg(codeBuf.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+        codeBuf.clear();
+    };
+
+    const QStringList lines = md.split(QLatin1Char('\n'));
+    for (const QString &raw : lines) {
+        const QString t = raw.trimmed();
+
+        if (t.startsWith(QStringLiteral("```"))) {
+            if (!inCode) { closeUl(); inCode = true; codeBuf.clear(); }
+            else flushCode();
+            continue;
+        }
+        if (inCode) { codeBuf += raw + QLatin1Char('\n'); continue; }
+
+        if (t.isEmpty()) { closeUl(); continue; }
+
+        if (t.startsWith(QStringLiteral("### "))) {
+            closeUl();
+            html += QStringLiteral("<p style=\"margin-top:8px; margin-bottom:3px; color:#263241;\"><b>%1</b></p>")
+                        .arg(tagHelpInlineHtml(t.mid(4)));
+        } else if (t.startsWith(QStringLiteral("## "))) {
+            closeUl();
+            html += QStringLiteral("<p style=\"margin-top:12px; margin-bottom:4px; font-size:15px; color:#263241;\"><b>%1</b></p>")
+                        .arg(tagHelpInlineHtml(t.mid(3)));
+        } else if (t.startsWith(QStringLiteral("# "))) {
+            closeUl();
+            html += QStringLiteral("<p style=\"margin-top:2px; margin-bottom:8px; font-size:18px; color:#1F2A37;\"><b>%1</b></p>")
+                        .arg(tagHelpInlineHtml(t.mid(2)));
+        } else if (t.startsWith(QStringLiteral("> "))) {
+            closeUl();
+            html += QStringLiteral("<p style=\"margin-top:2px; margin-bottom:4px; margin-left:10px; color:#6B5B4A;\">%1</p>")
+                        .arg(tagHelpInlineHtml(t.mid(2)));
+        } else if (t.startsWith(QStringLiteral("- ")) || t.startsWith(QStringLiteral("* "))) {
+            if (!inUl) { html += QStringLiteral("<ul style=\"margin-top:2px; margin-bottom:6px;\">"); inUl = true; }
+            html += QStringLiteral("<li style=\"margin-bottom:2px;\">%1</li>").arg(tagHelpInlineHtml(t.mid(2)));
+        } else {
+            closeUl();
+            html += QStringLiteral("<p style=\"margin-top:0px; margin-bottom:6px;\">%1</p>")
+                        .arg(tagHelpInlineHtml(t));
+        }
+    }
+    flushCode();
+    closeUl();
+    html += QStringLiteral("</div>");
+    return html;
+}
+
+static void showTagHelpDialog()
+{
+    const QString path = tagHelpFilePath();
+    const QDir dir = QFileInfo(path).dir();
+    if (!dir.exists()) dir.mkpath(QStringLiteral("."));
+    if (!QFileInfo::exists(path)) {
+        QFile init(path);
+        if (init.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            init.write(defaultTagHelpMarkdown().toUtf8());
+            init.close();
+        }
+    }
+
+    QString md = defaultTagHelpMarkdown();
+    {
+        QFile f(path);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QString t = QString::fromUtf8(f.readAll());
+            if (!t.trimmed().isEmpty()) md = t;
+        }
+    }
+
+    QDialog dlg;
+    dlg.setWindowTitle("标签与语法说明");
+    dlg.setModal(true);
+    // 与 AI 对话区一致的暖色底 + 卡片式正文框（颜色走 ThemeColors，跟随全局配色）
+    ThemeColors::applyTo(&dlg, QStringLiteral(
+        "QDialog { background: #F7EFE5; }"
+        "QTextBrowser { background: #FFFCF8; color: #333B44;"
+        " border: 1px solid #EEDCCA; border-radius: 8px; padding: 8px 12px;"
+        " font-family: 'Microsoft YaHei UI'; font-size: 13px; }"));
+
+    // 期望尺寸，再按屏幕可用区域收窄（与第三方组件许可弹窗一致）
+    QSize want(820, 640);
+    if (const QScreen *scr = QGuiApplication::primaryScreen()) {
+        const QSize avail = scr->availableGeometry().size();
+        want.setWidth(qMin(want.width(), qMax(480, avail.width() - 80)));
+        want.setHeight(qMin(want.height(), qMax(360, avail.height() - 100)));
+    }
+    dlg.resize(want);
+
+    QVBoxLayout *mainLayout = new QVBoxLayout(&dlg);
+
+    QTextBrowser *browser = new QTextBrowser(&dlg);
+    browser->setOpenExternalLinks(true);
+    browser->document()->setDocumentMargin(12);
+    // 不用 setMarkdown：它的默认样式太素。改走轻量 Markdown→HTML，行内代码浅橙底高亮。
+    browser->setHtml(tagHelpMarkdownToHtml(md));
+    // 行距放到 150%，长说明读起来不挤
+    {
+        QTextCursor cur(browser->document());
+        cur.select(QTextCursor::Document);
+        QTextBlockFormat bf = cur.blockFormat();
+        bf.setLineHeight(150, QTextBlockFormat::ProportionalHeight);
+        cur.mergeBlockFormat(bf);
+    }
+    mainLayout->addWidget(browser, 1);
+
+    QHBoxLayout *btnLayout = new QHBoxLayout;
+    QLabel *hint = new QLabel("正文可选中复制 · 内容来自 data/tags_help.md，改完重开即生效", &dlg);
+    // ⚠ 全局样式表里有 QFrame{background:#FFFFFF}，会连带命中 QLabel → 自己声明透明
+    hint->setStyleSheet("color:#888; background: transparent;");
+    btnLayout->addWidget(hint);
+    btnLayout->addStretch();
+
+    QPushButton *openBtn = new QPushButton("打开说明文件", &dlg);
+    QObject::connect(openBtn, &QPushButton::clicked, &dlg, [path]() {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    });
+    btnLayout->addWidget(openBtn);
+
+    QPushButton *closeBtn = new QPushButton("关闭", &dlg);
+    closeBtn->setDefault(true);
+    QObject::connect(closeBtn, &QPushButton::clicked, &dlg, &QDialog::accept);
+    btnLayout->addWidget(closeBtn);
+    mainLayout->addLayout(btnLayout);
+
+    dlg.exec();
 }
 
 MainWindow::~MainWindow()
@@ -1491,6 +1765,13 @@ void MainWindow::createTitleBar()
         checkUpdate();
     });
 
+    QPushButton *btnTagHelp = new QPushButton("标签说明");
+    btnTagHelp->setObjectName("linkBtn");
+    btnTagHelp->setCursor(Qt::PointingHandCursor);
+    connect(btnTagHelp, &QPushButton::clicked, this, [](){
+        showTagHelpDialog();
+    });
+
     QPushButton *btnLicense = new QPushButton("关于");
     btnLicense->setObjectName("linkBtn");
     btnLicense->setCursor(Qt::PointingHandCursor);
@@ -1502,6 +1783,7 @@ void MainWindow::createTitleBar()
     layout->addWidget(leftWidget);            // 新增的左侧区域
     layout->addStretch();                     // 弹性空间，将后续元素推到右侧
     layout->addWidget(checkUpdateBtn);
+    layout->addWidget(btnTagHelp);
     layout->addWidget(btnLicense);
     layout->addSpacing(10);
     layout->addWidget(botStatusWidget);       // 机器人状态区域（保持原有位置）

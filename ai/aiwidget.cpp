@@ -1423,10 +1423,10 @@ void AiWidget::onModelDelete() {
     if (!modelList.isEmpty()) {
         modelListTable->selectRow(row);
     } else {
-        interfaceTable->setRowCount(0);
-        keyTable->setRowCount(0);
         currentModelRow = -1;
         currentInterfaceRow = -1;
+        keyTable->setRowCount(0);
+        refreshInterfaceTableForModel(-1);   // 没模型也要能看到/删全局接口（只是不能勾）
     }
     刷新模型();
 
@@ -1839,9 +1839,10 @@ void AiWidget::onModelCurrentCellChanged(int currentRow, int currentCol,
                                          int previousRow, int previousCol) {
     Q_UNUSED(currentCol); Q_UNUSED(previousRow); Q_UNUSED(previousCol);
     if (currentRow < 0 || currentRow >= modelList.size()) {
-        interfaceTable->setRowCount(0);
-        keyTable->setRowCount(0);
         currentModelRow = -1;
+        currentInterfaceRow = -1;
+        refreshInterfaceTableForModel(-1);   // 没选中模型：接口照常列出（复选框不可勾）
+        keyTable->setRowCount(0);
         return;
     }
     currentModelRow = currentRow;
@@ -1853,21 +1854,30 @@ void AiWidget::onModelCurrentCellChanged(int currentRow, int currentCol,
 }
 
 void AiWidget::refreshInterfaceTableForModel(int modelIndex) {
-    const ModelData &model = modelList.at(modelIndex);
+    // modelIndex < 0（没有选中模型）也要把全局接口列出来（复选框不可勾）：
+    // 否则「一个模型都没有」时点「添加新行」，接口进了 globalInterfaces 却看不见，
+    // 等新建模型时被一起刷出来，像是凭空冒出一堆旧接口。
+    const bool hasModel = (modelIndex >= 0 && modelIndex < modelList.size());
+    const bool oldFlag = 不加载;
+    不加载 = true;
     interfaceTable->setRowCount(globalInterfaces.size());
-    不加载=1;
     for (int i = 0; i < globalInterfaces.size(); ++i) {
         const InterfaceData &iface = globalInterfaces.at(i);
         // 第一列复选框
         QTableWidgetItem *checkItem = new QTableWidgetItem();
-        bool enabled = model.enabledInterfaceIndices.contains(i);
-        checkItem->setCheckState(enabled ? Qt::Checked : Qt::Unchecked);
+        if (hasModel) {
+            bool enabled = modelList.at(modelIndex).enabledInterfaceIndices.contains(i);
+            checkItem->setCheckState(enabled ? Qt::Checked : Qt::Unchecked);
+        } else {
+            checkItem->setCheckState(Qt::Unchecked);
+            checkItem->setFlags(checkItem->flags() & ~Qt::ItemIsUserCheckable);  // 没选模型不能勾
+        }
         checkItem->setText(iface.remark);
         interfaceTable->setItem(i, 0, checkItem);
         // 第三列接口
         interfaceTable->setItem(i, 1, new QTableWidgetItem(iface.url));
     }
-    不加载=0;
+    不加载 = oldFlag;
 }
 
 
@@ -1906,6 +1916,30 @@ void AiWidget::onInterfaceAdd() {
         newIface.url = "https://api.siliconflow.cn/v1/chat/completions";
         globalInterfaces.append(newIface);
 
+        newIface.remark = "硅基流动-向量";
+        newIface.url = "https://api.siliconflow.cn/v1/embeddings";
+        globalInterfaces.append(newIface);
+
+        newIface.remark = "通义千问";
+        newIface.url = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+        globalInterfaces.append(newIface);
+
+        newIface.remark = "豆包";
+        newIface.url = "https://ark.cn-beijing.volces.com/api/v3/chat/completions";
+        globalInterfaces.append(newIface);
+
+        newIface.remark = "腾讯混元";
+        newIface.url = "https://api.hunyuan.cloud.tencent.com/v1/chat/completions";
+        globalInterfaces.append(newIface);
+
+        newIface.remark = "MiniMax";
+        newIface.url = "https://api.minimaxi.com/v1/chat/completions";
+        globalInterfaces.append(newIface);
+
+        newIface.remark = "讯飞星火";
+        newIface.url = "https://spark-api-open.xf-yun.com/v1/chat/completions";
+        globalInterfaces.append(newIface);
+
         newIface.remark = "咸鱼中转";
         newIface.url = "https://allgpt.xianyuw.cn/v1/chat/completions";
         globalInterfaces.append(newIface);
@@ -1915,21 +1949,17 @@ void AiWidget::onInterfaceAdd() {
     newIface.remark = "新接口";
     newIface.url = "https://";
     globalInterfaces.append(newIface);
-    // 刷新当前模型的接口表格（如果模型选中）
-    if (currentModelRow >= 0 && currentModelRow < modelList.size()) {
-        refreshInterfaceTableForModel(currentModelRow);
-        // 自动选中新添加的行
-        int row = globalInterfaces.size() - 1;
+    // 刷新接口表格：没选中模型（currentModelRow == -1）也要刷，否则新加的接口看不见
+    refreshInterfaceTableForModel(currentModelRow);
+    // 自动选中新添加的行
+    int row = globalInterfaces.size() - 1;
+    if (row >= 0 && row < interfaceTable->rowCount()) {
         interfaceTable->selectRow(row);
     }
     saveToFile2();
 }
 
 void AiWidget::onInterfaceDelete() {
-    if (currentModelRow < 0 || currentModelRow >= modelList.size()) {
-        QMessageBox::warning(this, "提示", "请先选择模型");
-        return;
-    }
     int row = interfaceTable->currentRow();
     if (row < 0 || row >= globalInterfaces.size()) {
         QMessageBox::warning(this, "提示", "请选中要删除的接口");
@@ -1965,7 +1995,6 @@ void AiWidget::onInterfaceDelete() {
 void AiWidget::onInterfaceTableCellChanged(int row, int column) {
     // 只处理第二列（备注）和第三列（URL）
     if(不加载) return;
-    if (currentModelRow < 0 || currentModelRow >= modelList.size()) return;
     if (row < 0 || row >= globalInterfaces.size()) return;  // 全局接口列表
 
     QTableWidgetItem *item = interfaceTable->item(row, column);
@@ -2178,10 +2207,10 @@ void AiWidget::loadFromFile3() {
     if (!modelList.isEmpty()) {
         modelListTable->selectRow(0);
     } else {
-        interfaceTable->setRowCount(0);
-        keyTable->setRowCount(0);
         currentModelRow = -1;
         currentInterfaceRow = -1;
+        keyTable->setRowCount(0);
+        refreshInterfaceTableForModel(-1);   // 没模型也把已有接口列出来
     }
 }
 void AiWidget::onKeyTableCellChanged(int row, int column) {
