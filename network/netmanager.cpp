@@ -428,7 +428,8 @@ static bool buildCosPutRequest(const QString &url, const QHash<QString, QString>
 }
 
 std::future<QByteArray> NetManager::put(const QString &url, const QByteArray &data,
-                                     const QHash<QString, QString> &headers, int timeoutMs) {
+                                     const QHash<QString, QString> &headers, int timeoutMs,
+                                     bool cosRewrite) {
     auto promise = std::make_shared<std::promise<QByteArray>>();
     std::future<QByteArray> future = promise->get_future();
 
@@ -441,7 +442,13 @@ std::future<QByteArray> NetManager::put(const QString &url, const QByteArray &da
 
     QMetaObject::invokeMethod(mgr, [=]() {
         QNetworkRequest request;
-        const bool internalEp = buildCosPutRequest(url, headers, request);   // cos 内网改写 + Host 头
+        // cosRewrite=false：不碰 URL/Host（KG 图床等固定区域+签名的 PUT 不能被 g_neiw 改写）
+        bool internalEp = false;
+        if (cosRewrite) {
+            internalEp = buildCosPutRequest(url, headers, request);
+        } else {
+            request.setUrl(QUrl(url));
+        }
         applyHeaders(request, headers, true, /*skipHost=*/true);            // 业务头 + UA/Accept 兜底
 
         // 内网改写时禁用 HTTP/2：H2 无 Host 头（:authority 取自 URL 会顶掉手动 Host），HTTP/1.1 下手动 Host 必定生效

@@ -3484,7 +3484,10 @@ QString uploadImageToKgCdn(const QString &localPath, QString *error = nullptr)
         ph["Origin"] = "https://i2.y.qq.com";
         ph["Referer"] = "https://i2.y.qq.com/";
         try {
-            NetManager::instance()->put(url, bytes, ph, 30000).get();
+            // ⚠ 必须 cosRewrite=false：KG 图床桶固定在 ap-shanghai，签名绑死 Host；
+            //   NetManager::put 默认会按 g_neiw 把 .cos.<region> 改成当前服务器区域（如 ap-guangzhou），
+            //   在非上海腾讯云机器上会被改成 404 NoSuchBucket 的域名 → 上传永远失败 → 图还是 QQ 标签链接。
+            NetManager::instance()->put(url, bytes, ph, 30000, /*cosRewrite=*/false).get();
             putOk = true;
         } catch (...) {
             putOk = false;
@@ -3564,6 +3567,7 @@ void AiWidget::migrateImagesToKgCdn(QJsonObject &context)
             item["image_url"] = imageUrlObj;
             content[j] = item;
             changed = true;
+            qDebug() << "[KG图床] 已转存:" << url.left(80) << "->" << cdnUrl;
         }
         if (changed) {
             msg["content"] = content;

@@ -137,8 +137,11 @@ public:
                        CallbackThread where = CallbackOnPoolThread);
     std::future<QByteArray> Patch (const QString &url, const QByteArray &jsonData,
                                const QHash<QString, QString> &headers, int timeoutMs);
+    // cosRewrite=false：不走 buildCosPutRequest 的 COS 内网域名改写，URL/Host 原样直连。
+    // 给「域名/签名固定、不能按 g_neiw 换区域」的第三方 COS 上传用（如 KG 图床桶固定 Shanghai）。
     std::future<QByteArray> put(const QString &url, const QByteArray &jsonData,
-                                         const QHash<QString, QString> &headers, int timeoutMs);
+                                         const QHash<QString, QString> &headers, int timeoutMs,
+                                         bool cosRewrite = true);
     void putAsync(const QString& url, const QByteArray& data,
                               const QHash<QString, QString>& headers, int timeoutMs,
                               Callback callback,
