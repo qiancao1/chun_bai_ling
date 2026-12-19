@@ -1680,6 +1680,14 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
         appendPendingMessageToContext(baseContext, pm);
     }
 
+    // 图片转存必须在**任何**落库之前做完 —— 下面决策「没提到」的分支也会 aidb->put 存上下文。
+    // 用户发的图 image_url 带的是 QQ 多媒体链接（rkey 10 分钟过期），不趁现在从本地缓存转存
+    // 到 KG 图床，存进去的链接过一会儿就失效（模型服务拉取报 400）；而且库里存的就是过期链接。
+    //
+    // 清历史里残留的 data:image b64（早先版本写进库的）→ 解码落盘成路径，别让 b64 继续躺在 aidb 里。
+    sanitizeB64ImagesInContext(baseContext);
+    migrateImagesToKgCdn(baseContext);
+
     if(!juecejg) //决策没提到 直接返回
     {
 
@@ -1700,15 +1708,7 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
         info->context_len=5;
     trimContextByMessageCount(baseContext, info->context_len); //限制上下文
 
-    // 清历史里残留的 data:image b64（早先版本写进库的）→ 解码落盘成路径。
-    // 新消息本来就不带 b64 了（image_url 用消息标签里的 http 链接，见 appendPendingMessageToContext），
-    // 这一步只是把旧数据洗干净，别让 b64 继续躺在 aidb 里。
-    sanitizeB64ImagesInContext(baseContext);
-
-    // 把上下文里的图片转存一份到 KG 图床（腾讯 COS），image_url 换图床 CDN 链接。
-    // QQ 多媒体链接带时效 rkey，模型服务端拉取会 400（Failed to download image）；
-    // 图床链接长期有效，且落库的就是它（新消息的 QQ 链接、历史遗留链接一起换）。
-    migrateImagesToKgCdn(baseContext);
+    // 图片清洗（b64 落盘）、KG 图床转存已在函数开头、决策分支之前完成（两条落库路径都要覆盖）。
 
     // ⚠ b64 转换挪到「落库之后」（见下面）—— 以前（含 2026-12-13 那次调整）在落库前转，
     //   结果 aidb 里存的是 data:image/...;base64，数据库被撑爆。落库那份必须是干净的。

@@ -3769,6 +3769,44 @@ static void putRetryAsync(int appid, const QQBotClient *self,
     putRetryStep(appid, self, std::move(doPut), std::move(onDone), 0, 30000);
 }
 
+// 池空新建链接的占位 /files 注册（异步版）：与阻塞版一样只提交 upload_id 拿 file_info/raw_url。
+// 空响应 / 非 JSON / 平台回「超时」（后台还在拉素材）→ 立刻再提交，最多 left 次；
+// 其它业务错误直接失败（重试也一样）。doPost(body, cb) 由调用方包好 PostAsync，cb 语义同 PostAsync。
+static void poolFreshFilesStep(int appid, const QQBotClient *self,
+                               std::function<void(const QJsonObject &, Callback)> doPost,
+                               const QString &uploadId,
+                               std::function<void(bool ok, const QString &fileInfo,
+                                                  const QString &rawUrl, const QString &errText)> onDone,
+                               int left)
+{
+    if (!clientAlive(self, appid)) return;
+    QJsonObject body{{"upload_id", uploadId}};
+    doPost(body, onMedia(self, appid,
+        [appid, self, doPost, uploadId, onDone, left](const QString &resp, QNetworkReply::NetworkError err) {
+            if (!clientAlive(self, appid)) return;
+            if (err != QNetworkReply::NoError || resp.isEmpty()) {
+                if (left > 1) { poolFreshFilesStep(appid, self, doPost, uploadId, onDone, left - 1); return; }
+                onDone(false, QString(), QString(),
+                       resp.isEmpty() ? QStringLiteral("files 注册无响应（网络超时）") : resp.left(500));
+                return;
+            }
+            QJsonDocument doc = QJsonDocument::fromJson(resp.toUtf8());
+            QJsonObject obj = doc.object();
+            const QString fileInfo = obj["file_info"].toString();
+            const QString rawUrl   = obj["raw_url"].toString();
+            if (!fileInfo.isEmpty() && !rawUrl.isEmpty()) {
+                onDone(true, fileInfo, rawUrl, QString());
+                return;
+            }
+            const QString msg = obj["message"].toString();
+            if (left > 1 && msg.contains(QStringLiteral("超时"))) {
+                poolFreshFilesStep(appid, self, doPost, uploadId, onDone, left - 1);
+                return;
+            }
+            onDone(false, QString(), QString(), resp.left(500));
+        }));
+}
+
 // uploadRichMediaPool 的纯回调版：prepare → put → finish → files 全链路异步，零线程零阻塞。
 // 与阻塞版逻辑逐行对应（取池/复用捷径/暂存回池机制完全一致），仅把三个 PostSync 换成 PostAsync、
 // 阻塞 put 换成 put2（NetManager::putAsync，已具备 cos 内网直连）。
@@ -3798,6 +3836,7 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
     struct PoolAsyncState {
         CosPutPoolEntry entry;
         bool fromPool = false;
+        bool freshLink = false;   // 池空新建：占位 PNG 已注册好 file_info/raw_url，等真实内容 put 覆写
         bool usePool = false;
         int targetType = 0;
         QString openid;
@@ -3841,7 +3880,9 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
 
         // ---- 3.5 复用捷径（md 图片）：put 覆盖 cos 内容即完成 —— 省掉 finish + files 两个 API，
         // 直接用首次返回的 raw_url 加时间戳（链接实时反映本次 put 的数据）----
-        if (stp->fromPool && !stp->entry.fileInfo.isEmpty() && stp->entry.infoFileType == stp->fileType) {
+        // fromPool = 池里取的；freshLink = 池空新建（占位 PNG 注册后真实内容覆写），与阻塞版一致。
+        if ((stp->fromPool || stp->freshLink) && !stp->entry.fileInfo.isEmpty()
+            && stp->entry.infoFileType == stp->fileType) {
             QString outurl = bustRawUrlCache(stp->entry.rawUrl);
             parkCosPutEntry(stp->entry);   // 暂存在本回调线程，等消息发送完成后回池（无 CD）
             onDone(stp->entry.fileInfo, stp->entry.expireAt / 1000, stp->md5, true, outurl);
@@ -3899,6 +3940,7 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
                         stp->currentTimeout += 10000;
                         if (m_botClients.value(appid)) (*tryPut)();   // 立即重试（回调线程无事件循环）
                     } else {
+                        if (stp->freshLink) parkCosPutEntry(stp->entry);   // 占位链接已注册有效，留着给下一个调用者复写
                         fail(QString("put 文件到 cos 失败(重试3次)"));
                     }
                 });
@@ -3914,7 +3956,8 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
     const qint64 APPLY_SIZE = 100 * 1024;    // 申请 100K，cos 实际可传任意大小
     QJsonObject prepJson;
     prepJson["file_type"] = fileType;
-    prepJson["file_name"] = filename;
+    // ⚠ filename 可能为空（doRichMediaUpload 传的是 QString()，空 = 走池子复用）→ 与阻塞版一样兜 "text.bin"
+    prepJson["file_name"] = filename.isEmpty() ? QStringLiteral("text.bin") : filename;
     prepJson["file_size"] = APPLY_SIZE;
     prepJson["md5"]       = stp->md5;
     prepJson["sha1"]      = stp->sha1;
@@ -3937,7 +3980,56 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
             stp->entry.presignedUrl = part["presigned_url"].toString();
             if (stp->entry.presignedUrl.isEmpty()) { fail(QString("upload_prepare 未返回 presigned_url")); return; }
             stp->entry.expireAt = QDateTime::currentMSecsSinceEpoch() + COS_POOL_TTL_MS;  // 55 分钟超时
-            (*tryPut)();
+
+            // ---- 池空新建：与阻塞版一致，先传随机小 PNG 占位快速注册 file_info/raw_url ----
+            // ⚠ 以前这里直接 (*tryPut)() 拿真实内容去 finish/files：池空时的首张图（如实测重启后第一张）
+            //   必失败 → 渠道链回退到原本地链接。这里补齐占位注册（files 走 poolFreshFilesStep 带超时重试），
+            //   真实内容随后一次 put 覆写走 3.5 捷径。
+            const QByteArray placeholder = makePlaceholderPng();
+            QCryptographicHash phHash(QCryptographicHash::Md5);
+            phHash.addData(placeholder);
+            const QString phMd5 = phHash.result().toHex();
+            c2->put2(stp->entry.presignedUrl, placeholder, "application/octet-stream", 30000,
+                [this, appid, stp, tryPut, fail, placeholder, phMd5]
+                (const QString &, QNetworkReply::NetworkError err) {
+                    QQBotClient *c3 = m_botClients.value(appid);
+                    if (!c3) return;
+                    if (err != QNetworkReply::NoError) { fail(QStringLiteral("put 占位失败(新建链接)")); return; }
+
+                    // finish 按占位内容提交（block_size/md5 = 实际 put 的数据）
+                    QJsonObject phFin;
+                    phFin["upload_id"]  = stp->entry.uploadId;
+                    phFin["part_index"] = stp->entry.partIndex;
+                    phFin["block_size"] = placeholder.size();
+                    phFin["md5"]        = phMd5;
+                    c3->PostAsync(get_url(stp->targetType, stp->openid, "upload_part_finish"),
+                                  phFin, QString(), 30000,
+                        [this, appid, stp, tryPut, fail](const QString &, QNetworkReply::NetworkError) {
+                            QQBotClient *c4 = m_botClients.value(appid);
+                            if (!c4) return;
+
+                            // files 注册出 file_info / raw_url（平台回「上传超时」自动再提交，最多 3 次）
+                            auto doPost = [c4, stp](const QJsonObject &body, Callback cb) {
+                                c4->PostAsync(get_url(stp->targetType, stp->openid, "files"),
+                                              body, QString(), 30000, cb);
+                            };
+                            poolFreshFilesStep(
+                                appid, c4, doPost, stp->entry.uploadId,
+                                [stp, tryPut, fail](bool ok, const QString &fileInfo,
+                                                    const QString &rawUrl, const QString &errText) {
+                                    if (!ok || fileInfo.isEmpty() || rawUrl.isEmpty()) {
+                                        fail(errText.isEmpty() ? QStringLiteral("files 注册失败") : errText);
+                                        return;
+                                    }
+                                    stp->entry.fileInfo = fileInfo;
+                                    stp->entry.rawUrl   = rawUrl;
+                                    stp->entry.infoFileType = stp->fileType;   // 记使用类型（注册类型同为 1 图片）
+                                    stp->freshLink = true;
+                                    (*tryPut)();                               // 真实内容一次 put 覆写 → 3.5 捷径
+                                },
+                                /*left=*/3);
+                        });
+                });
         });
 }
 

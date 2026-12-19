@@ -21,9 +21,103 @@
 #include <QUrl>
 #include <QPixmap>
 #include <QPointer>
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QDir>
+#include <QProcess>
+#include <QRegularExpression>
 
 int Color_0=0;
 int Color_1=0;
+
+// ---------- 日志右键「打开对应文件夹」 ----------
+// 从日志文本里提取本地媒体路径。**只认**这几种写法，正文/普通链接里出现路径不算：
+//   · [audio,path=...] / [file,...] / [video,...] / [image,...]   （字段以逗号分隔，只取 path=）
+//   · Markdown 图片 ![](路径)（alt 可空/非空，也兼容 ![#1000px #0px](路径)）
+// 返回去重后的本地路径（http/https/qqbot-media/data: 等非本地地址直接跳过）。
+static QStringList extractLogMediaPaths(const QString &text)
+{
+    QStringList out;
+    auto addPath = [&out](QString p) {
+        p = p.trimmed();
+        while (p.startsWith('"') || p.startsWith('\'')) p.remove(0, 1);
+        while (p.endsWith('"') || p.endsWith('\'')) p.chop(1);
+        if (p.isEmpty()) return;
+        if (p.startsWith("http://", Qt::CaseInsensitive) || p.startsWith("https://", Qt::CaseInsensitive)
+            || p.startsWith("qqbot-media", Qt::CaseInsensitive) || p.startsWith("data:", Qt::CaseInsensitive))
+            return;
+        p.replace('\\', '/');
+        for (const QString &q : std::as_const(out))
+            if (q.compare(p, Qt::CaseInsensitive) == 0) return;
+        out << p;
+    };
+
+    // [audio,path=...] / [file,...] / [video,...] / [image,...]
+    // ⚠ path 值不能按逗号 split：路径本身可能带逗号（例：C:\...\菜单图\B ({{随机数,1,6}}).webp）；
+    //   格式有 [audio,path=<info>,]（末尾逗号）也有 [image,path=...,type=...,url=...]（后面还有字段）
+    //   → 取 path= 到标签结尾，再按「已知字段名」/末尾逗号切掉后面的部分。
+    static const QRegularExpression tagRe(QStringLiteral(R"(\[(audio|file|video|image),([^\]]*)\])"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression pathKeyRe(QStringLiteral(R"((?:^|,)\s*path=)"),
+                                              QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression nextFieldRe(
+        QStringLiteral(R"(,(?:type|text|size|url|name|height|width)=)"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto it = tagRe.globalMatch(text);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString body = m.captured(2);
+        const QRegularExpressionMatch km = pathKeyRe.match(body);
+        if (!km.hasMatch()) continue;
+        QString v = body.mid(km.capturedEnd());
+        const QRegularExpressionMatch nf = nextFieldRe.match(v);
+        if (nf.hasMatch()) v = v.left(nf.capturedStart());
+        while (v.endsWith(',')) v.chop(1);
+        addPath(v);
+    }
+
+    // Markdown 图片 ![alt](路径)（去掉可能的 "title" 后缀）
+    static const QRegularExpression mdRe(QStringLiteral(R"(!\[[^\]]*\]\(([^)]+)\))"));
+    auto it2 = mdRe.globalMatch(text);
+    while (it2.hasNext()) {
+        QString p = it2.next().captured(1).trimmed();
+        const int sp = p.indexOf(' ');
+        if (sp > 0) p = p.left(sp);
+        addPath(p);
+    }
+    return out;
+}
+
+// 打开本地文件所在文件夹（Windows 下在资源管理器里直接选中该文件）。
+// 文件不存在（路径里带模板/占位符，如 B ({{随机数,1,6}}).webp；或文件已被清理）→ 打开它所在的目录；
+// 目录也不存在（占位符在目录名里）就向上找几级，找到存在的目录为止，找不到才提示。
+static void openLogMediaFolder(QWidget *parent, const QString &path)
+{
+    const QFileInfo fi(path);
+#ifdef Q_OS_WIN
+    if (fi.exists() && fi.isFile()) {
+        QProcess::startDetached(QStringLiteral("explorer.exe"),
+                                {QStringLiteral("/select,"), QDir::toNativeSeparators(fi.absoluteFilePath())});
+        return;
+    }
+#else
+    if (fi.exists()) {
+        QDesktopServices::openUrl(QUrl::fromLocalFile(fi.absolutePath()));
+        return;
+    }
+#endif
+    QString dir = fi.absolutePath();
+    for (int depth = 0; depth < 4 && !dir.isEmpty(); ++depth) {
+        if (QDir(dir).exists()) {
+            QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+            return;
+        }
+        const QString up = QFileInfo(dir).absolutePath();
+        if (up == dir) break;
+        dir = up;
+    }
+    QMessageBox::warning(parent, "打开对应文件夹", "文件不存在：\n" + path);
+}
 
 // ---------- 「查看发送人头像」弹窗 ----------
 // 头像地址是 QQ 开放平台的通用形式：https://thirdqq.qlogo.cn/qqapp/{appid}/{用户id}/100
@@ -727,6 +821,20 @@ void LogPage::setupUi()
             QAction *ch = menu.addAction("撤回本条");
             QAction *chbr = menu.addAction("撤回别人");
             QAction *viewContent = menu.addAction("查看消息内容");
+
+            // 打开对应文件夹：从整行文本里找本地媒体文件（只认 [audio/file/video/image,path=...] 和 ![](...)）
+            QStringList rowParts;
+            for (int col = 0; col < m_model->columnCount(); ++col)
+                rowParts << m_model->data(m_model->index(index.row(), col), Qt::DisplayRole).toString();
+            const QStringList mediaPaths = extractLogMediaPaths(rowParts.join('\n'));
+            if (mediaPaths.size() == 1) {
+                const QString p = mediaPaths.first();
+                menu.addAction("📂 打开对应文件夹", this, [this, p]() { openLogMediaFolder(this, p); });
+            } else if (mediaPaths.size() > 1) {
+                QMenu *sub = menu.addMenu("📂 打开对应文件夹");
+                for (const QString &p : mediaPaths)
+                    sub->addAction(QFileInfo(p).fileName(), this, [this, p]() { openLogMediaFolder(this, p); });
+            }
 
             menu.addSeparator();
             QAction *gotoChat   = menu.addAction("转到聊天室");

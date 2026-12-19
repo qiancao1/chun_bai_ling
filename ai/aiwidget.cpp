@@ -3550,11 +3550,16 @@ void AiWidget::migrateImagesToKgCdn(QJsonObject &context)
             const QString localPath = isHttp
                 ? (QStringLiteral("tmp/image/") + generateHash(url) + QStringLiteral(".png"))
                 : url;
-            if (!QFile::exists(localPath))
+            if (!QFile::exists(localPath)) {
+                qWarning() << "[KG图床] 本地缓存不存在，跳过转存:" << localPath << "url:" << url.left(80);
                 continue;   // 本地没缓存（过期/老图）→ 保留原样
-            const QString cdnUrl = uploadImageToKgCdn(localPath);
-            if (cdnUrl.isEmpty())
+            }
+            QString upErr;
+            const QString cdnUrl = uploadImageToKgCdn(localPath, &upErr);
+            if (cdnUrl.isEmpty()) {
+                qWarning() << "[KG图床] 上传失败，保留原链接:" << localPath << "原因:" << upErr;
                 continue;   // 上传失败 → 保留原样（本地路径会由 convertContextImagesToBase64 兜底）
+            }
             imageUrlObj["url"] = cdnUrl;
             item["image_url"] = imageUrlObj;
             content[j] = item;
