@@ -3539,6 +3539,12 @@ void AiWidget::migrateImagesToKgCdn(QJsonObject &context)
             if (item["type"].toString() != QLatin1String("image_url") ||
                 !item.contains("image_url") || !item["image_url"].isObject())
                 continue;
+            // 清掉旧版 stripVolatileState 用非 const operator[] 读 "text" 塞进来的 "text": null
+            if (item.contains(QStringLiteral("text"))) {
+                item.remove(QStringLiteral("text"));
+                content[j] = item;
+                changed = true;
+            }
             QJsonObject imageUrlObj = item["image_url"].toObject();
             const QString url = imageUrlObj["url"].toString();
             if (url.isEmpty() || url.startsWith(QLatin1String("data:")))
@@ -3814,7 +3820,8 @@ void AiWidget::injectVolatileState(QJsonObject &context, const QString &text)
         // 上一轮残留的状态块先裁掉（正常不会有：落库前已剥过）
         if (!parts.isEmpty()) {
             QJsonObject last = parts.last().toObject();
-            const QString t = last["text"].toString();
+            // ⚠ 用 value()，不能 it["text"]：QJsonObject 非 const operator[] 找不到键时会**插入 null**
+            const QString t = last.value(QStringLiteral("text")).toString();
             const int p = t.indexOf(kVolatileMark);
             if (p >= 0) {
                 last["text"] = t.left(p);
@@ -3864,7 +3871,10 @@ QJsonObject AiWidget::stripVolatileState(const QJsonObject &context)
             bool hit = false;
             for (const QJsonValue &pv : std::as_const(parts)) {
                 QJsonObject it = pv.toObject();
-                QString t = it["text"].toString();
+                // ⚠ 必须 value()：非 const operator[] 读不存在的 "text" 会塞进 "text": null，
+                //   而这里遍历的是最后一条 user 消息的所有 part（含 image_url），塞完又 keptParts.append(it)
+                //   → image_url part 被写成 {"type":"image_url","image_url":{...},"text":null}。
+                QString t = it.value(QStringLiteral("text")).toString();
                 const int p = t.indexOf(kVolatileMark);
                 if (p >= 0) {
                     t.truncate(p);
