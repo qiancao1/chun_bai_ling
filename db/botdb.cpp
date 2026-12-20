@@ -1467,7 +1467,7 @@ bool BotDB::getOpenIdBySeqId(uint32_t seqId, QString &outOpenidHex) {
     bool ok = getOpenIdBySeq(txn, seqId, bin);  // 复用私有方法
     mdb_txn_abort(txn);
     if (ok) {
-        outOpenidHex = bin.toHex(); // 转为32位Hex字符串
+        outOpenidHex = bin.toHex().toUpper(); // 转为32位Hex字符串
         return true;
     }
     return false;

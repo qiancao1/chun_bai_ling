@@ -522,13 +522,19 @@ static QString runActTags(QString text, const MessageEvent &ev, QQBotClient *bot
             const QStringList a = act.second.split(",");
             QString user;
             if(db) db->getOpenIdBySeqId(a.value(0).trimmed().toInt(),user);
+
             if(user.isEmpty()) continue;
             const qint64 sec = a.value(1).trimmed().toLongLong();
+
             if(ev.type==1)                  // 频道
                 bot->set_mute(ev.groupId,user,sec);
             else                            // 群
+            {
                 bot->setGroupRestrictChatSetting(ev.groupId,user,static_cast<int>(sec),
-                                                 [](auto, auto){ return; });
+                                                 [](const QString &resp, auto){
+                    return;
+                });
+            }
         }
     }
     return text;
@@ -1568,7 +1574,10 @@ void AiWidget::flushPendingMessages(const QString &openid,bool send)
                          "9.如果发现最新内容是图片 有可能是表情包 结合上下文看看ai也没有回复 或想查看图片\n";
         if (ev.bot_admin)   // 机器人不是管理员就别给管群能力（给了也撤不掉，白浪费一次接口）
             sysTxt += "10.看到有人在打广告 就可以撤回：<del:seq>（seq 用对话里那条的 seq，例如 <del:12>），"
-                      "别回复；需要禁言就用 <mt:id,秒>。这些标签不影响你返回【提到】与否 你也可以直接返回 【提到】 让另一个Ai处理 并且回复\n当你看见有这段文本时代表你有管理员权限\n";
+                      "别回复；需要禁言就用 <mt:id,秒>。这些标签不影响你返回【提到】与否 你也可以直接返回 【提到】 让另一个Ai处理 并且回复\n"
+                      "11.判断对话内容是否包含 广告、涉政、骂人（辱骂他人）：包含就按上面规则用 <del:seq> 撤回那条消息，"
+                      "情节严重的再用 <mt:id,秒> 禁言，并返回 【提到】 让另一个Ai处理；判断要谨慎，正常讨论、开玩笑不算\n"
+                      "当你看见有这段文本时代表你有管理员权限\n";
         sysTxt += "如果提到了 请回复'【提到】+理由'文本 我会判定 你返回的内容有没有这个字符\n"
                   + kJueceSettingMark + QLatin1String("\n") + setting;
         systemMsg["content"] = sysTxt;
