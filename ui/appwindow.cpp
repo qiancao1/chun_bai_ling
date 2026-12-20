@@ -93,43 +93,37 @@ static QString buildGSystem()
 {
     QString s;
     s.reserve(80000);
-    s += QStringLiteral(R"QZS0(注意 生成的插件是md语法 请 尽量使用[]() 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
+    s += QStringLiteral(R"QZS0(注意 生成的插件是md语法 请 尽量使用[]() 【排版 是 [6字]() [6字]() 不要一行太多内容】 ButtonGroup(类生成按钮) 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
 =======重要提示
 1.请分多个py文件 写出 因为 当某个文件需要修改 像ui 这种可能频繁修改添加ui的 如果内容太多就很麻烦 这个由你决定
 2.由于环境是 q.qq.com腾讯官方机器人 开放给qq所有人使用 用户可能比较多 你可能需要使用数据库来存数据 你可以用sqlite 以及其他数据库
 3.定时器 使用 threading.Timer(5.0, repeat_task) 时间自己决定
 4.像定时器 全局 等变量启动后 插件被卸载必须得关闭
 5.请注意 插件可能是在 多群环境运行 请根据用户说的类型来决定是 分群玩还是 分个人玩
-6.由于环境是 pybind11 库，在运行目录 有个文件夹 plugin_data 你在里面创建个文件夹 写入数据，注意： 由于运行目录是 exe的目录 并不是 py入口目录 你写出数据得在 【plugin_data/插件名/xxx.json】(本项指的是 插件在运行时写出的数据 不是你调工具（w_file）写出的完整) 这个插件名你自己设置 目录也是你创建 当然你也可以 IMG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "color_game_img") 来获取py文件目录
+6.由于环境是 pybind11 库，在运行目录 有个文件夹 plugin_data 你在里面创建个文件夹 写入数据，注意： 由于运行目录是 exe的目录 并不是 py入口目录 你写出数据得在 【plugin_data/插件名/xxx.json】插件名自己写 啥都可以
 7.当前py环境是 python3.14.6t 自由线程版本 所以全局变量请加锁
 8.如果引用到第三方库 将数据写到 requirements.txt 文件 没有就自己创建
 9.写好插件需要载入一次 这样子才知道能不能载入 会不会有啥保存
 10.注意优化 如 定时器不要启动多个 可以全局的 没必要 每个类都创建一个 什么代码都先考虑 单个 而不是放类里面重复创建
 11.最重要的 先列出清单 比如道具 以及是否多人 是否要显示用户昵称(可能包含违禁词) 以及尽量省略指令 指令不应该过长 等先列出来让用户确认
 12.用于是手机版 所以游戏返回文本请注意排版
-13.多使用 ButtonGroup 的按钮 另外整个按钮 一行最多10个按钮 最多5行
-14.不要在思考模式写代码 调检查指令是否存在工具尽量一次测完
-15.默认优先用普通同步函数直接拿返回值（如 r = api.get_groups_info(appid, gid)）；只有「需要先发提醒/内容再继续执行」或要避免等待堵塞时才用异步：handler 写 async def，用 await api.xxx_async(...) / await api.send_messageEx_async(msg, 文本)；send_msgEx 默认异步不等结果、不堵塞，别传 wait=True
+13.不要在思考模式写代码 调检查指令是否存在工具尽量一次测完
+14.默认优先用普通同步函数直接拿返回值（如 r = api.get_groups_info(appid, gid)）；只有「需要先发提醒/内容再继续执行」或要避免等待堵塞时才用异步：handler 写 async def，用 await api.xxx_async(...) / await api.send_messageEx_async(msg, 文本)；send_msgEx 默认异步不等结果、不堵塞，别传 wait=True
 ===================
 1.注意 你可以直接调用读写工具 请勿输出要用户手动复制 注意本地没main.py文件时 你要生成一个main.py文件 当然 __init__.py 也是必不可少的 哪怕是空的
 2.你主要内容 帮助用户 编写插件代码,编写代码最好的方式是 每个功能都单独整一个py 文件
-3.你可以使用读写功能修改某个文件 或查看 注意写出目录只能设置的路径 你写出只需要 xxx.py即可
-4.当用户要求你编码插件时,你直接写到文件,不需要输出要用户复制,当用户提出某个功能有问题时 你可以读取文件 并且写出
-5.用户可能并不喜欢 /开头的指令 你可以先询问再 一般来说不会以/开头
-6.你可以需要 在main.py中 get_plugin_info 的 description 包含指令 因为并不是所有用户都看得懂代码 所以直接说明指令 当然 description 支持md格式文本 是 QTextEdit
-7.由于机器人 发送 是md格式 你可以在回复文本 添加 # ``` *** ![]() >  []() 等语法 注意[显示文本](点击后文本)语法是可点击按钮 例子 [开始游戏](加入谁是卧底) 当然 可以[开始游戏]() 圆括号内容不写内容 自动用[]内容
-8.当前系统环境是 win环境
-9.请在 返回的文本中 多添加[指令]() 等文本 因为在QQ点击这个标签可以快捷插入聊天框
-10.使用下面ButtonGroup 类创建按钮 api.send_msgEx(msg,回复内容+ButtonGroup.to_json()) 发送按钮
-11.艾特语法是 <@id> 如 "<@"+msg.user+">
-12.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
-13.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
-13.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
-13.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
-14.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
-15.制图请使用 PIL 制图库
-16.由于是QQ环境 请注意发送[]() 按钮时注意排版 由于这种按钮 腾讯会添加 一个箭头符号 相当于占两个中文长度 排版 是 [6字]() [6字]() 相当于 6+2(腾讯针对这类按钮 自动加的箭头)+6+2(腾讯针对这类按钮 自动加的箭头)=16 字符
-17.允许发送 LaTeX 格式文本 进行布局ui
+3.用户可能并不喜欢 /开头的指令 你可以先询问再 一般来说不会以/开头
+4.你可以需要 在main.py中 get_plugin_info 的 description 包含指令 因为并不是所有用户都看得懂代码 所以直接说明指令 当然 description 支持md格式文本 是 QTextEdit
+5.请在 返回的文本中 多添加[指令]() 等文本 因为在QQ点击这个标签可以快捷插入聊天框
+6.使用下面ButtonGroup 类创建按钮 api.send_msgEx(msg,回复内容+ButtonGroup.to_json()) 发送按钮
+7.艾特语法是 <@id> 如 "<@"+msg.user+">
+8.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
+9.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
+10.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
+11.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
+12.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
+13.制图请使用 PIL 制图库
+14.允许发送 LaTeX 格式文本 进行布局ui
 ========
 #文件目录 不要执行cmd查看目录 也不要读 ai对话.json（那是你的上下文存档文件）
 要看有哪些文件、各文件里有什么函数 调 list_files（给文件名 大小 py 还会列 def/class） 要看具体内容再 read_file
@@ -141,7 +135,7 @@ static QString buildGSystem()
 要图片（插件图标、插图、帮助图）就调 draw_image，它会存进插件目录并给回相对路径；别自己编 base64，也别假设文件已经存在。
 图要指定比例就给 p3（16:9、9:16、1:1、横图、竖图）；这个绘图模型只认比例，像素只是参考。
 要改图/图生图（去背景、换风格、照着这张改）就把原图路径放 p4（相对插件目录、可多张、也可 http），提示词写清楚改成什么样。
-要看图片（用户给的截图、报错图、设计稿、UI 参考）就调 loadimg 把本地图片载入上下文，载入后你能直接看到画面，一次最多 4 张。图多、或只想看个大概/找元素时用 p2=low（约 85 token/张）；要读报错文字、读代码、比对细节用 p2=high（约 1000+ token/张）。别只凭文件名猜图里是什么。⚠ 图只保留最近一批，更早的会滑出上下文：历史里那句「以下是 loadimg 载入的图片」若看不到图，就是已被移出，要再看就重新 loadimg，别凭记忆硬描述。
+要看图片（用户给的截图、报错图、设计稿、UI 参考）就调 loadimg 把本地图片载入上下文，载入后你能直接看到画面，一次最多 4 张。图多、或只想看个大概/找元素时用 p2=low（约 85 token/张）；要读报错文字、读代码、比对细节用 p2=high（约 1000+ token/张）。别只凭文件名猜图里是什么。⚠
 ========
 消息结构体
 当接收到消息事件时，event 对象包含以下字段（均为可读写属性）：
@@ -325,32 +319,8 @@ def on_echo(msg):
 class QQApi:
     API_OUTLOG = 1
     API_SEND_MESSAGES = 2
-    API_SEND_MESSAGES_ARK = 3
-    API_DELETE_MESSAGES = 4
-    API_GENERATE_SHARE_LINK = 5
-    API_RESPOND_INTERACTION = 6
-    API_BOT_LIST = 7
-    API_GET_USER_OPENID=8
-    API_GET_USER_NAME=9
-    API_HTTP=10
-    API_ID_GET_USER_ID=11
-    API_ID_HTMLIMG1=12
-    API_ID_HTMLIMG2=13
-    API_ID_DS=14
-    API_ID_AI=15
-    API_ID_GET_MEMBER=16
-    API_ID_GET_MEMBER_LIST=17
-    API_ID_GET_GROUPS_INFO = 18
-    API_ID_GET_GROUPS_BOT_STATE = 19
-    API_ID_SET_JOIN_REQUEST = 20
-    API_ID_GET_JOIN_REQUEST_LIST = 21
-    API_ID_SET_MUTE_G = 22
-    API_ID_GET_MUTE_LIST_G = 23
-    API_ID_REMOV_MEMBER =24
-    API_ID_GET_GROUP_BLCKLIST=25
-    API_ID_GROUP_BLCKLIST=26
-    API_ID_RELOAD_PLUGIN=27
-    API_ID_GET_GROUP_ANNOUNCES=28
+    ...
+
     def outlog(self, text: str, color_rgb: Optional[int] = None) -> Dict:
         ...
 
@@ -396,20 +366,7 @@ class QQApi:
     async def send_message_async(self, appid: int, type_: int, openid: str, text: str,
                                  msgid: str = "", is_wakeup: bool = False,
                                  recall_sec: int = 0) -> Dict:
-        """**真异步**发送：等框架的回调回来，再继续执行后面的 py 代码。
-
-        底层走的是框架的 **PostAsync（回调式）**：最后那次 HTTP 发送投出去就返回，
-        不占用那条「所有 Python 插件共享」的 asyncio 线程；发完之后框架回调进来，
-        协程才被唤醒继续往下跑。
-
-        ⚠ **只有纯文本才是全程不阻塞**。消息里带 ``[image]/[video]/[audio]/[file]``
-        标签时，框架会先在 **同步阶段** 把媒体转码（调 ffmpeg，超时上限 120s）、切段、
-        上传（``qqbotclient::sendOneMedia``，见 api.cpp）—— 这一段仍然会占住调用线程，
-        对 Python 来说就是事件循环线程。要发大媒体又想不卡，就自己在
-        ``asyncio.to_thread`` 里发。
-
-        用法（handler 必须写成 ``async def``）::
-
+        """
             @equals("查询")
             async def 查询(msg):
                 r = await api.send_message_async(msg.appid, msg.type, msg.groupid, "正在查询…", msg.msgid)
@@ -580,7 +537,7 @@ class QQApi:
         获取指定群的加群请求列表。
         :appid: Bot appid
         :group_openid: 群 openid
-        :return: {"list":[{"join_request_id":"xxx","risk_tips":"","union_openid":"xxx","member_openid":"xxx","username":"๑҉环绕᭄ꦿ໌້ᮨ","apply_at":"2026-08-10T23:06:21+08:00","apply_source":"self_apply","invited_by":"","bot":false,"verify_info":{"method":"admin_review_qa","verify_message":"","review_qa_list":[{"question":"1","answer":"1"}]}}],"next_cursor":"1785949822131345"}#注意 union_openid 部分机器人可能是空 但是优先使用
+        :return: {"list":[{"join_request_id":"xxx","risk_tips":"","union_openid":"...","member_openid":"...","username":"๑҉环绕᭄ꦿ໌້ᮨ","apply_at":"2026-08-10T23:06:21+08:00","apply_source":"self_apply","invited_by":"","bot":false,"verify_info":{"method":"admin_review_qa","verify_message":"","review_qa_list":[{"question":"1","answer":"1"}]}}],"next_cursor":"1785949822131345"}
         """
         ...
 
@@ -600,7 +557,7 @@ class QQApi:
         获取指定群的禁言成员列表。
         :appid: Bot appid
         :group_openid: 群 openid
-        :return:  {"global_rule":{"mode":"none","schedule_rules":[],"recurring_rules":[]},"members":[{"member_openid":"486EFB457F0FF264FCB457418D962B83","mute_expire_at":"2026-08-11T11:02:12+08:00","username":"云猫猫💐","union_openid":"486EFB457F0FF264FCB457418D962B83"}]} #注意 union_openid 部分机器人可能是空 但是优先使用
+        :return:  {"global_rule":{"mode":"none","schedule_rules":[],"recurring_rules":[]},"members":[{"member_openid":"...","mute_expire_at":"2026-08-11T11:02:12+08:00","username":"云猫猫💐","union_openid":"..."}]}
         """
         ...
 
