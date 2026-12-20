@@ -110,6 +110,10 @@ public:
     // 注意这里返回的是标准库的 std::future
     std::future<QByteArray> post(const QString &url, const QByteArray &jsonData,
                               const QHash<QString, QString> &headers, int timeoutMs);
+    // 同 post()，但把响应体 / Qt 错误 / HTTP 状态码一起带回来（同步发送失败时日志要写原因）。
+    // 不改 post() 的返回类型，避免影响二进制/页面的调用方。
+    std::future<RawReply> postRaw(const QString &url, const QByteArray &data,
+                                  const QHash<QString, QString> &headers, int timeoutMs);
     std::future<QByteArray> get(const QString &url,const QHash<QString, QString> &headers=QHash<QString, QString>(), int timeoutMs=30000) ;
     // 同 get()，但把状态码 / Qt 错误 / 最终 URL 一起带回来（下载图片、文件时用，排查靠它）
     //

@@ -87,14 +87,15 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.2.279"
-#define APP_BUILD_NUMBER 279
+#define APP_VERSION_STR "v1.7.2.280"
+#define APP_BUILD_NUMBER 280
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.2.279  (2026-12-19)
+## v1.7.2.280  (2026-12-19)
 - 修复 两处没按照我预期跑的代码
 - 增加 日志右键菜单 打开文件目录
+- 优化 Ai禁言 和决策部分
 
 ## v1.7.1.276  (2026-12-18)
 - 优化 早期智能体建议按钮 改为新版自动建议按钮

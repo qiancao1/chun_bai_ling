@@ -384,6 +384,54 @@ std::future<QByteArray> NetManager::post(const QString &url, const QByteArray &j
 
     return future; // 毫秒级返回
 }
+
+std::future<RawReply> NetManager::postRaw(const QString &url, const QByteArray &data,
+                                         const QHash<QString, QString> &headers, int timeoutMs) {
+    auto promise = std::make_shared<std::promise<RawReply>>();
+    std::future<RawReply> future = promise->get_future();
+
+    NetManager *self = this;
+    QNetworkAccessManager *mgr = pickManager(url);
+    if (!mgr) {
+        RawReply r;
+        r.error = QNetworkReply::UnknownNetworkError;
+        r.errorString = QStringLiteral("无法创建网络连接池");
+        promise->set_value(r);
+        return future;
+    }
+
+    QMetaObject::invokeMethod(mgr, [=]() {
+        QNetworkRequest request;
+        request.setUrl(QUrl(url));
+        applyHeaders(request, headers);
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        request.setAttribute(QNetworkRequest::Http2AllowedAttribute, s_http2Enabled);
+        QNetworkReply *reply = mgr->post(request, data);
+        QTimer *timer = new QTimer(reply);
+        timer->setSingleShot(true);
+        QObject::connect(timer, &QTimer::timeout, reply, [reply]() { reply->abort(); });
+        timer->start(timeoutMs);
+
+        QObject::connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError> &) {
+            reply->ignoreSslErrors();
+        });
+
+        QObject::connect(reply, &QNetworkReply::finished, [self, url, promise, reply]() {
+            self->notifyFinished(url);
+            RawReply r;
+            r.body = reply->readAll();
+            r.error = reply->error();
+            r.errorString = reply->errorString();
+            r.httpStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            r.finalUrl = reply->url().toString();
+            r.bytesReceived = r.body.size();
+            promise->set_value(r);
+            reply->deleteLater();
+        });
+    }, Qt::QueuedConnection);
+
+    return future;
+}
 // ── cos put 请求构建（阻塞版 put / 回调版 putAsync 共用）──
 // 内网模式（g_neiw 非空，启动时探测已确定）：URL 域名区域段替换成 g_neiw
 // （如 .accelerate. → .ap-guangzhou.），Host 头保留原域名（cos 签名按 Host 校验，路由也按 Host 走）

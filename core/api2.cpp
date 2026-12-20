@@ -19,6 +19,11 @@ QList<CosPutPoolEntry> takeCosPutPending();
 void QQBotClient::addmsglog(const QString &response,int index,QString pname,const QString &text,qint64 now_us, int type,const QString &openid,
                             std::shared_ptr<MsgTimeStat> tstat, bool recordErr, int recallSec, bool isReply)
 {
+    // 兜底：平台无响应（超时/断连）时 response 可能是空串。不补文案的话「发送错误」里
+    // 只剩正文和分隔线，错误信息整段是空的。上游 PostSync 正常会带 [请求失败：…]，这里防漏。
+    const QString resp = response.trimmed().isEmpty()
+        ? QStringLiteral(R"({"message":"发送失败：平台无响应（网络错误或超时）"})")
+        : response;
 
     QString label = pname;
     if (!label.startsWith(QLatin1Char('['))) {
@@ -40,7 +45,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     if (label.startsWith(QLatin1Char('[')) && label.endsWith(QLatin1Char(']')))
         label = label.mid(1, label.size() - 2);                // 只留标签本体
 
-    QJsonDocument doc = QJsonDocument::fromJson(response.toUtf8());
+    QJsonDocument doc = QJsonDocument::fromJson(resp.toUtf8());
     QJsonObject obj = doc.object();
 
     QString message = obj["message"].toString();
@@ -142,7 +147,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
             m.direction = prefix + text;
             if (deleteid.isEmpty() && message != "消息提交安全审核成功")
             {
-                m.direction+="\n\n--------------------------\n\n"+response;
+                m.direction+="\n\n--------------------------\n\n"+resp;
 
             }
             m.plugin_ch =deleteid;
@@ -161,7 +166,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
         msg.Color_0 = Color_0;
         if (deleteid.isEmpty() && message != "消息提交安全审核成功")
         {
-            msg.direction+="\n\n--------------------------\n\n"+response;
+            msg.direction+="\n\n--------------------------\n\n"+resp;
             msg.Color_0 = 0xff0000;
             appendErrCopy(msg);          // 同一条 msg 再复制一份进「发送错误」库
         }
@@ -187,7 +192,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
 
     if (deleteid.isEmpty() && message != "消息提交安全审核成功")
     {
-        msg.direction+="\n\n--------------------------\n\n"+response;
+        msg.direction+="\n\n--------------------------\n\n"+resp;
         msg.Color_0 = 0xff0000;
         appendErrCopy(msg);              // 同一条 msg 再复制一份进「发送错误」库
     }
@@ -994,7 +999,9 @@ QString QQBotClient::send_messages_mb(int type, const QString &openid,const QStr
     QJsonDocument dom =QJsonDocument::fromJson(markdown.toUtf8(),&err);
     if(err.error !=QJsonParseError::NoError)
     {
-        return QString();
+        QJsonObject e;
+        e["message"] = QStringLiteral("markdown JSON 解析失败：") + err.errorString();
+        return QString::fromUtf8(QJsonDocument(e).toJson(QJsonDocument::Compact));
     }
 
     json["markdown"] = dom.object();

@@ -78,6 +78,47 @@ static QString netWaitSync(std::future<QByteArray> &f, const char *what)
     return QString();
 }
 
+// 同 netWaitSync，但把 RawReply 完整取回（超时/断连不能只返回空串，发送错误日志要写原因）。
+static RawReply netWaitRaw(std::future<RawReply> &f, const char *what)
+{
+    try {
+        return f.get();
+    } catch (const std::exception &e) {
+        qWarning() << "网络请求失败:" << what << e.what();
+    } catch (...) {
+        qWarning() << "网络请求失败(未知异常):" << what;
+    }
+    RawReply r;
+    r.error = QNetworkReply::UnknownNetworkError;
+    r.errorString = QStringLiteral("网络请求异常");
+    return r;
+}
+
+// 同步 POST 的返回值转换：有响应体就原样用（HTTP 4xx 的平台 JSON 报错也在这里）；
+// 没有响应体且请求失败时，拼一条错误 JSON 返回，别让调用方拿到空串（发送错误日志只剩空白）。
+static QString postTextOrError(const RawReply &r)
+{
+    if (!r.body.isEmpty()) return QString::fromUtf8(r.body);
+    const bool httpOk = (r.httpStatus >= 200 && r.httpStatus < 300);
+    if (r.error == QNetworkReply::NoError && httpOk) return QString();   // 成功但空体：保持原样
+
+    QString why;
+    if (r.error == QNetworkReply::OperationCanceledError)
+        why = QStringLiteral("请求超时或被中止");
+    else if (r.error != QNetworkReply::NoError)
+        why = r.errorString.isEmpty() ? QStringLiteral("网络错误(%1)").arg(static_cast<int>(r.error)) : r.errorString;
+    else if (r.httpStatus > 0)
+        why = QStringLiteral("HTTP %1").arg(r.httpStatus);
+    else
+        why = QStringLiteral("无响应");
+    if (r.httpStatus > 0 && r.error != QNetworkReply::NoError)
+        why += QStringLiteral("，HTTP %1").arg(r.httpStatus);
+
+    QJsonObject obj;
+    obj["message"] = QStringLiteral("请求失败：") + why;
+    return QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+}
+
 
 
 // 在文件头部包含 WinHttpClient 封装
@@ -2666,8 +2707,8 @@ QString QQBotClient::PostSync(const QString &url, const QByteArray &jsonData, co
     } else {
         headers.insert("Content-Type", contentType);
     }
-    std::future<QByteArray> future = NetManager::instance()->post(url, jsonData, headers, timeoutMs);
-    QString resp = netWaitSync(future, "PostSync");
+    std::future<RawReply> future = NetManager::instance()->postRaw(url, jsonData, headers, timeoutMs);
+    QString resp = postTextOrError(netWaitRaw(future, "PostSync"));
     // token 刷新改由主线程定时任务（onRefreshReplyFinished）统一处理，这里不再救火重发
     return resp;
 
@@ -2688,8 +2729,8 @@ QString QQBotClient::PostSync(const QString &url, const QJsonObject &jsonData,
     QJsonObject currentJson = jsonData;
 
     QByteArray jsonbyte = QJsonDocument(currentJson).toJson(QJsonDocument::Compact);
-    std::future<QByteArray> future = NetManager::instance()->post(url, jsonbyte, headers, timeoutMs);
-    QString resp = netWaitSync(future, "PostSync(json)");
+    std::future<RawReply> future = NetManager::instance()->postRaw(url, jsonbyte, headers, timeoutMs);
+    QString resp = postTextOrError(netWaitRaw(future, "PostSync(json)"));
 
     // token 刷新改由主线程定时任务（onRefreshReplyFinished）统一处理，这里不再救火重发
 
@@ -2697,8 +2738,8 @@ QString QQBotClient::PostSync(const QString &url, const QJsonObject &jsonData,
 
         currentJson["msg_seq"] = m_info->message_sent + m_info->message_received;
         jsonbyte = QJsonDocument(currentJson).toJson(QJsonDocument::Compact);
-        future = NetManager::instance()->post(url, jsonbyte, headers, timeoutMs);
-        resp = netWaitSync(future, "PostSync(msg_seq 重发)");
+        future = NetManager::instance()->postRaw(url, jsonbyte, headers, timeoutMs);
+        resp = postTextOrError(netWaitRaw(future, "PostSync(msg_seq 重发)"));
         return resp;
     }
     return resp;

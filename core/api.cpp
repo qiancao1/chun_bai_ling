@@ -1127,20 +1127,7 @@ const char* myCallbackA(const char* uuid, int apiId, int appid, const char* _1, 
 static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const char* _1, const char* _2,
                        const char* _3, const char* _4, const char* _5,
                        const char* _6, const char* _7, const char* _8) {
-    // ⚠⚠ 必须是 thread_local，不能用进程级 static —— 本函数是**真并发**入口：
-    //   · JS 插件：node_plugin_manager 用 QThreadPool::globalInstance()->start() 在 worker 线程里调；
-    //   · Python：myCallbackA 先 py::gil_scoped_release，多个 Python 线程可以真并发进来；
-    //   · 上传 / 异步回执：也都在 worker 线程。
-    //   进程级 static 的后果不只是"内容被覆盖"：A 线程执行 result = 大 JSON 触发 realloc 时，
-    //   旧缓冲被释放，B 线程手里刚拿到的 c_str() 会**立刻悬空**（读到已释放内存）。
-    //   thread_local 之后每线程各一份，谁也不会覆盖谁；返回的指针就是交给调用方的那个（只读）。
-    //   契约：**框架持有，调用方只读、不释放**；有效期 = 本线程下一次调用，线程退出即销毁。
-    //   所有调用方都是"拿到就拷"（pybind / QString::fromUtf8 / std::string / 各语言 SDK），
-    //   所以这个有效期从来不是问题；也正因为不分配，旧插件不可能泄漏。
-    //   ⚠ 别被写法骗了：`static thread_local` 里的 static **不是**「全局一份」，它只表示存储期；
-    //     真正起作用的是 thread_local —— 每个线程**各自**一个独立的 std::string，互不覆盖、互不 realloc。
-    //     （这里必须带 static：下面 11 个出口都是 `return result.c_str()`，局部变量在 return 时析构，
-    //       返回的指针会立刻悬空，所以它的生命周期必须比函数调用长。）
+
     static thread_local std::string result="{}";
     result="{}"; //初始化（只清内容，capacity 保留）
      //qDebug() << "apiid:"<< apiId << " appid:"<< appid << " _1:" << _1 << "_2" <<_2 << "_3"<<_3 << "_4"<<_4 << "_5"<<_6 << "_7"<<_7 ;
