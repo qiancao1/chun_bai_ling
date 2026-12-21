@@ -116,7 +116,6 @@ static QString buildGSystem()
 3.用户可能并不喜欢 /开头的指令 你可以先询问再 一般来说不会以/开头
 4.你可以需要 在main.py中 get_plugin_info 的 description 包含指令 因为并不是所有用户都看得懂代码 所以直接说明指令 当然 description 支持md格式文本 是 QTextEdit
 5.请在 返回的文本中 多添加[指令]() 等文本 因为在QQ点击这个标签可以快捷插入聊天框
-
 6.艾特语法是 <@id> 如 "<@"+msg.user+">
 7.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
 8.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
@@ -125,6 +124,7 @@ static QString buildGSystem()
 11.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
 12.制图请使用 PIL 制图库
 13.编写插件允许发送 LaTeX 格式文本 进行布局ui
+14.目录有个qiancao_api.py 里面有一些可以操作框架的操作 你可以看看 前提是打开 webhook ws 才能处理指令
 ========
 #文件目录 不要执行cmd查看目录 也不要读 ai对话.json（那是你的上下文存档文件）
 要看有哪些文件、各文件里有什么函数 调 list_files（给文件名 大小 py 还会列 def/class） 要看具体内容再 read_file
@@ -12154,6 +12154,9 @@ static QString qqCmdHelp()
         "[#中断]()  停掉正在跑的这轮\n"
         "[#ai审核]()  重发待确认的命令\n"
         "[#审核 自动]()  审核方式：自动 / 不审核 / 每次\n"
+        "[#屏蔽思考]()  不在 QQ 发深度思考（[#显示思考]() 恢复）\n"
+        "[#屏蔽工具]()  不在 QQ 发工具调用提示（[#显示工具]() 恢复）\n"
+        "[#转发设置]()  看当前屏蔽了什么\n"
         "[#新对话]()\n"
         "[#对话列表]()  列历史对话\n"
         "[#切换对话 2]()  按序号或标题里的字\n"
@@ -12499,8 +12502,10 @@ void AppWindow::qqFlushSay(const QString &reason, const QString &content)
     //    以前直接甩裸文本，带 * _ ` 的思考很容易被吃掉/整条发不出去）。
     //    上限 2048 字节：QQ 单条 1600 字左右会被拒，中文 682 字 ≈ 2048 字节，留足余量。
     //    短于 50 字的不发 —— 工具轮一轮一条「嗯，先看看文件」会刷屏，没信息量。
+    //    #屏蔽思考 关掉后整段跳过（默认开，g_config 没这个键也当开）。
     const QString r = reason.trimmed();
-    if (r.size() >= 50) {
+    const bool showThink = g_config.value(QStringLiteral("ai_qq_show_think")).toBool(true);
+    if (showThink && r.size() >= 50) {
         const int kMaxBytes = 2048;
         QString head;
         int used = 0;
@@ -12535,9 +12540,13 @@ void AppWindow::qqFlushTools()
 
     if (!m_qqFromQq || qqTargetId().isEmpty()) return;
 
+    // #屏蔽工具：🔧 摘要和「跑了这段 python/命令」代码块都不发（画好的图照发）。
+    // 默认开（g_config 没这个键也当开）。
+    const bool showTools = g_config.value(QStringLiteral("ai_qq_show_tools")).toBool(true);
+
     // 工具：只报「调了什么」；写/改文件顺带带改了几行（+18 −15 那种）。
     // **工具返回的内容一律不发** —— 用户明确不要，几千字刷屏没意义。
-    if (!tools.isEmpty()) {
+    if (showTools && !tools.isEmpty()) {
         QStringList shown = tools.mid(0, 8);
         QString s = QStringLiteral("🔧 ") + shown.join(QStringLiteral("、"));
         if (tools.size() > shown.size()) s += QStringLiteral(" 等 %1 个").arg(tools.size());
@@ -12545,8 +12554,10 @@ void AppWindow::qqFlushTools()
     }
 
     // 执行类工具跑的内容（代码块）：QQ 上只看「试跑一段」等于不知道跑了啥
-    for (const QString &c : code)
-        qqSendText(c, false);                // 代码块的三反引号不能被按行拆开
+    if (showTools) {
+        for (const QString &c : code)
+            qqSendText(c, false);            // 代码块的三反引号不能被按行拆开
+    }
 
     // 画成功的图：直接甩给 QQ（[image,path=本地绝对路径] 框架会自己上传）
     if (!imgs.isEmpty()) {
@@ -12831,6 +12842,54 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
                      now ? QStringLiteral("📱 QQ 进入对话模式（%1）").arg(sendId.left(10))
                          : QStringLiteral("📱 QQ 退出对话模式"));
         return true;
+    }
+
+    // ── 转发内容开关：#屏蔽思考 / #显示思考 / #屏蔽工具 / #显示工具 / #转发设置 ──
+    // 只管 QQ 上发不发（电脑端不受影响）；配置存 g_config（ai_qq_show_think / ai_qq_show_tools，默认 true）。
+    {
+        const QString k = c.simplified();
+        const bool aboutThink = k.contains(QStringLiteral("思考"));
+        const bool aboutTools = k.contains(QStringLiteral("工具"));
+        const bool statusCmd = (k == QStringLiteral("转发设置") || k == QStringLiteral("显示设置")
+                                || k == QStringLiteral("当前设置") || k == QStringLiteral("转发内容"));
+        if (aboutThink || aboutTools || statusCmd) {
+            const bool wantOff = k.contains(QStringLiteral("屏蔽")) || k.contains(QStringLiteral("隐藏"))
+                                 || k.contains(QStringLiteral("关闭")) || k.contains(QStringLiteral("关掉"))
+                                 || k.contains(QStringLiteral("不看")) || k.contains(QStringLiteral("别发"))
+                                 || k.contains(QStringLiteral("不发"));
+            const bool wantOn = k.contains(QStringLiteral("显示")) || k.contains(QStringLiteral("开启"))
+                                || k.contains(QStringLiteral("打开")) || k.contains(QStringLiteral("恢复"))
+                                || k.contains(QStringLiteral("发送")) || k.contains(QStringLiteral("允许"));
+            const bool changed = wantOff || wantOn;
+            const bool showWant = wantOff ? false : true;     // 「不发送」同时含两个词时按关处理
+            if (changed) {
+                if (aboutThink) g_config[QStringLiteral("ai_qq_show_think")] = showWant;
+                if (aboutTools) g_config[QStringLiteral("ai_qq_show_tools")] = showWant;
+                saveConfig();
+            }
+            const bool thinkOn = g_config.value(QStringLiteral("ai_qq_show_think")).toBool(true);
+            const bool toolsOn = g_config.value(QStringLiteral("ai_qq_show_tools")).toBool(true);
+            QString msg;
+            if (changed) {
+                if (aboutThink)
+                    msg += showWant ? QStringLiteral("✅ 已恢复发送深度思考。\n")
+                                    : QStringLiteral("✅ 已屏蔽深度思考（QQ 里不再发 🧠 思考那段）。\n");
+                if (aboutTools)
+                    msg += showWant ? QStringLiteral("✅ 已恢复发送工具调用提示。\n")
+                                    : QStringLiteral("✅ 已屏蔽工具调用提示（QQ 里不再发 🔧 摘要和跑的代码）。\n");
+                msg += QLatin1Char('\n');
+            }
+            msg += QStringLiteral("当前 QQ 转发内容：\n"
+                                  "- 深度思考：%1\n"
+                                  "- 工具调用提示：%2\n"
+                                  "（正文、图片、命令确认始终会发；屏蔽只影响 QQ，电脑端照常显示）")
+                       .arg(thinkOn ? QStringLiteral("发送（[#屏蔽思考]() 关掉）")
+                                    : QStringLiteral("已屏蔽（[#显示思考]() 恢复）"),
+                            toolsOn ? QStringLiteral("发送（[#屏蔽工具]() 关掉）")
+                                    : QStringLiteral("已屏蔽（[#显示工具]() 恢复）"));
+            qqSendText(msg);
+            return true;
+        }
     }
 
     // ── 工作台指令（这几个不弹框，直接做）──

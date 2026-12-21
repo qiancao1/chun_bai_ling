@@ -234,7 +234,8 @@ private:
 
     // ── QQ 转发：把工作台搬到手机 QQ 私聊里用 ──────────────────────────
     // 设置项（g_config）：ai_qq_forward 开关 / ai_qq_appid 机器人号 / ai_qq_openid 对方 id /
-    //                    ai_qq_mode 对话模式（用户在 QQ 里发「切换对话模式」开或关，重启保留）。
+    //                    ai_qq_mode 对话模式（用户在 QQ 里发「切换对话模式」开或关，重启保留）/
+    //                    ai_qq_show_think、ai_qq_show_tools 转发内容开关（默认 true，#屏蔽思考/#屏蔽工具 改）。
     // 绑定：谁打开这个开关，谁就接管（全局唯一，后开的顶掉先开的）；关掉或关窗就交还。
     // 收取：私聊 + appid 对 + id 对 + 对话模式开着 → 这条消息整条交给工作台，
     //       不走内置指令 / 插件（钩子在 core/global.cpp 的 Messages 里）。
