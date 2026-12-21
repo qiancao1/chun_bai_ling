@@ -799,13 +799,14 @@ QString QQBotClient::send_messages_ark(int type, const QString &openid,const QSt
     auto [index, realMsgId] = splitWrappedMsgId(msgid, type);
 
     QJsonObject json;
-    if(ark.value("template_id")==0)
+    if(ark["template_id"].toInt()!=0)
     {
-        json["msg_type"] = 8;
-        json["card"] = ark;
-    }else{
         json["msg_type"] = 3;
         json["ark"] = ark;
+    }else{
+        json["msg_type"] = 8;
+        json["card"] = ark;
+
     }
     initjgt(type,json, prompt_keyboard, "", realMsgId, is_wakeup, seq_index,ctx.index);
     QString url = get_url(type, openid, "messages");

@@ -87,12 +87,12 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.3.284"
-#define APP_BUILD_NUMBER 284
+#define APP_VERSION_STR "v1.7.3.285"
+#define APP_BUILD_NUMBER 285
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.3.284  (2026-12-21)
+## v1.7.3.285  (2026-12-21)
 - 增加 对新版Ark的支持
 - 优化 agent对网页功能的扩展 转发手机支持 屏蔽思考 工具调用了
 

@@ -413,7 +413,7 @@ class QQApi:
         发送 ARK 卡片消息。
         :type_: 消息类型，0=群聊，1=频道，2=私聊，3=频道私聊
         :openid: 接收者 openid
-        :ark: ARK 数据（字典或 JSON 字符串） pic_url url 等 可尝试为空  {"content":{"description":"深圳 多云转晴 24°C~32°C，紫外线强，注意防晒","pic_url":"https://xx.png","title":"今日天气预报","url":"https://xxx"},"type":"tuwen"}
+        :ark: ARK 数据（字典或 JSON 字符串） {"content":{"description":"深圳 多云转晴 24°C~32°C，紫外线强，注意防晒","pic_url":"https://xx.png","title":"今日天气预报","url":"https://xxx"},"type":"tuwen"}
         :msgid: 消息ID，空字符串表示主动模式
         :is_wakeup: 是否为私聊的唤醒消息（与 msgid 互斥，仅私聊有效）
         :recall_sec: 发送后多少秒**自动撤回**（0 = 不撤，上限 110）。
@@ -3118,6 +3118,27 @@ AppWindow::AppWindow(const QString &path,QWidget *parent) : QWidget(parent), m_d
         if (!m_dir.isEmpty() && !m_dir.endsWith('/')) m_dir += '/';
     }
 
+    // 最后选中的会话（配置 ai_last_session）：重启后接回上次那条，连带它的插件目录一起恢复，
+    // 不然会退回列表第一条/第一个项目（手机 QQ 转发也跟着跑错项目）。
+    {
+        const QString lastId = g_config.value(QStringLiteral("ai_last_session")).toString().trimmed();
+        if (!lastId.isEmpty() && lastId != QLatin1String("__new_chat__")) {
+            QFile sf(sessionsDir() + QLatin1Char('/') + lastId + QStringLiteral(".json"));
+            if (sf.open(QIODevice::ReadOnly)) {
+                const QString d = QJsonDocument::fromJson(sf.readAll()).object()
+                                      .value(QStringLiteral("dir")).toString();
+                sf.close();
+                if (!d.isEmpty()) {
+                    const QString nd = aiDirReBase(d);
+                    if (QDir(nd).exists()) {
+                        m_dir = nd;
+                        if (!m_dir.endsWith('/')) m_dir += '/';
+                    }
+                }
+            }
+        }
+    }
+
     applyStyle();
 
     QVBoxLayout *root = new QVBoxLayout(this);
@@ -4320,8 +4341,30 @@ void AppWindow::Folder()
     QString sid, sessFile;
     bool wantBlank = false;          // 明确点过「新对话」→ 打开时给空白，不自动捡最近的会话
     if (!m_dir.isEmpty()) {
-        sid = sessionIdForDir(m_dir);
-        if (sid == QLatin1String(kSessionNewChatTag)) { sid.clear(); wantBlank = true; }
+        // 配置里「最后选中的会话」优先（重启后接回上次点的那条；_state.json 丢了也还在）。
+        // 只认属于当前插件目录的，跨目录点过别的会话时以会话自己的 dir 为准（构造里已按它设 m_dir）。
+        const QString lastId = g_config.value(QStringLiteral("ai_last_session")).toString();
+        if (lastId == QLatin1String(kSessionNewChatTag)) {
+            wantBlank = true;
+        } else if (!lastId.isEmpty()) {
+            const QString lf = sessionsDir() + QLatin1Char('/') + lastId + QStringLiteral(".json");
+            if (QFileInfo::exists(lf)) {
+                QFile lq(lf);
+                if (lq.open(QIODevice::ReadOnly)) {
+                    const QString ld = QJsonDocument::fromJson(lq.readAll()).object()
+                                           .value(QStringLiteral("dir")).toString();
+                    lq.close();
+                    if (ld.isEmpty() || normPlugDir(aiDirReBase(ld)) == normPlugDir(m_dir)) {
+                        sid = lastId;
+                        sessFile = lf;
+                    }
+                }
+            }
+        }
+        if (sid.isEmpty() && !wantBlank) {
+            sid = sessionIdForDir(m_dir);
+            if (sid == QLatin1String(kSessionNewChatTag)) { sid.clear(); wantBlank = true; }
+        }
         if (!sid.isEmpty()) {
             sessFile = sessionsDir() + QLatin1Char('/') + sid + QStringLiteral(".json");
             if (!QFileInfo::exists(sessFile)) { sid.clear(); sessFile.clear(); }
@@ -4429,6 +4472,11 @@ void AppWindow::Folder()
         ? QString()
         : QString::fromUtf8(QJsonDocument(usage).toJson(QJsonDocument::Compact));
     updateTokenStatus();
+
+    // 把「这个目录最后选中的会话」同步回配置（切目录 / 新对话 / 自动捡最近一条都要记），
+    // 否则重启后 ai_last_session 还指着别的目录的旧会话。
+    if (!m_dir.isEmpty())
+        rememberSessionId(m_dir, wantBlank ? QString::fromLatin1(kSessionNewChatTag) : m_sessionId);
 
     renderMessages();
     reloadHistory();
@@ -4734,6 +4782,13 @@ void AppWindow::rememberSessionId(const QString &dir, const QString &id)
 {
     const QString key = normPlugDir(dir);
     if (key.isEmpty()) return;
+
+    // 同步「最后选中的会话」到配置：重启时按它恢复（跨插件目录也接得上），
+    // 不只靠 _state.json（那份丢了/目录没记上时重启会退回列表第一条）。
+    if (g_config.value(QStringLiteral("ai_last_session")).toString() != id) {
+        g_config[QStringLiteral("ai_last_session")] = id;
+        saveConfig();
+    }
 
     QDir().mkpath(sessionsDir());
     QJsonObject st;
@@ -12828,8 +12883,11 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
             // 进来先把「现在在哪个对话 + 能发什么指令」交代清楚，省得手机上全靠猜
             QString reply = QStringLiteral(
                 "已进入对话模式 ✅ 之后你发的每句话都直接交给 AI。\n"
-                "当前对话：%1\n\n");
-            reply = reply.arg(m_sessionId.isEmpty()
+                "当前项目：%1\n"
+                "当前对话：%2\n\n");
+            reply = reply.arg(m_dir.isEmpty() ? QStringLiteral("(还没选)")
+                                              : sessionFolderName(m_dir, QString()))
+                         .arg(m_sessionId.isEmpty()
                                   ? QStringLiteral("(还没开，发 [#新对话]() 建一条)")
                                   : QStringLiteral("[%1]()").arg(qqMdSafe(
                                         m_sessionTitle.isEmpty() ? m_sessionId : m_sessionTitle)));
