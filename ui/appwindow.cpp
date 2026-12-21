@@ -3175,8 +3175,12 @@ AppWindow::AppWindow(const QString &path,QWidget *parent) : QWidget(parent), m_d
     m_liveTimer->setSingleShot(true);
     connect(m_liveTimer, &QTimer::timeout, this, &AppWindow::flushLiveChunk);
 
-    reloadHistory();
-    if(!m_dir.isEmpty()) Folder();
+    // 启动时不在构造函数里同步扫会话/读历史 —— 那会把主窗口卡在首帧之前。
+    // 交给定时器：先让界面显示出来，再加载历史并接回上次选中的会话。
+    QTimer::singleShot(150, this, [this]() {
+        reloadHistory();
+        if (!m_dir.isEmpty()) Folder();
+    });
 
     // 程序退出（主窗口关掉 → 事件循环结束）时再补一次落盘。
     // 用一个「快照」变量：退出阶段控件已经在拆，别再碰别的成员。
