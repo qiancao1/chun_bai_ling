@@ -3177,7 +3177,7 @@ void ChatPage::onSendClicked()
     }
     QString text = inputEdit->toHtml();
     QString t2= inputEdit->toPlainText();
-    qDebug() <<t2;
+    //qDebug() <<t2;
     const QStringList list = takeAllTextMiddle(text,"<img src=\"","\" alt=\"本地图片\" width=\"64\" />",false);
     for(const auto &t : list)
     {

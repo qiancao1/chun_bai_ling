@@ -6173,9 +6173,9 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
                                       /*multiPart=*/infos.size() > 1);
             }
         }
-        qDebug () << text;
+        //qDebug () << text;
         text.remove(info.start, info.length);
-        qDebug() <<text;
+        //qDebug() <<text;
     }
 
     return response;

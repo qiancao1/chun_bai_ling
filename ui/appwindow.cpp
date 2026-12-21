@@ -60,6 +60,7 @@
 #include <QVector>
 #include <QLocale>
 #include <QHash>
+#include <QSet>
 #include <qshortcut.h>
 #include "netmanager.h"
 #if QT_VERSION < QT_VERSION_CHECK(6,0,0)
@@ -93,7 +94,7 @@ static QString buildGSystem()
 {
     QString s;
     s.reserve(80000);
-    s += QStringLiteral(R"QZS0(注意 生成的插件是md语法 请 尽量使用[]() 【排版 是 [6字]() [6字]() 不要一行太多内容】 ButtonGroup(类生成按钮) 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
+    s += QStringLiteral(R"QZS0(注意 生成的插件是md语法 请 尽量使用[]() 【排版 是 [6字]() [6字]() 不要一行太多内容】 ButtonGroup(api.send_msgEx(msg,回复内容+ButtonGroup.to_json())) 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
 =======重要提示
 1.请分多个py文件 写出 因为 当某个文件需要修改 像ui 这种可能频繁修改添加ui的 如果内容太多就很麻烦 这个由你决定
 2.由于环境是 q.qq.com腾讯官方机器人 开放给qq所有人使用 用户可能比较多 你可能需要使用数据库来存数据 你可以用sqlite 以及其他数据库
@@ -115,15 +116,15 @@ static QString buildGSystem()
 3.用户可能并不喜欢 /开头的指令 你可以先询问再 一般来说不会以/开头
 4.你可以需要 在main.py中 get_plugin_info 的 description 包含指令 因为并不是所有用户都看得懂代码 所以直接说明指令 当然 description 支持md格式文本 是 QTextEdit
 5.请在 返回的文本中 多添加[指令]() 等文本 因为在QQ点击这个标签可以快捷插入聊天框
-6.使用下面ButtonGroup 类创建按钮 api.send_msgEx(msg,回复内容+ButtonGroup.to_json()) 发送按钮
-7.艾特语法是 <@id> 如 "<@"+msg.user+">
-8.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
-9.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
-10.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
-11.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
-12.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
-13.制图请使用 PIL 制图库
-14.允许发送 LaTeX 格式文本 进行布局ui
+
+6.艾特语法是 <@id> 如 "<@"+msg.user+">
+7.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
+8.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
+9.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
+10.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
+11.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
+12.制图请使用 PIL 制图库
+13.编写插件允许发送 LaTeX 格式文本 进行布局ui
 ========
 #文件目录 不要执行cmd查看目录 也不要读 ai对话.json（那是你的上下文存档文件）
 要看有哪些文件、各文件里有什么函数 调 list_files（给文件名 大小 py 还会列 def/class） 要看具体内容再 read_file
@@ -131,7 +132,7 @@ static QString buildGSystem()
 它不再自动出现在上下文里。要接上上次进度 就 read_file 读一次 AI笔记.md
 做完一件事 定了方案 踩了坑 就调 write_note 记一行 只记结论 别记过程流水账
 ========
-查资料：先用 byss 搜，再用 llwye 读具体页面。长文档别整页读，用 llwye 的 p2 关键词只取相关段落。
+查资料：先用 byss 搜，再用 llwye 读具体页面。llwye 首行是 fetch 摘要（状态码/类型/大小/重定向/耗时），先看它判断值不值得深读；正文太少/疑似兜底页会有警告，别把软404当数据——标了「软404（404错误页）」就说明路径不存在，别再猜它的JSON接口；p3 可给小值（最小200）当试读。别整页塞进上下文：p2 写提示词让审核模型提取；长文被截断就填 p5 续读偏移接着读；只要链接用 p4=links，列表页成表用 p4=table，结构化提取用 p4=css=选择器或 p4=re=正则（re= 正文没匹配会自动改在源码匹配）；JSON 会自动出字段摘要；同一 URL 再读没变只回一句、有变只给 diff（要全文 p4=force）；p1 写多行 URL 是批量。p2 留空才返回正文 markdown。
 要图片（插件图标、插图、帮助图）就调 draw_image，它会存进插件目录并给回相对路径；别自己编 base64，也别假设文件已经存在。
 图要指定比例就给 p3（16:9、9:16、1:1、横图、竖图）；这个绘图模型只认比例，像素只是参考。
 要改图/图生图（去背景、换风格、照着这张改）就把原图路径放 p4（相对插件目录、可多张、也可 http），提示词写清楚改成什么样。
@@ -241,18 +242,37 @@ async def ping2(msg):
 def set_plugin_path(path):
     """与main.py目录 相当于 {path}main.py 带\或者 /结尾 根据系统而定 如果有与文件同目录 可记录路径"""
     ...
-def get_config_list():
-    """
-    在框架直接创建ui 适合那些轻量插件 单个开关 不想创建ui等插件 本函数可不写到main.py
-    "[{\"desc\":\"示例配置\",\"type\":\"input\",\"id\":\"demo\",\"default\":\"xxx\"},"
-    "{\"desc\":\"自动发送\",\"type\":\"checkbox\",\"id\":\"auto_send\",\"default\":\"1\"},"
-    "{\"desc\":\"立即重载\",\"type\":\"button\",\"id\":\"reload\",\"default\":\"\"}]";
-    """
-    ...
 
-def set_config_value(id,value):
-    """ 都是字符串参数 id是 上面那个函数 给的  value 根据类型 如果是输入框这里将是输入框数据 checkbox 类型是01 代表是否打勾 按钮这里是空 本函数可不写到main.py 成功返回空帮我 失败返回失败文本"""
-    ...
+def get_config_list(): #本函数可不写到main.py
+    """返回配置面板的控件清单。TODO: 换成你自己的配置项。
+
+    四种控件各给一条示例，按需增删：
+        input    单行输入框，default 是初始文本
+        checkbox 复选框，default 用 "0" / "1"
+        image    图片项，default 给本地路径或 http(s) 链接（面板显示 32×32 缩略图、点开看原图）。
+                 平时不回调；点「获取图片」时框架调 set_config_value(id, "") 让插件刷新
+                 （插件重新生成 / 换图后返回 ""，框架重建面板重读；返回错误会弹给用户）
+        button   按钮，default 留空串，点了就走 set_config_value
+                 value 是「面板内容」的 JSON 文本（如 {"demo": "xxx"}）。
+                 想只收一组：给按钮和那些项都写同一个 "group"；
+                 不写 group 就收整个面板
+    """
+    return [
+        # group="A"：把它归到 A 组
+        {"desc": "示例配置", "type": "input", "id": "demo", "default": "xxx", "group": "A"},
+        {"desc": "自动发送", "type": "checkbox", "id": "auto_send", "default": "1"},
+        # 图片项：default 给本地路径或 http(s) 链接（不存在就显示空框，不报错）；
+        # 点「获取图片」时框架会调 set_config_value("qr", "") 让插件刷新
+        {"desc": "二维码", "type": "image", "id": "qr", "default": "C:/path/to/qrcode.png"},
+        # 这个按钮也在 A 组 → 点下去只收 A 组的项（demo），不会带上 auto_send
+        {"desc": "保存本组", "type": "button", "id": "save_a", "group": "A"},
+        # 这个按钮没写 group → 点下去收整个面板
+        {"desc": "立即重载", "type": "button", "id": "reload", "default": ""},
+    ]
+
+def set_config_value(id,value): #本函数可不写到main.py
+    """ 都是字符串参数 id是 上面那个函数 给的  value 根据类型 如果是输入框这里将是输入框数据 checkbox 类型是01 代表是否打勾 按钮这里是空 """
+    return "保存成功" #不想弹提示返回空
 
 
 def get_plugin_info(uuid):
@@ -270,7 +290,7 @@ def get_plugin_info(uuid):
         "event":[{"key":"GROUP_MEMBER_ADD","fun":""}],
         #与 @equals 等注册方式 二选一 也可以并存 但是Ai 写代码 我建议你使用 get_plugin_info 因为 工具提供了一个 替换方法 方便ai在不重写整个文件替换方法 但是 没法替换指令 当然你使用 get_plugin_info 添加指令 就可以替换这个函数 进行小范围写个 同时可以让用户 方便查看写了什么指令
         "equals": [ #相等
-            {"key": "/ping", "fun": "on_ping"}
+            {"key": "/ping", "fun": "on_ping","role": 0} #role 为触发人等级 -1禁用 0全部 1后台管理 2机器人管理 3群主 4群管理员 5群内代管 【输入4 代表 权限小于等于4都可以执行 】
         ],
         "contains": [
             #{"key": "天气", "fun": "on_weather", "case_sensitive": False}
@@ -393,7 +413,7 @@ class QQApi:
         发送 ARK 卡片消息。
         :type_: 消息类型，0=群聊，1=频道，2=私聊，3=频道私聊
         :openid: 接收者 openid
-        :ark: ARK 数据（字典或 JSON 字符串）
+        :ark: ARK 数据（字典或 JSON 字符串） pic_url url 等 可尝试为空  {"content":{"description":"深圳 多云转晴 24°C~32°C，紫外线强，注意防晒","pic_url":"https://xx.png","title":"今日天气预报","url":"https://xxx"},"type":"tuwen"}
         :msgid: 消息ID，空字符串表示主动模式
         :is_wakeup: 是否为私聊的唤醒消息（与 msgid 互斥，仅私聊有效）
         :recall_sec: 发送后多少秒**自动撤回**（0 = 不撤，上限 110）。
@@ -1053,12 +1073,13 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("pypip"))            return QStringLiteral("📦 装依赖");
     if (name == QLatin1String("byss"))             return QStringLiteral("🌐 搜 ") + clip(p1, 16);
     if (name == QLatin1String("llwye")) {
-        // 同一个页面的两次查看要分得清：带上搜索词（网页很大时只看了搜到的那几行）
-        QString kw = o.value(QStringLiteral("p2")).toString().trimmed();
-        if (kw.isEmpty()) kw = o.value(QStringLiteral("keyword")).toString().trimmed();
-        if (kw.isEmpty()) kw = o.value(QStringLiteral("kw")).toString().trimmed();
+        // p2 现在是「让审核模型提取什么」的提示词：标签上带出来，两次打开同一页才分得清
+        QString pmt = o.value(QStringLiteral("p2")).toString().trimmed();
+        if (pmt.isEmpty()) pmt = o.value(QStringLiteral("prompt")).toString().trimmed();
+        if (pmt.isEmpty()) pmt = o.value(QStringLiteral("question")).toString().trimmed();
+        if (pmt.isEmpty()) pmt = o.value(QStringLiteral("query")).toString().trimmed();
         return QStringLiteral("🌐 打开 ") + clip(p1, 20)
-             + (kw.isEmpty() ? QString() : QStringLiteral(" · 搜「%1」").arg(clip(kw, 10)));
+             + (pmt.isEmpty() ? QString() : QStringLiteral(" · 提取「%1」").arg(clip(pmt, 10)));
     }
     if (name == QLatin1String("loadimg")) {
         static const QRegularExpression reImg(QStringLiteral(R"(\(([^)]+)\))"));
@@ -1176,24 +1197,7 @@ void AppWindow::addToolChip(const QString &name, const QString &args, const QStr
         html += QStringLiteral("<div style='font-size:12px; font-family:Consolas,monospace;'>%1</div>")
                     .arg(diffHtml);
     }
-    // 网页查看带搜索词时把命中行标出来 —— 满屏片段里不标一下，根本看不出哪行是搜索行
     QString resultHtml = result.toHtmlEscaped();
-    if (name == QLatin1String("llwye")) {
-        const QJsonDocument ad = QJsonDocument::fromJson(args.toUtf8());
-        const QJsonObject ao = normalizeToolArgs(name, ad.object());
-        const QString kw = ao.value(QStringLiteral("p2")).toString().trimmed();
-        if (!kw.isEmpty() && result.contains(kw, Qt::CaseInsensitive)) {
-            QStringList hlines;
-            for (const QString &ln : result.split(QLatin1Char('\n'))) {
-                if (ln.contains(kw, Qt::CaseInsensitive))
-                    hlines << QStringLiteral("<span style='background:#FFE9A8; font-weight:600;'>%1</span>")
-                                  .arg(ln.toHtmlEscaped());
-                else
-                    hlines << ln.toHtmlEscaped();
-            }
-            resultHtml = hlines.join(QLatin1Char('\n'));
-        }
-    }
     html += QStringLiteral("<div style='color:#9A9384; font-size:12px; margin-top:8px;'>返回</div>");
     html += QStringLiteral("<pre style='background:#F7F3EC; color:#3A4048; padding:8px;"
                            " white-space:pre-wrap; font-size:12px;'>%1</pre>")
@@ -4165,6 +4169,8 @@ void AppWindow::updateSendBtn()
 // 以前只在 onStreamFinished 里写一次 → 重开程序 / 切目录 / 点历史会话全是空白。
 // 现在启动、Folder()、openSession()、clearChat()、跑完一轮都走这里刷一遍，
 // 而且数字本身是从会话文件里读回来的（sxw["usage"]），关掉再开也还在。
+static int estMsgTokens(const QJsonObject &m);   // 定义在后面「上下文预算估算 + 压缩」一节
+
 void AppWindow::updateTokenStatus()
 {
     if (!m_statusLabel) return;
@@ -4174,30 +4180,61 @@ void AppWindow::updateTokenStatus()
     const int hitTok = m_prompt_tokens_details;
     const double rate = inTok > 0 ? (hitTok * 100.0 / inTok) : 0.0;
 
+    // 当前上下文长度：口径和 maybeCompressContext 一致（优先用上次真实 prompt_tokens 做基线 +
+    // 之后新增消息的估算，与纯估算取大；换会话/删过消息导致基线对不上时退回纯估算）。
+    // 分母是左栏「上下文」预算（ai_ctx_budget），超了下一轮就会压缩。
+    int budgetTok = g_config.value(QStringLiteral("ai_ctx_budget")).toInt(300000);
+    if (budgetTok < 20000) budgetTok = 20000;
+    qint64 ctxTok = 0;
+    if (sxw.contains(QStringLiteral("messages")) && sxw[QStringLiteral("messages")].isArray()) {
+        const QJsonArray msgs = sxw[QStringLiteral("messages")].toArray();
+        qint64 estAll = 0;
+        for (const QJsonValue &v : std::as_const(msgs)) estAll += estMsgTokens(v.toObject());
+        ctxTok = estAll;
+        if (m_lastPromptTokens > 0 && m_lastSentMsgCount > 0 && m_lastSentMsgCount <= msgs.size()) {
+            qint64 tail = 0;
+            for (int i = m_lastSentMsgCount; i < msgs.size(); ++i)
+                tail += estMsgTokens(msgs.at(i).toObject());
+            const qint64 realBased = static_cast<qint64>(m_lastPromptTokens) + m_lastCompletionTokens + tail;
+            if (realBased <= estAll * 3 && realBased * 3 >= estAll)
+                ctxTok = qMax(realBased, estAll);
+        }
+    }
+    const double ctxPct = budgetTok > 0 ? (ctxTok * 100.0 / budgetTok) : 0.0;
+    const QString ctxTxt = QStringLiteral("%1/%2k")
+                               .arg(formatTokens(static_cast<int>(qMin<qint64>(ctxTok, 2147483647))),
+                                    QString::number(budgetTok / 1000));
+
     // 一行放得下的紧凑写法；没数据时缓存显示「-」，别假装命中 0%
     QString cacheTxt = inTok > 0 ? formatTokens(hitTok) : QStringLiteral("-");
     if (inTok > 0)
         cacheTxt += QStringLiteral("（%1%）").arg(QString::number(rate, 'f', 1));
 
-    m_statusLabel->setText(QStringLiteral("输入 %1 · 补全 %2 · 缓存 %3")
+    m_statusLabel->setText(QStringLiteral("输入 %1 · 补全 %2 · 缓存 %3 · 上下文 %4")
                                .arg(formatTokens(inTok),
                                     formatTokens(outTok),
-                                    cacheTxt));
+                                    cacheTxt,
+                                    ctxTxt));
 
     const QString rateTxt = inTok > 0 ? QStringLiteral(" = %1%").arg(QString::number(rate, 'f', 1))
                                       : QString();
+    const QString ctxTip = QStringLiteral("当前上下文：约 %1 token / 预算 %2k（%3%）\n"
+                                          "（估算：上次真实 prompt_tokens + 之后新增部分；"
+                                          "超过预算下一轮会自动压缩，左栏「上下文」可调）\n\n")
+                               .arg(ctxTok).arg(budgetTok / 1000)
+                               .arg(QString::number(ctxPct, 'f', 1));
     if (m_lastUsageRaw.isEmpty()) {
         m_statusLabel->setToolTip(
-            QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
-                           "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
-                           "接口这次没返回 usage 明细（连缓存字段都没有），命中率无从计算。")
+            ctxTip + QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
+                                    "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
+                                    "接口这次没返回 usage 明细（连缓存字段都没有），命中率无从计算。")
                 .arg(inTok).arg(outTok).arg(inTok + outTok)
                 .arg(hitTok).arg(inTok).arg(rateTxt));
     } else {
         m_statusLabel->setToolTip(
-            QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
-                           "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
-                           "接口原样返回的 usage：\n%7")
+            ctxTip + QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
+                                    "缓存命中 %4 / 输入 %5%6\n如果你看见缓存率很低可能是断断续续对话 或者使用中转导致的\n\n"
+                                    "接口原样返回的 usage：\n%7")
                 .arg(inTok).arg(outTok).arg(inTok + outTok)
                 .arg(hitTok).arg(inTok).arg(rateTxt,m_lastUsageRaw));
     }
@@ -5516,8 +5553,22 @@ void AppWindow::内置函数()
     内置函数("replaceFunction", "替换个py文件的某个函数代码", {"py文件名","函数名 如 my_function","替换的代码 如","类名 如果有 没有可空 如 MyClass"});
 
 
-    内置函数("byss","必应搜索，返回 标题 + 链接 + 摘要，用来找官方文档、报错原因、API 用法",QStringList() << "搜索关键词 如 原神" << "页码 1开始 如 1 可空");
-    内置函数("llwye","读网页，返回正文 markdown（保留标题层级和链接）。页面很长时用 p2 只取相关段落，别把整页塞进上下文",QStringList() << "链接 如 https://www.baidu.com" << "关键词 可空 填了就只返回包含它的段落" << "最多多少字符 可空 默认 60000");
+    内置函数("byss","必应搜索，返回标题+链接+摘要（带发布时间、链接类型[网页/PDF/视频/文档]、摘要蒸馏成最多3行）；页头会写第几页/本页条数/下一页提示",QStringList() << "搜索关键词 如 原神" << "页码 1开始 如 1 可空");
+    内置函数("llwye","浏览网页（llwye）。先看首行 fetch 摘要（状态码/类型/大小/压缩/重定向/耗时）判断值不值得深读。"
+                          "p2 提示词：整页交给审核模型提取重点，只返回结果、不塞整页；p2 留空返回正文 markdown。"
+                          "p4 模式（可空=正文）：css=选择器（如 css=#listApi article，结构化提取每个匹配节点）；"
+                          "re=正则（匹配正文；正文无匹配会自动改在 HTML 源码里再试并标注）/ rehtml=正则（匹配源码）；table=列表自动成表（article/li/tr 一行一条，自动去掉「查看文档」类按钮文字）；"
+                          "links=同域链接清单（links=all 全部）；json=JSON 美化+字段树；site=站点链接发现（robots/sitemap/首页一层）；"
+                          "force=忽略缓存强制重读。"
+                          "p5=续读起点（字符偏移：上次被截断就把它填成上次末尾继续读；css/table/links/re 时是跳过条数）。"
+                          "p1 写多行 URL（2 个以上）=批量抓取，每页只回元信息+2 行摘要。"
+                          "同一 URL 二次读：没变化只回一句提示，有变化只给差异（要全文 p4=force）。"
+                          "响应是 JSON 会自动直出字段摘要+美化；<pre> 保留为代码围栏；正文太少/疑似兜底页会给警告。",
+                     QStringList() << "链接 如 https://example.com；多行=批量（每页 2 行摘要）"
+                                   << "提示词 可空 想看/提取什么（交审核模型，只返回提取结果；留空=直接读正文）"
+                                   << "最多多少字符 可空 默认 60000，最小 200（小值可当试读；正文截断长度；批量时是总输出上限）"
+                                   << "模式或选择器 可空=正文；css=选择器 / re=正则 / rehtml=正则 / table / links / links=all / json / site / force；也可直接填数字=续读偏移"
+                                   << "续读起点 可空 默认0：字符偏移（正文/JSON 截断后续读）；css/table/links/re 时是跳过条数");
     内置函数("exec_cmd", "在操作系统命令行中执行一个指令，并返回执行结果（标准输出+标准错误）。命令会先 cd 到当前插件目录；"
                          "跑得久就把 p2 调大（默认 60 秒，最多 600），别拿它跑需要交互输入的命令（会一直等到超时）",
                          {"执行命令 注意已经自动 cd 到 py文件目录 非exe目录", "超时秒数 可空 默认60 最多600"});
@@ -5925,10 +5976,19 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
                                                  << QStringLiteral("workdir") << QStringLiteral("path"));
     } else if (name == QLatin1String("llwye")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("url") << QStringLiteral("link"));
-        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("keyword") << QStringLiteral("kw")
-                                                 << QStringLiteral("search") << QStringLiteral("query"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("prompt") << QStringLiteral("提示词")
+                                                 << QStringLiteral("提取要求") << QStringLiteral("question")
+                                                 << QStringLiteral("ask") << QStringLiteral("extract")
+                                                 << QStringLiteral("query") << QStringLiteral("keyword")
+                                                 << QStringLiteral("kw") << QStringLiteral("search"));
         fill(QStringLiteral("p3"), QStringList() << QStringLiteral("max_chars") << QStringLiteral("maxchars")
                                                  << QStringLiteral("chars") << QStringLiteral("limit"));
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("mode") << QStringLiteral("directive")
+                                                 << QStringLiteral("selector") << QStringLiteral("css")
+                                                 << QStringLiteral("rule") << QStringLiteral("command")
+                                                 << QStringLiteral("action") << QStringLiteral("op"));
+        fill(QStringLiteral("p5"), QStringList() << QStringLiteral("offset") << QStringLiteral("start")
+                                                 << QStringLiteral("skip") << QStringLiteral("from"));
     } else if (name == QLatin1String("read_log")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("keyword") << QStringLiteral("filter")
                                                  << QStringLiteral("query") << QStringLiteral("search"));
@@ -6621,26 +6681,32 @@ static QString rawReplyBrief(const RawReply &r, const QString &askedUrl)
     return why;
 }
 
-static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs = 25000)
+// 带元信息的网页请求：老调用方（fetchRawBody）照旧只拿 body；
+// llwye 用 fetchRawReply 拿状态码 / Content-Type / 重定向 / 耗时 / ETag。
+static RawReply fetchRawReply(const QString &urlIn, QString &err, int timeoutMs = 25000,
+                              const QHash<QString, QString> &extraHeaders = QHash<QString, QString>())
 {
+    RawReply r;
     QString url = urlIn.trimmed();
-    if (url.isEmpty()) { err = QStringLiteral("链接不能为空"); return QByteArray(); }
+    if (url.isEmpty()) { err = QStringLiteral("链接不能为空"); return r; }
     if (!url.contains(QStringLiteral("://"))) url.prepend(QStringLiteral("https://"));
 
     const QUrl u(url);
     if (!u.isValid() || u.host().isEmpty()) {
         err = QStringLiteral("链接不合法：%1").arg(urlIn);
-        return QByteArray();
+        return r;
     }
 
     QHash<QString, QString> headers;
     headers.insert(QStringLiteral("Accept"),
-                   QStringLiteral("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"));
+                   QStringLiteral("text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.9,*/*;q=0.8"));
     headers.insert(QStringLiteral("Accept-Language"), QStringLiteral("zh-CN,zh;q=0.9,en;q=0.8"));
+    for (auto it = extraHeaders.constBegin(); it != extraHeaders.constEnd(); ++it)
+        headers.insert(it.key(), it.value());
 
     // 请求走后台线程，GUI 线程转事件循环等 —— 直接 .get() 会把窗口卡到「未响应」
     const QString urlStr = u.toString();
-    const RawReply r = waitRawUi(
+    r = waitRawUi(
         std::async(std::launch::async, [urlStr, headers, timeoutMs]() -> RawReply {
             try { return NetManager::instance()->getRaw(urlStr, headers, timeoutMs).get(); }
             catch (...) {
@@ -6654,7 +6720,12 @@ static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs
     // 那等于把四种原因糊在一起，用户没法判断。现在带状态码和 Qt 的错误描述。
     if (r.body.isEmpty())
         err = QStringLiteral("没拿到内容：") + rawReplyBrief(r, urlStr);
-    return r.body;
+    return r;
+}
+
+static QByteArray fetchRawBody(const QString &urlIn, QString &err, int timeoutMs = 25000)
+{
+    return fetchRawReply(urlIn, err, timeoutMs).body;
 }
 
 static QString htmlToMarkdown(const QString &rawHtml, const QString &baseUrl)
@@ -6669,6 +6740,31 @@ static QString htmlToMarkdown(const QString &rawHtml, const QString &baseUrl)
     h.remove(QRegularExpression(QStringLiteral("<!--[\\s\\S]*?-->")));
     h.remove(QRegularExpression(QStringLiteral("<(script|style|noscript|svg|iframe|template|canvas)\\b[\\s\\S]*?</\\1>"), CI));
     h.remove(QRegularExpression(QStringLiteral("<(script|style|noscript|svg|iframe|template|canvas)\\b[^>]*/?>"), CI));
+
+    // 1.5 <pre> 原样保留成围栏代码块（返回示例 / 参数表常在这里）：
+    // 先换成占位符，免得里面的缩进/换行被后面的空白压缩和标签剥离弄丢。
+    QVector<QString> preBlocks;
+    {
+        const QRegularExpression rePre(QStringLiteral("<pre\\b[^>]*>([\\s\\S]*?)</pre>"), CI);
+        QString out;
+        int pos = 0;
+        auto itp = rePre.globalMatch(h);
+        while (itp.hasNext()) {
+            const QRegularExpressionMatch pm = itp.next();
+            out += h.mid(pos, pm.capturedStart() - pos);
+            QString code = pm.captured(1);
+            code.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+            code = decodeHtmlEntities(code);
+            code.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+            code.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+            code.replace(QChar(0x00A0), QLatin1Char(' '));
+            out += QStringLiteral("\n\nQQPREBLOCK%1QQ\n\n").arg(preBlocks.size());
+            preBlocks.append(code.trimmed());
+            pos = pm.capturedEnd();
+        }
+        out += h.mid(pos);
+        h = out;
+    }
 
     // 2. 标题（拿来做首行）
     QString title;
@@ -6734,6 +6830,12 @@ static QString htmlToMarkdown(const QString &rawHtml, const QString &baseUrl)
 
     if (!title.isEmpty() && !h.startsWith(title))
         h = QStringLiteral("# ") + title + QStringLiteral("\n\n") + h;
+
+    // 把占位的 <pre> 代码块换回真正的 markdown fence（原文照留，不折叠空白）
+    for (int i = 0; i < preBlocks.size(); ++i) {
+        const QString fence = QStringLiteral("```\n") + preBlocks.at(i) + QStringLiteral("\n```");
+        h.replace(QStringLiteral("QQPREBLOCK%1QQ").arg(i), fence);
+    }
     return h;
 }
 
@@ -6774,33 +6876,1713 @@ static QString keywordSnippets(const QString &text, const QString &kw, int maxCh
     return out.join(QLatin1Char('\n'));
 }
 
+// ════════════════════════════════════════════════════════════════
+//  llwye 增强支撑：缓存差异 + 元信息 + 软 404/SPA 检测 + 迷你 HTML 树
+//  （选器提取 / 列表成表 / 链接清单 / 站点链接发现）
+// ════════════════════════════════════════════════════════════════
+
+struct WebCacheEntry {
+    QString finalUrl;
+    QString etag;
+    QString lastModified;
+    QString contentType;
+    QString rawHtml;      // 解码后的原文（HTML / JSON）
+    QString markdown;     // 转好的 markdown（JSON 时是原文）
+    QByteArray rawMd5;    // 原文指纹：没 ETag 也能判「这次内容和上次一样」
+    qint64 savedAtMs = 0;
+    int status = 0;
+    qint64 bytes = 0;
+};
+
+static QHash<QString, WebCacheEntry> &webCacheStore()
+{
+    static QHash<QString, WebCacheEntry> m;
+    return m;
+}
+
+struct WebPage {
+    QString askedUrl;
+    QString finalUrl;
+    int status = 0;
+    QString contentType;
+    QString mime;
+    QString contentEncoding;
+    qint64 bytes = 0;
+    qint64 elapsedMs = 0;
+    int redirects = 0;
+    QString etag;
+    QString lastModified;
+    QString html;           // 解码后的原文
+    QString markdown;       // markdown（html 才转；json 是原文）
+    bool isJson = false;
+    bool fromCache = false;
+    bool notModified = false;
+    bool unchanged = false;
+    bool hasPrev = false;
+    qint64 cachedAtMs = 0;      // 「内容未变」时上次缓存的时间（提示里告诉用户上次什么时候读的）
+    QString prevMarkdown;
+    QString error;
+};
+
+static QString webMimeOf(const QString &contentType)
+{
+    return contentType.section(QLatin1Char(';'), 0, 0).trimmed().toLower();
+}
+
+static QString webNormUrl(const QString &raw)
+{
+    QString u = raw.trimmed();
+    if (u.isEmpty()) return u;
+    if (!u.contains(QStringLiteral("://"))) u.prepend(QStringLiteral("https://"));
+    QUrl q(u);
+    if (!q.isValid()) return u;
+    q.setFragment(QString());
+    return q.toString();
+}
+
+static QString webOriginOf(const QString &url)
+{
+    const QUrl u(url);
+    if (!u.isValid() || u.host().isEmpty()) return QString();
+    QUrl o;
+    o.setScheme(u.scheme());
+    o.setHost(u.host());
+    if (u.port() > 0) o.setPort(u.port());
+    return o.toString(QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment);
+}
+
+static QString webMetaLine(const WebPage &p)
+{
+    const QString st = p.status > 0 ? QString::number(p.status) : QStringLiteral("无响应");
+    const QString type = p.mime.isEmpty() ? QStringLiteral("未知类型")
+                                          : p.contentType.section(QLatin1Char(';'), 0, 0).trimmed();
+    QString line = QStringLiteral("fetch: %1 → %2 %3 · %4B")
+                       .arg(p.askedUrl, st, type,
+                            QLocale(QLocale::English).toString(static_cast<qlonglong>(p.bytes)));
+    if (!p.contentEncoding.isEmpty()
+        && p.contentEncoding.compare(QStringLiteral("identity"), Qt::CaseInsensitive) != 0)
+        line += QStringLiteral(" · %1").arg(p.contentEncoding.toLower());
+    if (p.redirects > 0 && !p.finalUrl.isEmpty())
+        line += QStringLiteral(" · 重定向 %1 次 → %2").arg(p.redirects).arg(p.finalUrl);
+    else
+        line += QStringLiteral(" · 无重定向");
+    line += QStringLiteral(" · %1s").arg(QString::number(p.elapsedMs / 1000.0, 'f', 2));
+    if (p.notModified || p.unchanged) {
+        const QString when = p.cachedAtMs > 0
+            ? QDateTime::fromMSecsSinceEpoch(p.cachedAtMs).toString(QStringLiteral("MM-dd HH:mm"))
+            : QString();
+        line += p.notModified ? QStringLiteral(" · 304 未变化") : QStringLiteral(" · 内容未变");
+        if (!when.isEmpty()) line += QStringLiteral("（上次 %1）").arg(when);
+    } else if (p.fromCache) line += QStringLiteral(" · 命中缓存");
+    return line;
+}
+
+static bool webSameSiteHost(const QString &hostA, const QString &hostB)
+{
+    if (hostA.isEmpty() || hostB.isEmpty()) return false;
+    const QString a = hostA.toLower(), b = hostB.toLower();
+    if (a == b) return true;
+    const QStringList sa = a.split(QLatin1Char('.')), sb = b.split(QLatin1Char('.'));
+    if (sa.size() >= 2 && sb.size() >= 2)
+        return sa.mid(sa.size() - 2) == sb.mid(sb.size() - 2);
+    return false;
+}
+
+// 取网页（带缓存 / 条件请求 / 元信息）。force=true 跳过 304/未变化判断直接拿全文。
+static WebPage fetchWebPage(const QString &urlIn, bool force, bool useCache = true, int timeoutMs = 25000)
+{
+    WebPage p;
+    p.askedUrl = urlIn.trimmed();
+    const QString url = webNormUrl(p.askedUrl);
+    if (url.isEmpty()) { p.error = QStringLiteral("链接不能为空"); return p; }
+    const QUrl q(url);
+    if (!q.isValid() || q.host().isEmpty()) {
+        p.error = QStringLiteral("链接不合法：%1").arg(urlIn);
+        return p;
+    }
+    p.askedUrl = q.toString();
+
+    const QString key = p.askedUrl;
+    WebCacheEntry oldCopy;
+    bool hasOld = false;
+    if (useCache && webCacheStore().contains(key)) {
+        oldCopy = webCacheStore().value(key);
+        hasOld = !oldCopy.markdown.isEmpty();
+    }
+
+    QHash<QString, QString> hdr;
+    if (hasOld && !force) {
+        if (!oldCopy.etag.isEmpty()) hdr.insert(QStringLiteral("If-None-Match"), oldCopy.etag);
+        if (!oldCopy.lastModified.isEmpty()) hdr.insert(QStringLiteral("If-Modified-Since"), oldCopy.lastModified);
+    }
+
+    QString err;
+    const RawReply r = fetchRawReply(url, err, timeoutMs, hdr);
+    p.status = r.httpStatus;
+    p.contentType = r.contentType;
+    p.mime = webMimeOf(r.contentType);
+    p.contentEncoding = r.contentEncoding;
+    p.elapsedMs = r.elapsedMs;
+    p.redirects = r.redirects;
+    p.etag = r.etag;
+    p.lastModified = r.lastModified;
+    p.finalUrl = r.finalUrl.isEmpty() ? url : r.finalUrl;
+    p.bytes = r.body.size();
+
+    if (r.body.isEmpty()) {
+        if (hasOld && r.httpStatus == 304) {
+            p.status = 304;
+            p.notModified = true;
+            p.fromCache = true;
+            p.cachedAtMs = oldCopy.savedAtMs;
+            p.html = oldCopy.rawHtml;
+            p.markdown = oldCopy.markdown;
+            p.mime = oldCopy.contentType.isEmpty() ? p.mime : webMimeOf(oldCopy.contentType);
+            p.finalUrl = oldCopy.finalUrl.isEmpty() ? p.finalUrl : oldCopy.finalUrl;
+            p.bytes = oldCopy.bytes;
+            return p;
+        }
+        p.error = err.isEmpty() ? QStringLiteral("响应为空") : err;
+        return p;
+    }
+
+    const QString decoded = decodeBodyBytes(r.body);
+    p.html = decoded;
+    const QString lowHead = decoded.left(200).trimmed();
+    const bool maybeJson = p.mime.contains(QStringLiteral("json"))
+                           || lowHead.startsWith(QLatin1Char('{'))
+                           || lowHead.startsWith(QLatin1Char('['));
+    if (maybeJson) {
+        QJsonParseError pe;
+        QJsonDocument::fromJson(decoded.trimmed().toUtf8(), &pe);
+        p.isJson = (pe.error == QJsonParseError::NoError)
+                   || p.mime.contains(QStringLiteral("json"));
+    }
+
+    const bool looksHtml = p.mime.contains(QStringLiteral("html")) || p.mime.contains(QStringLiteral("xml"))
+                           || decoded.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive)
+                           || decoded.left(600).contains(QStringLiteral("<body"), Qt::CaseInsensitive);
+    if (p.isJson)
+        p.markdown = decoded.trimmed();
+    else if (looksHtml)
+        p.markdown = htmlToMarkdown(decoded, p.finalUrl);
+    else
+        p.markdown = decoded.trimmed();
+
+    if (useCache && p.status == 200) {
+        const QByteArray md5 = QCryptographicHash::hash(r.body, QCryptographicHash::Md5);
+        WebCacheEntry e;
+        e.finalUrl = p.finalUrl;
+        e.etag = p.etag;
+        e.lastModified = p.lastModified;
+        e.contentType = p.contentType;
+        e.rawHtml = p.html;
+        e.markdown = p.markdown;
+        e.rawMd5 = md5;
+        e.savedAtMs = QDateTime::currentMSecsSinceEpoch();
+        e.status = p.status;
+        e.bytes = p.bytes;
+        if (!force && hasOld) {
+            if (!oldCopy.rawMd5.isEmpty() && oldCopy.rawMd5 == md5) {
+                p.unchanged = true;
+                p.fromCache = true;
+                p.cachedAtMs = oldCopy.savedAtMs;
+                if (e.etag.isEmpty()) e.etag = oldCopy.etag;
+                if (e.lastModified.isEmpty()) e.lastModified = oldCopy.lastModified;
+                e.rawHtml = oldCopy.rawHtml;
+                e.markdown = oldCopy.markdown;
+                p.markdown = oldCopy.markdown;
+                p.html = oldCopy.rawHtml;
+            } else {
+                p.hasPrev = true;
+                p.prevMarkdown = oldCopy.markdown;
+            }
+        }
+        if (webCacheStore().size() > 64) webCacheStore().clear();   // 别无限囤大页面
+        webCacheStore().insert(key, e);
+    }
+    return p;
+}
+
+static QString webStripTagsBrief(const QString &html)
+{
+    QString t = html;
+    t.remove(QRegularExpression(QStringLiteral("<(script|style|noscript)[\\s\\S]*?</\\1>"),
+                                QRegularExpression::CaseInsensitiveOption));
+    t.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+    return decodeHtmlEntities(t).simplified();
+}
+
+// 404 兜底页文案特征：标题/短文命中这些词，多半是「服务端对所有未知路径都回 200 + 404 页」
+static QString web404KeywordHit(const QString &text)
+{
+    static const QRegularExpression re(
+        QStringLiteral("(?:^|[^0-9])404(?:[^0-9]|$)|页面走丢|页面不存在|页面未找到|找不到(?:该|这个|您要的)?页面|"
+                       "not\\s*found|访问的页面|内容不存在|页面出错"),
+        QRegularExpression::CaseInsensitiveOption);
+    const auto m = re.match(text);
+    return m.hasMatch() ? m.captured(0).trimmed() : QString();
+}
+
+static QString webHtmlTitle(const QString &html)
+{
+    const auto m = QRegularExpression(QStringLiteral("<title\\b[^>]*>([\\s\\S]*?)</title>"),
+                                      QRegularExpression::CaseInsensitiveOption).match(html);
+    if (!m.hasMatch()) return QString();
+    return decodeHtmlEntities(m.captured(1)).simplified();
+}
+
+// 形似「404 / 页面走丢了 / 页面不存在」的兜底页？是就返回命中词（标题为教程类文章时不算）
+static QString webFallback404Hit(const WebPage &p, const QString &plain)
+{
+    const QString title = webHtmlTitle(p.html);
+    static const QRegularExpression howto(QStringLiteral("如何|怎么|怎样|处理|解决|排查|教程|指南|修复|原因|排查|示例|案例"));
+    const bool titleIsGuide = howto.match(title).hasMatch();
+    const QString sample = (titleIsGuide ? QString() : title) + QLatin1Char('\n') + plain.left(1200);
+    return web404KeywordHit(sample);
+}
+
+// SPA / 空壳警告：HTML 很大但正文极少的典型「id=app + 一堆 script」
+static QString webSpaWarning(const WebPage &p)
+{
+    if (p.isJson || p.html.isEmpty()) return QString();
+    const bool looksHtml = p.mime.contains(QStringLiteral("html"))
+                           || p.html.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive);
+    if (!looksHtml) return QString();
+    const QString plain = webStripTagsBrief(p.html);
+    if (plain.size() >= 300) return QString();
+    if (p.html.size() < 1500) return QString();
+    // 短文命中 404 文案（标题就是「404 / 页面走丢了」）：那是兜底错误页，不是 SPA，别劝人去猜 JSON 接口
+    if (!webFallback404Hit(p, plain).isEmpty()) return QString();
+    const bool hasJs = p.html.contains(QStringLiteral("<script"), Qt::CaseInsensitive)
+                       || QRegularExpression(QStringLiteral("id\\s*=\\s*[\"'](app|root|__next|__nuxt)"),
+                                             QRegularExpression::CaseInsensitiveOption).match(p.html).hasMatch();
+    if (!hasJs) return QString();
+    return QStringLiteral("⚠ 正文只有 %1 字符（HTML 有 %2 字符）→ 可能是 SPA/纯 JS 渲染，内容靠 XHR 接口加载；"
+                          "别当成没有内容，建议直接找它的 JSON 接口。")
+        .arg(QLocale(QLocale::English).toString(plain.size()))
+        .arg(QLocale(QLocale::English).toString(p.html.size()));
+}
+
+static QString webListHint(const WebPage &p);
+
+// 软 404：未知路径返回 200 + 404 错误页/整页首页壳。
+// 判定顺序：① 正文极短且命中 404 关键词（最准，很多站的 404 页是独立模板，跟首页不像）；
+// ② 与同源首页正文相似度 > 0.8（字符二元组 Dice 系数；首页结果按源缓存 10 分钟）。
+static QString webSoft404Warning(const WebPage &p)
+{
+    if (p.status != 200 || p.isJson || p.html.isEmpty()) return QString();
+    const bool looksHtml = p.mime.contains(QStringLiteral("html"))
+                           || p.html.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive)
+                           || p.html.left(600).contains(QStringLiteral("<body"), Qt::CaseInsensitive);
+    if (!looksHtml) return QString();
+
+    const QString plain = webStripTagsBrief(p.html);
+    if (plain.trimmed().isEmpty() && p.markdown.trimmed().isEmpty()) return QString();
+
+    // ① 短文 + 404 文案
+    if (plain.size() < 1500) {
+        const QString hit = webFallback404Hit(p, plain);
+        if (!hit.isEmpty()) {
+            const QString title = webHtmlTitle(p.html);
+            return QStringLiteral("⚠ 软 404（服务端返回 200，但内容是 404 错误页）：正文只有 %1 字符，命中「%2」%3。"
+                                  "这个路径/接口不存在，别把这里当数据，也别再去猜它的 JSON 接口。")
+                .arg(plain.size()).arg(hit,
+                    title.isEmpty() ? QString() : QStringLiteral("（标题：%1）").arg(title.left(60)));
+        }
+    }
+
+    if (p.markdown.trimmed().size() < 40) return QString();
+    const QUrl u(p.finalUrl.isEmpty() ? p.askedUrl : p.finalUrl);
+    const QString path = u.path().toLower();
+    // 首页自身豁免（含 /index.html 这类首页别名）
+    if (path.isEmpty() || path == QLatin1String("/") || path == QLatin1String("/index.html")
+        || path == QLatin1String("/index.htm") || path == QLatin1String("/home"))
+        return QString();
+    // 结构检测优先于相似度：本页有明显重复列表结构（≥5 个 article/tr），就是真实数据页。
+    // 列表接口/列表页常常和首页渲染同一批卡片（相似度天然很高），不能因此判成兜底页。
+    if (!webListHint(p).isEmpty()) return QString();
+    const QString origin = webOriginOf(u.toString());
+    if (origin.isEmpty()) return QString();
+
+    const QString rootUrl = origin + QLatin1Char('/');
+    // 同源首页 10 分钟内只真抓一次：软 404 对比不该每读一个深页就重抓首页
+    static QHash<QString, QPair<QString, qint64>> homeCache;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    QString b;
+    auto hc = homeCache.find(origin);
+    if (hc != homeCache.end() && nowMs - hc.value().second < 10 * 60 * 1000) {
+        b = hc.value().first;
+    } else {
+        WebPage root = fetchWebPage(rootUrl, false, true, 12000);
+        if (!root.error.isEmpty() || root.markdown.trimmed().size() < 80) return QString();
+        b = root.markdown;
+        if (homeCache.size() > 32) homeCache.clear();
+        homeCache.insert(origin, qMakePair(b, nowMs));
+    }
+    if (b.trimmed().size() < 80) return QString();
+
+    const QString a = p.markdown;
+    auto norm = [](const QString &s) {
+        QString t = s;
+        t.remove(QRegularExpression(QStringLiteral("\\s+")));
+        return t;
+    };
+    const QString na = norm(a), nb = norm(b);
+    if (na.isEmpty() || nb.isEmpty()) return QString();
+    bool same = (na == nb);
+    double sim = same ? 1.0 : 0.0;
+    if (!same) {
+        // 字符二元组 Dice 相似度（中文/英文都合适，顺序敏感）
+        auto bigrams = [](const QString &s) {
+            QSet<quint32> set;
+            const QString t = s.left(20000);
+            const int n = t.size();
+            if (n < 2) return set;
+            set.reserve(n);
+            for (int i = 0; i + 1 < n; ++i)
+                set.insert((quint32(t.at(i).unicode()) << 16) | quint32(t.at(i + 1).unicode()));
+            return set;
+        };
+        const QSet<quint32> ba = bigrams(na), bb = bigrams(nb);
+        if (!ba.isEmpty() && !bb.isEmpty()) {
+            const QSet<quint32> &smallSet = ba.size() <= bb.size() ? ba : bb;
+            const QSet<quint32> &bigSet = ba.size() <= bb.size() ? bb : ba;
+            int inter = 0;
+            for (quint32 g : smallSet) if (bigSet.contains(g)) ++inter;
+            sim = 2.0 * inter / (ba.size() + bb.size());
+        }
+        if (sim > 0.8) same = true;
+    }
+    if (!same) {
+        // 行级兜底（整页结构几乎逐行相同）
+        const QStringList la = a.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        const QStringList lb = b.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        QHash<QString, int> cnt;
+        int totalB = 0;
+        for (const QString &rawLine : lb) {
+            const QString k = rawLine.trimmed();
+            if (k.size() < 8) continue;
+            cnt[k] += 1;
+            ++totalB;
+        }
+        int hit = 0;
+        for (const QString &rawLine : la) {
+            const QString k = rawLine.trimmed();
+            if (k.size() < 8) continue;
+            auto it = cnt.find(k);
+            if (it != cnt.end() && it.value() > 0) { --it.value(); ++hit; }
+        }
+        if (totalB >= 5 && hit * 100 >= totalB * 85) same = true;
+    }
+    if (!same) return QString();
+    const QString simTxt = sim > 0 ? QStringLiteral("（相似度 %1%）").arg(QString::number(sim * 100.0, 'f', 0)) : QString();
+    return QStringLiteral("⚠ 疑似兜底页（软 404）：本页正文与站点首页 %1 高度一致%2 —— 这个路径可能不存在，"
+                          "服务端把所有未知路径都返回了首页/SPA 壳。别把这里的正文当本页数据。").arg(rootUrl, simTxt);
+}
+
+static int webCountTag(const QString &html, const QString &tag)
+{
+    const QRegularExpression re(QStringLiteral("<%1\\b").arg(tag),
+                                QRegularExpression::CaseInsensitiveOption);
+    int n = 0;
+    auto it = re.globalMatch(html);
+    while (it.hasNext()) { it.next(); ++n; if (n > 3000) break; }
+    return n;
+}
+
+static QString webListHint(const WebPage &p)
+{
+    if (p.isJson || p.html.isEmpty()) return QString();
+    const bool looksHtml = p.mime.contains(QStringLiteral("html"))
+                           || p.html.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive);
+    if (!looksHtml) return QString();
+    const int na = webCountTag(p.html, QStringLiteral("article"));
+    const int nt = webCountTag(p.html, QStringLiteral("tr"));
+    if (na >= 5)
+        return QStringLiteral("检测到 %1 个 <article> → 加 p4=table 可自动成表，p4=links 只要链接").arg(na);
+    if (nt >= 5)
+        return QStringLiteral("检测到 %1 个 <tr> → 加 p4=table 可自动成表").arg(nt);
+    return QString();
+}
+
+// ── 迷你 HTML 树（CSS 简单选择器 / 列表成表 / 链接清单用）──
+struct WebNode {
+    QString tag;
+    QString id;
+    QStringList classes;
+    QHash<QString, QString> attrs;
+    int parent = -1;
+    QVector<int> children;
+    QString text;
+};
+
+static const QSet<QString> &webVoidTags()
+{
+    static const QSet<QString> s = {
+        QStringLiteral("area"), QStringLiteral("base"), QStringLiteral("br"), QStringLiteral("col"),
+        QStringLiteral("embed"), QStringLiteral("hr"), QStringLiteral("img"), QStringLiteral("input"),
+        QStringLiteral("link"), QStringLiteral("meta"), QStringLiteral("param"), QStringLiteral("source"),
+        QStringLiteral("track"), QStringLiteral("wbr")
+    };
+    return s;
+}
+
+static QString webTagNameAt(const QString &h, int from, int &endPos)
+{
+    int i = from;
+    const int n = h.size();
+    while (i < n) {
+        const QChar c = h.at(i);
+        if (c.isLetterOrNumber() || c == QLatin1Char('-') || c == QLatin1Char(':') || c == QLatin1Char('_')) ++i;
+        else break;
+    }
+    endPos = i;
+    return h.mid(from, i - from).toLower();
+}
+
+static void parseHtmlTree(const QString &htmlIn, QVector<WebNode> &nodes)
+{
+    nodes.clear();
+    QString h = htmlIn.left(3 * 1024 * 1024);
+    const QRegularExpression::PatternOptions CI = QRegularExpression::CaseInsensitiveOption;
+    h.remove(QRegularExpression(QStringLiteral("<!--[\\s\\S]*?-->")));
+    h.remove(QRegularExpression(QStringLiteral("<(script|style|noscript|svg|iframe|template|canvas)\\b[\\s\\S]*?</\\1>"), CI));
+    h.remove(QRegularExpression(QStringLiteral("<(script|style|noscript|svg|iframe|template|canvas)\\b[^>]*/?>"), CI));
+
+    nodes.reserve(2048);
+    QVector<int> stack;
+    const int n = h.size();
+    int i = 0;
+    auto appendText = [&](const QString &raw) {
+        if (stack.isEmpty() || raw.isEmpty()) return;
+        nodes[stack.last()].text += decodeHtmlEntities(raw);
+    };
+
+    while (i < n) {
+        const int lt = h.indexOf(QLatin1Char('<'), i);
+        if (lt < 0) { appendText(h.mid(i)); break; }
+        if (lt > i) appendText(h.mid(i, lt - i));
+        const int gt = h.indexOf(QLatin1Char('>'), lt + 1);
+        if (gt < 0) break;
+        const QString inner = h.mid(lt + 1, gt - lt - 1);
+        i = gt + 1;
+        if (inner.isEmpty()) continue;
+        const QChar first = inner.at(0);
+        if (first == QLatin1Char('!') || first == QLatin1Char('?')) continue;
+
+        if (first == QLatin1Char('/')) {
+            int ep = 1;
+            const QString t = webTagNameAt(inner, 1, ep);
+            if (t.isEmpty()) continue;
+            for (int k = stack.size() - 1; k >= 0; --k) {
+                if (nodes.at(stack.at(k)).tag == t) { stack.resize(k); break; }
+            }
+            continue;
+        }
+
+        int ep = 0;
+        const QString tag = webTagNameAt(inner, 0, ep);
+        if (tag.isEmpty()) { appendText(QStringLiteral("<") + inner + QStringLiteral(">")); continue; }
+
+        // 常见可选闭合标签：避免 <li> 套 <li> 把层级撑坏
+        if (!stack.isEmpty()) {
+            const QString top = nodes.at(stack.last()).tag;
+            if ((tag == QLatin1String("li") && top == QLatin1String("li"))
+                || (tag == QLatin1String("option") && top == QLatin1String("option"))
+                || ((tag == QLatin1String("td") || tag == QLatin1String("th"))
+                    && (top == QLatin1String("td") || top == QLatin1String("th")))
+                || (tag == QLatin1String("tr") && top == QLatin1String("tr"))
+                || (tag == QLatin1String("p") && top == QLatin1String("p")))
+                stack.removeLast();
+        }
+
+        WebNode nd;
+        nd.tag = tag;
+        int pos = ep;
+        const int m = inner.size();
+        while (pos < m) {
+            while (pos < m && inner.at(pos).isSpace()) ++pos;
+            if (pos >= m) break;
+            if (inner.at(pos) == QLatin1Char('/')) { ++pos; continue; }
+            const int as = pos;
+            while (pos < m && !inner.at(pos).isSpace() && inner.at(pos) != QLatin1Char('=')
+                   && inner.at(pos) != QLatin1Char('/')) ++pos;
+            const QString an = inner.mid(as, pos - as).toLower();
+            while (pos < m && inner.at(pos).isSpace()) ++pos;
+            QString av;
+            if (pos < m && inner.at(pos) == QLatin1Char('=')) {
+                ++pos;
+                while (pos < m && inner.at(pos).isSpace()) ++pos;
+                if (pos < m && (inner.at(pos) == QLatin1Char('"') || inner.at(pos) == QLatin1Char('\''))) {
+                    const QChar quote = inner.at(pos);
+                    ++pos;
+                    const int vs = pos;
+                    while (pos < m && inner.at(pos) != quote) ++pos;
+                    av = inner.mid(vs, pos - vs);
+                    if (pos < m) ++pos;
+                } else {
+                    const int vs = pos;
+                    while (pos < m && !inner.at(pos).isSpace()) ++pos;
+                    av = inner.mid(vs, pos - vs);
+                }
+            }
+            if (an.isEmpty()) continue;
+            nd.attrs.insert(an, decodeHtmlEntities(av));
+        }
+        nd.id = nd.attrs.value(QStringLiteral("id")).trimmed();
+        const QString cl = nd.attrs.value(QStringLiteral("class")).trimmed();
+        if (!cl.isEmpty())
+            nd.classes = cl.split(QRegularExpression(QStringLiteral("\\s+")), Qt::SkipEmptyParts);
+
+        const int idx = nodes.size();
+        nd.parent = stack.isEmpty() ? -1 : stack.last();
+        const int par = nd.parent;
+        nodes.append(nd);
+        if (par >= 0) nodes[par].children.append(idx);
+
+        const bool selfClose = inner.endsWith(QLatin1Char('/')) || webVoidTags().contains(tag);
+        if (!selfClose) stack.append(idx);
+    }
+}
+
+struct CssSimple {
+    QString tag;
+    QString id;
+    QStringList classes;
+    QVector<QPair<QString, QString>> attrs;
+};
+
+struct CssStep {
+    int comb = 0;        // 0 第一个；1 后代；2 直接子元素
+    CssSimple sel;
+};
+
+static bool webCssParseSimple(const QString &tok, CssSimple &s)
+{
+    s = CssSimple();
+    int i = 0;
+    const int n = tok.size();
+    if (n == 0) return false;
+    auto readIdent = [&tok, &i](const QString &stops) -> QString {
+        const int st = i;
+        while (i < tok.size() && !stops.contains(tok.at(i))) ++i;
+        return tok.mid(st, i - st);
+    };
+    if (i < n && tok.at(i) != QLatin1Char('#') && tok.at(i) != QLatin1Char('.') && tok.at(i) != QLatin1Char('[')) {
+        const QString t = readIdent(QStringLiteral("#.["));
+        if (!t.isEmpty()) s.tag = t.toLower();
+    }
+    while (i < n) {
+        const QChar c = tok.at(i);
+        if (c == QLatin1Char('#')) {
+            ++i;
+            s.id = readIdent(QStringLiteral("#.["));
+        } else if (c == QLatin1Char('.')) {
+            ++i;
+            const QString cl = readIdent(QStringLiteral("#.["));
+            if (!cl.isEmpty()) s.classes.append(cl);
+        } else if (c == QLatin1Char('[')) {
+            ++i;
+            const QString body = readIdent(QStringLiteral("]"));
+            if (i < n && tok.at(i) == QLatin1Char(']')) ++i;
+            const int eq = body.indexOf(QLatin1Char('='));
+            if (eq >= 0) {
+                QString v = body.mid(eq + 1).trimmed();
+                if (v.size() >= 2 && (v.startsWith(QLatin1Char('"')) || v.startsWith(QLatin1Char('\'')))
+                    && v.endsWith(v.at(0)))
+                    v = v.mid(1, v.size() - 2);
+                s.attrs.append(qMakePair(body.left(eq).trimmed().toLower(), v));
+            } else if (!body.trimmed().isEmpty()) {
+                s.attrs.append(qMakePair(body.trimmed().toLower(), QString()));
+            }
+        } else {
+            ++i;
+        }
+    }
+    return !s.tag.isEmpty() || !s.id.isEmpty() || !s.classes.isEmpty() || !s.attrs.isEmpty();
+}
+
+static QVector<QVector<CssStep>> webCssParse(const QString &selector)
+{
+    QVector<QVector<CssStep>> out;
+    const QStringList groups = selector.split(QLatin1Char(','));
+    for (const QString &g0 : groups) {
+        const QString g = g0.trimmed();
+        if (g.isEmpty()) continue;
+        QVector<CssStep> steps;
+        bool pendingGt = false;
+        int i = 0;
+        const int n = g.size();
+        while (i < n) {
+            const QChar c = g.at(i);
+            if (c.isSpace()) { ++i; continue; }
+            if (c == QLatin1Char('>')) { ++i; pendingGt = true; continue; }
+            if (c == QLatin1Char('+') || c == QLatin1Char('~')) { ++i; continue; }
+            const int st = i;
+            int depth = 0;
+            while (i < n) {
+                const QChar d = g.at(i);
+                if (d == QLatin1Char('[')) ++depth;
+                else if (d == QLatin1Char(']') && depth > 0) --depth;
+                else if (depth == 0 && (d.isSpace() || d == QLatin1Char('>'))) break;
+                ++i;
+            }
+            const QString tok = g.mid(st, i - st);
+            CssSimple simple;
+            if (!webCssParseSimple(tok, simple)) continue;
+            CssStep stp;
+            stp.comb = steps.isEmpty() ? 0 : (pendingGt ? 2 : 1);
+            stp.sel = simple;
+            steps.append(stp);
+            pendingGt = false;
+        }
+        if (!steps.isEmpty()) out.append(steps);
+    }
+    return out;
+}
+
+static bool webCssSimpleMatch(const WebNode &nd, const CssSimple &s)
+{
+    if (!s.tag.isEmpty() && s.tag != QLatin1String("*") && nd.tag != s.tag) return false;
+    if (!s.id.isEmpty() && nd.id != s.id) return false;
+    for (const QString &c : s.classes)
+        if (!nd.classes.contains(c)) return false;
+    for (const auto &a : s.attrs) {
+        if (!nd.attrs.contains(a.first)) return false;
+        if (!a.second.isEmpty() && nd.attrs.value(a.first) != a.second) return false;
+    }
+    return true;
+}
+
+static bool webCssMatch(const QVector<WebNode> &nodes, int idx, const QVector<CssStep> &steps, int si)
+{
+    if (idx < 0 || idx >= nodes.size()) return false;
+    if (!webCssSimpleMatch(nodes.at(idx), steps.at(si).sel)) return false;
+    if (si == 0) return true;
+    if (steps.at(si).comb == 2) {
+        const int par = nodes.at(idx).parent;
+        return par >= 0 && webCssMatch(nodes, par, steps, si - 1);
+    }
+    int par = nodes.at(idx).parent;
+    while (par >= 0) {
+        if (webCssMatch(nodes, par, steps, si - 1)) return true;
+        par = nodes.at(par).parent;
+    }
+    return false;
+}
+
+static const QSet<QString> &webBlockTags()
+{
+    static const QSet<QString> s = {
+        QStringLiteral("address"), QStringLiteral("article"), QStringLiteral("aside"), QStringLiteral("blockquote"),
+        QStringLiteral("dd"), QStringLiteral("div"), QStringLiteral("dl"), QStringLiteral("dt"),
+        QStringLiteral("fieldset"), QStringLiteral("figcaption"), QStringLiteral("figure"), QStringLiteral("footer"),
+        QStringLiteral("form"), QStringLiteral("h1"), QStringLiteral("h2"), QStringLiteral("h3"),
+        QStringLiteral("h4"), QStringLiteral("h5"), QStringLiteral("h6"), QStringLiteral("header"),
+        QStringLiteral("hr"), QStringLiteral("li"), QStringLiteral("main"), QStringLiteral("nav"),
+        QStringLiteral("ol"), QStringLiteral("p"), QStringLiteral("pre"), QStringLiteral("section"),
+        QStringLiteral("table"), QStringLiteral("tbody"), QStringLiteral("td"), QStringLiteral("tfoot"),
+        QStringLiteral("th"), QStringLiteral("thead"), QStringLiteral("tr"), QStringLiteral("ul")
+    };
+    return s;
+}
+
+// 节点文本压成一行：块级子元素之间用 " | " 分隔（卡片字段自然分开），空白折叠
+static QString webNodeText(const QVector<WebNode> &nodes, int idx, int depth = 0)
+{
+    if (idx < 0 || idx >= nodes.size() || depth > 80) return QString();
+    const WebNode &nd = nodes.at(idx);
+    QString out;
+    if (!nd.text.isEmpty()) out += nd.text;
+    for (int c : nd.children) {
+        const QString ct = webNodeText(nodes, c, depth + 1).trimmed();
+        if (ct.isEmpty()) continue;
+        if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')) && !out.endsWith(QStringLiteral("| "))) {
+            if (webBlockTags().contains(nodes.at(c).tag)) out += QStringLiteral(" | ");
+            else if (!out.endsWith(QLatin1Char('\n'))) out += QLatin1Char(' ');
+        }
+        out += ct;
+    }
+    out.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    out.replace(QRegularExpression(QStringLiteral("(?:\\s*\\|\\s*)+")), QStringLiteral(" | "));
+    return out.trimmed();
+}
+
+// 按钮类链接文字（「查看文档」「查看详情」「下载」…）：列表成表时别混进计数/描述列，链接地址另附在行尾
+static bool webIsActionLinkText(const QString &t)
+{
+    const QString s = t.simplified();
+    if (s.isEmpty() || s.size() > 10) return false;
+    if (s == QStringLiteral("文档") || s == QStringLiteral("API") || s == QStringLiteral("接口文档"))
+        return true;
+    static const QStringList kws = {
+        QStringLiteral("查看"), QStringLiteral("详情"), QStringLiteral("下载"),
+        QStringLiteral("更多"), QStringLiteral("了解"), QStringLiteral("打开")
+    };
+    for (const QString &k : kws)
+        if (s.contains(k)) return true;
+    return false;
+}
+
+static QString webNodeTextNoActions(const QVector<WebNode> &nodes, int idx, int depth = 0)
+{
+    if (idx < 0 || idx >= nodes.size() || depth > 80) return QString();
+    const WebNode &nd = nodes.at(idx);
+    if (nd.tag == QLatin1String("a") && webIsActionLinkText(webNodeText(nodes, idx, depth)))
+        return QString();
+    QString out;
+    if (!nd.text.isEmpty()) out += nd.text;
+    for (int c : nd.children) {
+        const QString ct = webNodeTextNoActions(nodes, c, depth + 1).trimmed();
+        if (ct.isEmpty()) continue;
+        if (!out.isEmpty() && !out.endsWith(QLatin1Char(' ')) && !out.endsWith(QStringLiteral("| "))) {
+            if (webBlockTags().contains(nodes.at(c).tag)) out += QStringLiteral(" | ");
+            else if (!out.endsWith(QLatin1Char('\n'))) out += QLatin1Char(' ');
+        }
+        out += ct;
+    }
+    out.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+    out.replace(QRegularExpression(QStringLiteral("(?:\\s*\\|\\s*)+")), QStringLiteral(" | "));
+    return out.trimmed();
+}
+
+static QString webResolveHref(const QUrl &base, const QString &href0)
+{
+    const QString href = href0.trimmed();
+    if (href.isEmpty()) return QString();
+    if (href.startsWith(QLatin1Char('#')) || href.startsWith(QStringLiteral("javascript:"), Qt::CaseInsensitive)
+        || href.startsWith(QStringLiteral("mailto:"), Qt::CaseInsensitive)
+        || href.startsWith(QStringLiteral("data:"), Qt::CaseInsensitive))
+        return QString();
+    return base.isValid() ? base.resolved(QUrl(href)).toString() : href;
+}
+
+static void webCollectLinks(const QVector<WebNode> &nodes, int idx, const QUrl &base,
+                            QVector<QPair<QString, QString>> &out, int depth = 0)
+{
+    if (idx < 0 || idx >= nodes.size() || depth > 80) return;
+    const WebNode &nd = nodes.at(idx);
+    if (nd.tag == QLatin1String("a")) {
+        const QString abs = webResolveHref(base, nd.attrs.value(QStringLiteral("href")));
+        if (!abs.isEmpty()) {
+            QString text = webNodeText(nodes, idx, depth).simplified();
+            if (text.isEmpty()) text = abs;
+            out.append(qMakePair(text, abs));
+        }
+    }
+    for (int c : nd.children) webCollectLinks(nodes, c, base, out, depth + 1);
+}
+
+static QString webJsonValBrief(const QJsonValue &v)
+{
+    if (v.isString()) {
+        QString s = v.toString().simplified();
+        if (s.size() > 36) s = s.left(36) + QStringLiteral("…");
+        return QStringLiteral("\"%1\"").arg(s);
+    }
+    if (v.isBool()) return v.toBool() ? QStringLiteral("true") : QStringLiteral("false");
+    if (v.isNull()) return QStringLiteral("null");
+    if (v.isDouble()) return QString::number(v.toDouble());
+    if (v.isObject()) return QStringLiteral("{…%1 键}").arg(v.toObject().size());
+    if (v.isArray()) return QStringLiteral("[…%1 项]").arg(v.toArray().size());
+    return QString();
+}
+
+static QString webJsonSummary(const QJsonDocument &doc)
+{
+    QStringList parts;
+    if (doc.isObject()) {
+        const QJsonObject o = doc.object();
+        parts << QStringLiteral("JSON 对象 · 顶层 %1 个键").arg(o.size());
+        int shown = 0;
+        for (auto it = o.constBegin(); it != o.constEnd() && shown < 14; ++it, ++shown)
+            parts << QStringLiteral("  %1: %2").arg(it.key(), webJsonValBrief(it.value()));
+        if (o.size() > shown) parts << QStringLiteral("  …（还有 %1 个键）").arg(o.size() - shown);
+    } else if (doc.isArray()) {
+        const QJsonArray a = doc.array();
+        QString line = QStringLiteral("JSON 数组 · %1 项").arg(a.size());
+        if (!a.isEmpty() && a.first().isObject()) {
+            const QJsonObject o0 = a.first().toObject();
+            QStringList ks;
+            for (auto it = o0.constBegin(); it != o0.constEnd() && ks.size() < 16; ++it)
+                ks << it.key();
+            line += QStringLiteral(" · 首项字段: ") + ks.join(QStringLiteral(", "));
+        }
+        parts << line;
+        for (int i = 0; i < qMin(a.size(), 2); ++i)
+            parts << QStringLiteral("  [%1]: %2").arg(i).arg(webJsonValBrief(a.at(i)));
+    }
+    return parts.join(QLatin1Char('\n'));
+}
+
+// 行级 diff：只列新增/删除的行（缓存差异用）
+static QString webMakeLineDiff(const QString &before, const QString &after, int maxLines = 80)
+{
+    const QStringList la = before.split(QLatin1Char('\n'));
+    const QStringList lb = after.split(QLatin1Char('\n'));
+    QHash<QString, int> ca, cb;
+    for (const QString &x : la) { const QString k = x.trimmed(); if (!k.isEmpty()) ++ca[k]; }
+    for (const QString &x : lb) { const QString k = x.trimmed(); if (!k.isEmpty()) ++cb[k]; }
+    QStringList added, removed;
+    QHash<QString, int> runB = cb;
+    for (const QString &x : lb) {
+        const QString k = x.trimmed();
+        if (k.isEmpty()) continue;
+        auto it = ca.find(k);
+        if (it != ca.end() && it.value() > 0) --it.value();
+        else added << x;
+    }
+    for (const QString &x : la) {
+        const QString k = x.trimmed();
+        if (k.isEmpty()) continue;
+        auto it = runB.find(k);
+        if (it != runB.end() && it.value() > 0) --it.value();
+        else removed << x;
+    }
+    if (added.isEmpty() && removed.isEmpty()) return QStringLiteral("（仅空白/顺序有变化）");
+    QStringList out;
+    const int half = qMax(1, maxLines / 2);
+    for (const QString &x : removed.mid(0, half)) out << QStringLiteral("- ") + x.left(180);
+    for (const QString &x : added.mid(0, half)) out << QStringLiteral("+ ") + x.left(180);
+    if (removed.size() + added.size() > out.size())
+        out << QStringLiteral("…（共 -%1 / +%2 行，只列了部分）").arg(removed.size()).arg(added.size());
+    return out.join(QLatin1Char('\n'));
+}
+
+// 站点一层链接发现：robots.txt → sitemap.xml → 首页同域链接
+static QString webSiteDiscovery(const QString &urlIn, int maxChars, int skip)
+{
+    const QString url = webNormUrl(urlIn);
+    const QUrl u(url);
+    if (!u.isValid() || u.host().isEmpty())
+        return QStringLiteral("错误：链接不合法：%1").arg(urlIn);
+    const QString origin = webOriginOf(url);
+    QStringList found;
+    QSet<QString> seen;
+    auto pushUrl = [&](const QString &raw, const QString &tag) {
+        QString s = raw.trimmed();
+        if (s.isEmpty()) return;
+        if (s.startsWith(QStringLiteral("//"))) s = u.scheme() + QLatin1Char(':') + s;
+        const QUrl qu(s);
+        if (!qu.isValid() || qu.host().isEmpty()) return;
+        QString norm = qu.toString(QUrl::RemoveFragment);
+        if (norm.size() > 1 && norm.endsWith(QLatin1Char('/'))) norm.chop(1);
+        if (seen.contains(norm)) return;
+        seen.insert(norm);
+        found << QStringLiteral("%1  %2").arg(tag, norm);
+    };
+
+    QString robotsTxt;
+    {
+        QString e2;
+        const RawReply rr = fetchRawReply(origin + QStringLiteral("/robots.txt"), e2, 12000);
+        if (rr.httpStatus == 200 && !rr.body.isEmpty()) robotsTxt = decodeBodyBytes(rr.body);
+    }
+    QStringList sitemaps;
+    if (!robotsTxt.isEmpty()) {
+        const QRegularExpression reSm(QStringLiteral("(?im)^\\s*Sitemap\\s*:\\s*(\\S+)"));
+        auto it = reSm.globalMatch(robotsTxt);
+        while (it.hasNext()) {
+            const QString s = it.next().captured(1).trimmed();
+            if (!s.isEmpty() && sitemaps.size() < 4) sitemaps << s;
+        }
+    }
+    const bool hadRobots = !robotsTxt.trimmed().isEmpty();
+    bool hadSitemap = false;
+    QStringList trySitemaps = sitemaps;
+    if (trySitemaps.isEmpty()) trySitemaps << origin + QStringLiteral("/sitemap.xml");
+    QSet<QString> smSeen;
+    for (const QString &sm : trySitemaps) {
+        if (smSeen.contains(sm)) continue;
+        smSeen.insert(sm);
+        QString e2;
+        const RawReply rr = fetchRawReply(sm, e2, 15000);
+        if (rr.httpStatus != 200 || rr.body.isEmpty()) continue;
+        const QString xml = decodeBodyBytes(rr.body);
+        if (!xml.contains(QStringLiteral("<urlset"), Qt::CaseInsensitive)
+            && !xml.contains(QStringLiteral("<sitemapindex"), Qt::CaseInsensitive))
+            continue;
+        hadSitemap = true;
+        const QRegularExpression reLoc(QStringLiteral("<loc\\b[^>]*>\\s*([^<]+?)\\s*</loc>"),
+                                       QRegularExpression::CaseInsensitiveOption);
+        auto it = reLoc.globalMatch(xml);
+        int cnt = 0;
+        while (it.hasNext()) {
+            pushUrl(decodeHtmlEntities(it.next().captured(1)), QStringLiteral("sitemap"));
+            if (++cnt >= 400) break;
+        }
+    }
+
+    WebPage home = fetchWebPage(url, false, true, 20000);
+    if (home.error.isEmpty() && !home.html.isEmpty()) {
+        QVector<WebNode> nodes;
+        parseHtmlTree(home.html, nodes);
+        const QUrl base(home.finalUrl.isEmpty() ? url : home.finalUrl);
+        QVector<QPair<QString, QString>> lks;
+        for (int i = 0; i < nodes.size(); ++i)
+            if (nodes.at(i).parent < 0)
+                webCollectLinks(nodes, i, base, lks);
+        for (const auto &lk : lks) {
+            const QUrl qu(lk.second);
+            if (!webSameSiteHost(qu.host(), u.host())) continue;
+            pushUrl(lk.second, QStringLiteral("首页"));
+        }
+    }
+
+    QStringList out;
+    out << QStringLiteral("站点链接发现：%1").arg(origin);
+    if (home.error.isEmpty()) out << webMetaLine(home);
+    out << QStringLiteral("（robots.txt：%1；sitemap：%2；去重后共 %3 个路径）")
+               .arg(hadRobots ? QStringLiteral("有") : QStringLiteral("无"),
+                    hadSitemap ? QStringLiteral("有") : QStringLiteral("无"))
+               .arg(found.size());
+    if (found.isEmpty()) {
+        out << QStringLiteral("没有找到任何路径：robots/sitemap 不存在，首页也没抽到同域链接（可能首页也是 SPA 空壳）。");
+        return out.join(QLatin1Char('\n'));
+    }
+    const int st = qBound(0, skip, found.size());
+    int chars = 0;
+    int shown = 0;
+    for (int i = st; i < found.size(); ++i) {
+        const QString &ln = found.at(i);
+        if (chars + ln.size() + 1 > maxChars) {
+            out << QStringLiteral("…（达到 %1 字符上限，续读把 p5 填 %2）").arg(maxChars).arg(i);
+            break;
+        }
+        out << ln;
+        chars += ln.size() + 1;
+        ++shown;
+    }
+    if (shown == 0 && st < found.size()) out << QStringLiteral("…（p5=%1 已超过总数 %2）").arg(st).arg(found.size());
+    return out.join(QLatin1Char('\n'));
+}
+
+// 老接口：只拿正文 + 是否失败（bysss 兜底等还在用）。
+// llwye 的完整逻辑在 runLlwyeTool（带元信息/模式/缓存/续读）。
 static QString fetchUrlText(const QString &url, const QString &kw, int maxChars, QString &err)
 {
-    const QByteArray body = fetchRawBody(url, err);
-    if (body.isEmpty()) return QString();
-
-    const QString html = decodeBodyBytes(body);
-    if (html.trimmed().isEmpty()) { err = QStringLiteral("响应是空的（可能是跳转页或接口不是网页）"); return QString(); }
-
-    QString text = htmlToMarkdown(html, url);
-    if (text.trimmed().isEmpty()) { err = QStringLiteral("页面正文抽不出来（可能是纯 JS 渲染的站点）"); return QString(); }
-
+    WebPage p = fetchWebPage(url, false, true);
+    if (!p.error.isEmpty() && p.html.isEmpty() && p.markdown.isEmpty()) {
+        err = p.error;
+        return QString();
+    }
+    const QString head = webMetaLine(p) + QLatin1Char('\n');
+    QString text = p.markdown;
+    if (text.trimmed().isEmpty()) {
+        err = QStringLiteral("页面正文抽不出来（可能是纯 JS 渲染的站点）");
+        return QString();
+    }
     const int total = text.size();
     const QString k = kw.trimmed();
     if (!k.isEmpty()) {
         const QString snip = keywordSnippets(text, k, maxChars);
         if (snip.isEmpty())
-            return QStringLiteral("（整页 %1 字符，没有一行包含「%2」。换个词，或者不带关键词读全文）")
-                .arg(total).arg(k);
-        return snip + QStringLiteral("\n\n（整页 %1 字符，以上只留了含「%2」的片段）").arg(total).arg(k);
+            return head + QStringLiteral("（整页 %1 字符，没有一行包含「%2」。换个词，或者不带关键词读全文）")
+                              .arg(total).arg(k);
+        return head + snip + QStringLiteral("\n\n（整页 %1 字符，以上只留了含「%2」的片段）").arg(total).arg(k);
+    }
+    if (text.size() > maxChars)
+        text = text.left(maxChars)
+               + QStringLiteral("\n\n…（整页 %1 字符，这里截到 %2）").arg(total).arg(maxChars);
+    return head + text;
+}
+
+// p2 提示词：整页交给指定模型（优先「审核」模型，失败再用同对话模型）按提示词提取要的内容，
+// 主上下文只拿提取结果。网页全文只进这一次独立请求（Ai_post 自己建全新的 messages，不碰对话历史）；
+// Ai_post 是阻塞网络调用，丢后台线程，当前线程转事件循环等，别把界面卡死。
+static QString extractPageByModel(const QString &pageText, const QString &prompt,
+                                  const QString &url, const QString &useModel,
+                                  QString &err)
+{
+    if (!ai_ui) { err = QStringLiteral("ai_ui 为空（AI 模块还没初始化）"); return QString(); }
+    if (useModel.isEmpty()) { err = QStringLiteral("模型名为空"); return QString(); }
+    const int kMaxPage = 60000;                        // 送模型的正文上限
+    QString body = pageText;
+    const bool cut = body.size() > kMaxPage;
+    if (cut) body = body.left(kMaxPage);
+
+    const QString ask =
+        QStringLiteral("你是网页内容提取助手。下面是一页网页的正文（markdown），请只根据正文按【提取要求】提取内容。\n"
+                       "规则：不要编造正文里没有的信息；找不到就回答「页面里没有找到相关内容」；"
+                       "直接输出提取结果，不要复述任务、不要寒暄；尽量简洁，保留必要的原文、数字、代码和链接。\n\n"
+                       "【提取要求】\n%1\n\n【网页地址】\n%2\n\n【网页正文】\n%3%4")
+            .arg(prompt, url, body,
+                 cut ? QStringLiteral("\n…（正文过长，只提供了前 %1 字符）").arg(kMaxPage) : QString());
+
+    const int timeoutMs = 180000;
+    std::shared_future<QString> fut = std::async(std::launch::async, [useModel, ask, timeoutMs]() -> QString {
+        return ai_ui ? ai_ui->Ai_post(useModel, ask, timeoutMs) : QString();
+    }).share();
+
+    QElapsedTimer tick;
+    tick.start();
+    const qint64 hardStop = qint64(timeoutMs) + 5000;
+    for (;;) {
+        if (fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            const QString out = fut.get().trimmed();
+            if (out.isEmpty()) err = QStringLiteral("模型没有返回内容");
+            return out;
+        }
+        if (tick.elapsed() > hardStop) {
+            err = QStringLiteral("等模型超时（%1 秒）").arg(timeoutMs / 1000);
+            return QString();
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 12);
+        QThread::msleep(4);
+    }
+}
+
+// Ai_post 失败时会把错误文案塞进返回值（空串、配置错、接口报错…），提取结果要能认出来，
+// 才能触发「换同对话模型再试一次」；正常提取结果不可能以这些固定错误前缀开头。
+static bool aiExtractReplyFailed(const QString &reply)
+{
+    const QString t = reply.trimmed();
+    if (t.isEmpty()) return true;
+    if (t.startsWith(QStringLiteral("【"))
+        && (t.contains(QStringLiteral("在模型列表不存在")) || t.contains(QStringLiteral("未设置接口"))))
+        return true;
+    if (t.contains(QStringLiteral("接口返回空")) || t.contains(QStringLiteral("接口返回错误json"))
+        || t.contains(QStringLiteral("choices 为空")) || t.contains(QStringLiteral("没有返回内容")))
+        return true;
+    const QString low = t.left(600).toLower();
+    static const QStringList bad = {
+        QStringLiteral("invalid api key"), QStringLiteral("incorrect api key"),
+        QStringLiteral("invalid_api_key"), QStringLiteral("unauthorized"),
+        QStringLiteral("insufficient_quota"), QStringLiteral("insufficient quota"),
+        QStringLiteral("rate limit"), QStringLiteral("model_not_found"),
+        QStringLiteral("service unavailable"), QStringLiteral("bad gateway"),
+        QStringLiteral("internal server error")
+    };
+    for (const QString &b : bad) if (low.contains(b)) return true;
+    return false;
+}
+
+// llwye 主逻辑：首行元信息 + 模式（css= / re= / rehtml= / table / links / links=all / json / site / force）
+// + 续读 offset（p5，或 p4 直接填数字）+ 批量（p1 多行 URL）。
+static QString runLlwyeTool(const QString &urlArg, const QString &promptIn,
+                            int maxChars, const QString &directiveIn, int offsetP5,
+                            const QString &model)
+{
+    QString directive = directiveIn.trimmed();
+    const QString prompt = promptIn.trimmed();
+    bool force = false;
+    if (directive.compare(QStringLiteral("force"), Qt::CaseInsensitive) == 0
+        || directive.compare(QStringLiteral("刷新"), Qt::CaseInsensitive) == 0
+        || directive.compare(QStringLiteral("nocache"), Qt::CaseInsensitive) == 0) {
+        force = true;
+        directive.clear();
     }
 
-    if (text.size() > maxChars) {
-        text = text.left(maxChars)
-             + QStringLiteral("\n\n…（整页 %1 字符，这里截到 %2；要看后面就带 p2 关键词，或换个更具体的页面）")
-                   .arg(total).arg(maxChars);
+    // p4 直接填数字 = 续读偏移（和 p5 等价，哪个有值用哪个）
+    int offset = offsetP5;
+    if (offset <= 0) {
+        bool ok = false;
+        const int n = directive.toInt(&ok);
+        if (ok && n > 0) { offset = n; directive.clear(); }
     }
-    return text;
+    if (offset < 0) offset = 0;
+    const int maxC = qBound(200, maxChars > 0 ? maxChars : 60000, 120000);
+
+    // ── 批量：p1 里给了多个 URL（换行/空格/逗号分隔）──
+    const QStringList rawParts = urlArg.split(QRegularExpression(QStringLiteral("[\\s，;；]+")), Qt::SkipEmptyParts);
+    QStringList urls;
+    for (const QString &x : rawParts) {
+        if (x.contains(QStringLiteral("://")) || x.contains(QLatin1Char('.'))) urls << x.trimmed();
+    }
+    if (urls.size() >= 2) {
+        const int kBatch = 12;
+        const int totalN = urls.size();
+        const int take = qMin(totalN, kBatch);
+        QStringList out, fails;
+        for (int i = 0; i < take; ++i) {
+            WebPage p = fetchWebPage(urls.at(i), false, true, 15000);
+            if (!p.error.isEmpty() && p.html.isEmpty() && p.markdown.isEmpty()) {
+                fails << QStringLiteral("- %1：%2").arg(urls.at(i), p.error);
+                continue;
+            }
+            if (p.status >= 400)
+                fails << QStringLiteral("- %1：HTTP %2").arg(urls.at(i)).arg(p.status);
+            QString block = QStringLiteral("[%1/%2] ").arg(i + 1).arg(totalN) + webMetaLine(p);
+            QStringList lines;
+            if (p.isJson) {
+                lines << QStringLiteral("[JSON] ") + p.markdown.left(200).simplified();
+            } else {
+                const QStringList rawLines = p.markdown.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+                for (const QString &ln : rawLines) {
+                    const QString t = ln.simplified();
+                    if (t.isEmpty()) continue;
+                    lines << (t.size() > 220 ? t.left(220) + QStringLiteral("…") : t);
+                    if (lines.size() >= 2) break;
+                }
+            }
+            if (lines.isEmpty()) lines << QStringLiteral("（没抽到正文）");
+            block += QLatin1Char('\n') + lines.join(QLatin1Char('\n'));
+            out << block;
+        }
+        if (totalN > take)
+            out << QStringLiteral("…（共 %1 个链接，本次只取前 %2 个；剩下的请分批再调）").arg(totalN).arg(take);
+        QString res = out.join(QStringLiteral("\n\n"));
+        if (!fails.isEmpty())
+            res += QStringLiteral("\n\n失败列表（%1）：\n").arg(fails.size()) + fails.join(QLatin1Char('\n'));
+        if (res.size() > maxC)
+            res = res.left(maxC) + QStringLiteral("\n…（批量结果过长已截断）");
+        return res;
+    }
+
+    const QString url = urls.isEmpty() ? urlArg.trimmed() : urls.first();
+    if (url.isEmpty()) return QStringLiteral("错误：链接不能为空（p1）");
+
+    // ── 解析 p4 指令 ──
+    QString mode = QStringLiteral("auto");
+    QString selector, pattern;
+    bool linksAll = false;
+    if (directive.startsWith(QStringLiteral("css="), Qt::CaseInsensitive)) {
+        mode = QStringLiteral("css");
+        selector = directive.mid(4).trimmed();
+        if (selector.isEmpty())
+            return QStringLiteral("错误：css= 后面要写选择器，例如 css=#listApi article");
+    } else if (directive.startsWith(QStringLiteral("rehtml="), Qt::CaseInsensitive)) {
+        mode = QStringLiteral("rehtml");
+        pattern = directive.mid(7);
+    } else if (directive.startsWith(QStringLiteral("re="), Qt::CaseInsensitive)) {
+        mode = QStringLiteral("re");
+        pattern = directive.mid(3);
+    } else if (directive.compare(QStringLiteral("table"), Qt::CaseInsensitive) == 0
+               || directive.compare(QStringLiteral("list"), Qt::CaseInsensitive) == 0) {
+        mode = QStringLiteral("table");
+    } else if (directive.compare(QStringLiteral("links"), Qt::CaseInsensitive) == 0
+               || directive.compare(QStringLiteral("links=all"), Qt::CaseInsensitive) == 0
+               || directive.compare(QStringLiteral("alllinks"), Qt::CaseInsensitive) == 0) {
+        mode = QStringLiteral("links");
+        linksAll = directive.contains(QStringLiteral("all"), Qt::CaseInsensitive);
+    } else if (directive.compare(QStringLiteral("json"), Qt::CaseInsensitive) == 0) {
+        mode = QStringLiteral("json");
+    } else if (directive.compare(QStringLiteral("site"), Qt::CaseInsensitive) == 0
+               || directive.compare(QStringLiteral("sitemap"), Qt::CaseInsensitive) == 0) {
+        mode = QStringLiteral("site");
+    } else if (!directive.isEmpty()) {
+        // 模型可能直接把选择器塞进 p4（没带 css=）：看着像选择器就当 css 用
+        const bool cssLike = directive.startsWith(QLatin1Char('#'))
+                             || directive.startsWith(QLatin1Char('.'))
+                             || directive.startsWith(QLatin1Char('['))
+                             || QRegularExpression(QStringLiteral("^[A-Za-z][\\w-]*[#.\\[]")).match(directive).hasMatch()
+                             || (directive.contains(QLatin1Char('>')) && directive.contains(QLatin1Char(' ')));
+        if (cssLike) {
+            mode = QStringLiteral("css");
+            selector = directive;
+        } else {
+            return QStringLiteral("错误：看不懂 p4 指令「%1」。可用：css=选择器 / re=正则（匹配正文）/ rehtml=正则（匹配源码）/ "
+                                  "table / links / links=all / json / site / force / 数字（续读偏移）").arg(directive);
+        }
+    }
+
+    if (mode == QLatin1String("site"))
+        return webSiteDiscovery(url, maxC, offset);
+
+    WebPage p = fetchWebPage(url, force, true);
+    if (!p.error.isEmpty() && p.html.isEmpty() && p.markdown.isEmpty()) {
+        return QStringLiteral("错误：读不到这个页面 —— %1\nfetch: %2 → 未拿到响应").arg(p.error, url);
+    }
+
+    QStringList head;
+    head << webMetaLine(p);
+    if (p.status >= 400)
+        head << QStringLiteral("⚠ HTTP %1：请求失败/页面不存在（下面若有正文只是服务端返回的错误页）").arg(p.status);
+    else if (p.status >= 300 && p.status < 400)
+        head << QStringLiteral("⚠ HTTP %1：重定向没有被跟随").arg(p.status);
+
+    const bool isHtml = p.mime.contains(QStringLiteral("html"))
+                        || p.html.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive)
+                        || p.html.left(600).contains(QStringLiteral("<body"), Qt::CaseInsensitive);
+    const bool isBinaryType = p.mime.startsWith(QStringLiteral("image/"))
+                              || p.mime.startsWith(QStringLiteral("audio/"))
+                              || p.mime.startsWith(QStringLiteral("video/"))
+                              || p.mime.startsWith(QStringLiteral("font/"))
+                              || p.mime.contains(QStringLiteral("pdf"))
+                              || p.mime.contains(QStringLiteral("octet-stream"))
+                              || p.mime.contains(QStringLiteral("zip"));
+    if (isBinaryType)
+        return head.join(QLatin1Char('\n'))
+               + QStringLiteral("\n（这不是网页/文本：Content-Type 是 %1，%2 字节。要看内容请用下载/read_file 一类工具）")
+                     .arg(p.mime).arg(p.bytes);
+
+    const int headWarnFrom = head.size();   // 这之后追加的是 SPA/软404/列表结构提示，内容未变时不必重复刷
+    if (isHtml) {
+        // 先判软 404：命中就别再吐「SPA，建议找 XHR 接口」——那会把人引去猜不存在的 JSON 接口
+        const QString s404 = webSoft404Warning(p);
+        if (!s404.isEmpty()) {
+            head << s404;
+        } else {
+            const QString sw = webSpaWarning(p);
+            if (!sw.isEmpty()) head << sw;
+        }
+        const QString hint = webListHint(p);
+        if (!hint.isEmpty()) head << hint;
+    }
+
+    // 内容未变（304 或 md5 相同）：不论正文/JSON/table/css/links/re 模式，都只回元信息一句，
+    // 别把整页正文或整张表重打一遍烧上下文；要强制重出填 p4=force。
+    if (!force && (p.unchanged || p.notModified) && offset == 0 && prompt.isEmpty()) {
+        QStringList out = head.mid(0, headWarnFrom);   // 只留 fetch 摘要行（省略 SPA/软404/列表提示等重复警告）
+        const QString when = p.cachedAtMs > 0
+            ? QStringLiteral("（上次 %1）").arg(QDateTime::fromMSecsSinceEpoch(p.cachedAtMs)
+                                                .toString(QStringLiteral("yyyy-MM-dd HH:mm")))
+            : QString();
+        out << QStringLiteral("（内容与上次读取相同，未变化%1，省略正文/结果；要全文或重新输出请加 p4=force）").arg(when);
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // ── JSON 直出 ──
+    auto buildJsonOut = [&]() -> QString {
+        QJsonParseError pe;
+        const QJsonDocument doc = QJsonDocument::fromJson(p.html.trimmed().toUtf8(), &pe);
+        if (pe.error != QJsonParseError::NoError)
+            return head.join(QLatin1Char('\n'))
+                   + QStringLiteral("\n不是合法 JSON（%1），按纯文本返回：\n\n").arg(pe.errorString())
+                   + p.markdown.mid(qMin(offset, p.markdown.size()), maxC);
+        QStringList out = head;
+        out << webJsonSummary(doc);
+        const QString pretty = QString::fromUtf8(doc.toJson(QJsonDocument::Indented));
+        const int tot = pretty.size();
+        const int st = qMin(offset, tot);
+        QString body = pretty.mid(st, maxC);
+        out << QStringLiteral("--- JSON（共 %1 字符）---").arg(tot) << body;
+        if (st + body.size() < tot)
+            out << QStringLiteral("…（JSON 已截到 %1/%2 字符；续读把 p5 填 %3）")
+                       .arg(st + body.size()).arg(tot).arg(st + body.size());
+        return out.join(QLatin1Char('\n'));
+    };
+    if (mode == QLatin1String("json") || (mode == QLatin1String("auto") && prompt.isEmpty() && p.isJson))
+        return buildJsonOut();
+
+    // ── 链接清单（紧凑模式）──
+    if (mode == QLatin1String("links")) {
+        if (!isHtml || p.html.isEmpty())
+            return head.join(QLatin1Char('\n')) + QStringLiteral("\n错误：页面不是 HTML，没法提取链接");
+        QVector<WebNode> nodes;
+        parseHtmlTree(p.html, nodes);
+        const QUrl base(p.finalUrl.isEmpty() ? p.askedUrl : p.finalUrl);
+        QVector<QPair<QString, QString>> all;
+        for (int i = 0; i < nodes.size(); ++i)
+            if (nodes.at(i).parent < 0) webCollectLinks(nodes, i, base, all);
+        QVector<QPair<QString, QString>> keep;
+        QSet<QString> seenUrl;
+        for (const auto &lk : all) {
+            const QUrl qu(lk.second);
+            if (!linksAll && !webSameSiteHost(qu.host(), base.host())) continue;
+            QString key = lk.second;
+            const int hash = key.indexOf(QLatin1Char('#'));
+            if (hash >= 0) key = key.left(hash);
+            if (seenUrl.contains(key)) continue;
+            seenUrl.insert(key);
+            keep.append(qMakePair(lk.first.simplified(), lk.second));
+        }
+        const int n = keep.size();
+        const int st = qBound(0, offset, n);
+        QStringList out = head;
+        QString intro = QStringLiteral("链接清单（%1）：去重后共 %2 个").arg(
+            linksAll ? QStringLiteral("全部") : QStringLiteral("同域")).arg(n);
+        if (n > 0) intro += QStringLiteral("，显示第 %1-%2 个").arg(st + 1).arg(qMin(n, st + 400));
+        if (st + 400 < n) intro += QStringLiteral("；续读 p5=%1").arg(st + 400);
+        out << intro;
+        int chars = 0, shown = 0;
+        const int lim = qMin(n, st + 400);
+        for (int i = st; i < lim; ++i) {
+            const QString line = QStringLiteral("%1. %2 — %3")
+                                     .arg(i + 1).arg(keep.at(i).first.left(120), keep.at(i).second);
+            if (chars + line.size() + 1 > maxC) {
+                out << QStringLiteral("…（达到 %1 字符上限，续读 p5=%2）").arg(maxC).arg(i);
+                break;
+            }
+            out << line;
+            chars += line.size() + 1;
+            ++shown;
+        }
+        if (shown == 0 && n > 0)
+            out << QStringLiteral("…（p5=%1 超过链接总数 %2）").arg(st).arg(n);
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // ── 选择器提取 css= ──
+    if (mode == QLatin1String("css")) {
+        if (!isHtml || p.html.isEmpty())
+            return head.join(QLatin1Char('\n')) + QStringLiteral("\n错误：页面不是 HTML，css= 只能用在这类页面上");
+        QVector<WebNode> nodes;
+        parseHtmlTree(p.html, nodes);
+        const QVector<QVector<CssStep>> sel = webCssParse(selector);
+        if (sel.isEmpty())
+            return head.join(QLatin1Char('\n')) + QStringLiteral("\n错误：CSS 选择器写法看不懂：%1").arg(selector);
+        QVector<int> hits;
+        for (int i = 0; i < nodes.size(); ++i) {
+            for (const auto &g : sel) {
+                if (!g.isEmpty() && webCssMatch(nodes, i, g, g.size() - 1)) { hits.append(i); break; }
+            }
+            if (hits.size() >= 500) break;
+        }
+        if (hits.isEmpty())
+            return head.join(QLatin1Char('\n'))
+                   + QStringLiteral("\n选择器 `%1` 没有匹配到任何节点（页面共 %2 个元素）。可先用 p4=links 或 p4=table 看结构。")
+                         .arg(selector).arg(nodes.size());
+        const int n = hits.size();
+        const int st = qBound(0, offset, n);
+        QStringList out = head;
+        QString intro = QStringLiteral("选择器 `%1` 匹配 %2 个节点").arg(selector).arg(n);
+        if (n > 0) intro += QStringLiteral("，显示第 %1-%2 个").arg(st + 1).arg(qMin(n, st + 200));
+        if (st + 200 < n) intro += QStringLiteral("；续读 p5=%1").arg(st + 200);
+        out << intro;
+        int chars = 0, shown = 0;
+        const QUrl base(p.finalUrl.isEmpty() ? p.askedUrl : p.finalUrl);
+        const int lim = qMin(n, st + 200);
+        for (int k = st; k < lim; ++k) {
+            const int idx = hits.at(k);
+            const WebNode &nd = nodes.at(idx);
+            QString txt = webNodeText(nodes, idx);
+            if (txt.size() > 600) txt = txt.left(600) + QStringLiteral("…");
+            QVector<QPair<QString, QString>> lks;
+            webCollectLinks(nodes, idx, base, lks);
+            QString line = QStringLiteral("%1. <%2> %3").arg(k + 1).arg(nd.tag, txt);
+            if (!lks.isEmpty()) {
+                QStringList parts;
+                for (int li = 0; li < qMin(lks.size(), 4); ++li)
+                    parts << QStringLiteral("%1 (%2)").arg(lks.at(li).first.left(60), lks.at(li).second);
+                line += QStringLiteral("  ↪ ") + parts.join(QStringLiteral(" ; "));
+            }
+            if (chars + line.size() + 1 > maxC) {
+                out << QStringLiteral("…（达到 %1 字符上限，续读 p5=%2）").arg(maxC).arg(k);
+                break;
+            }
+            out << line;
+            chars += line.size() + 1;
+            ++shown;
+        }
+        if (shown == 0 && n > 0)
+            out << QStringLiteral("…（p5=%1 超过节点总数 %2）").arg(st).arg(n);
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // ── 正则提取 re= / rehtml= ──
+    // re= 默认匹配正文（markdown）；正文无匹配时自动回退到 HTML 源码再试一次并标注，
+    // 省得像以前那样只说「正文里没有匹配」用户还得自己换 rehtml=。
+    if (mode == QLatin1String("re") || mode == QLatin1String("rehtml")) {
+        bool fromHtml = (mode == QLatin1String("rehtml"));
+        if (pattern.trimmed().isEmpty())
+            return head.join(QLatin1Char('\n')) + QStringLiteral("\n错误：re= 后面要写正则表达式");
+        const QRegularExpression re(pattern, QRegularExpression::MultilineOption);
+        if (!re.isValid())
+            return head.join(QLatin1Char('\n'))
+                   + QStringLiteral("\n错误：正则语法不对：%1").arg(re.errorString());
+        auto collect = [&re](const QString &s, int &totalOut) {
+            QVector<QString> hits;
+            totalOut = 0;
+            auto it = re.globalMatch(s);
+            while (it.hasNext()) {
+                const QRegularExpressionMatch m = it.next();
+                QString v;
+                const int lastCap = m.lastCapturedIndex();
+                if (lastCap >= 1) {
+                    QStringList caps;
+                    for (int gi = 1; gi <= lastCap; ++gi) {
+                        const QString cap = m.captured(gi);
+                        if (!cap.trimmed().isEmpty()) caps << cap;
+                    }
+                    v = caps.isEmpty() ? m.captured(0) : caps.join(QStringLiteral(" | "));
+                } else {
+                    v = m.captured(0);
+                }
+                v.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
+                v = v.trimmed();
+                if (v.isEmpty()) continue;
+                ++totalOut;
+                if (hits.size() < 2000) hits.append(v);
+            }
+            return hits;
+        };
+        QString src = fromHtml ? p.html : p.markdown;
+        int totalCount = 0;
+        QVector<QString> hits = collect(src, totalCount);
+        QString note;
+        if (totalCount == 0 && !fromHtml && !p.html.isEmpty()) {
+            int htmlTotal = 0;
+            const QVector<QString> htmlHits = collect(p.html, htmlTotal);
+            if (htmlTotal > 0) {
+                fromHtml = true;
+                src = p.html;
+                totalCount = htmlTotal;
+                hits = htmlHits;
+                note = QStringLiteral("（re= 在正文里没匹配，已自动改在 HTML 源码中匹配；以后可直接写 p4=rehtml=）");
+            }
+        }
+        if (totalCount == 0)
+            return head.join(QLatin1Char('\n'))
+                   + QStringLiteral("\n正则 `%1` 在正文（%2 字符）和 HTML 源码（%3 字符）里都没有匹配。"
+                                    "若是想匹配 HTML 标签/属性请用 p4=rehtml=；也可以先 p4=links 或 p4=table 看结构")
+                         .arg(pattern).arg(p.markdown.size()).arg(p.html.size());
+        const int n = totalCount;
+        const int st = qBound(0, offset, n);
+        QStringList out = head;
+        QString intro = QStringLiteral("正则 `%1` 在%2中匹配 %3 处").arg(
+            pattern, fromHtml ? QStringLiteral("HTML 源码") : QStringLiteral("正文")).arg(n);
+        if (!note.isEmpty()) intro += note;
+        if (n > 0) intro += QStringLiteral("，显示第 %1-%2 条").arg(st + 1).arg(qMin(n, st + 300));
+        if (st + 300 < n) intro += QStringLiteral("；续读 p5=%1").arg(st + 300);
+        out << intro;
+        int chars = 0, shown = 0;
+        const int lim = qMin(n, st + 300);
+        for (int k = st; k < lim; ++k) {
+            QString line = QStringLiteral("%1. %2").arg(k + 1).arg(hits.at(k));
+            if (line.size() > 500) line = line.left(500) + QStringLiteral("…");
+            if (chars + line.size() + 1 > maxC) {
+                out << QStringLiteral("…（达到 %1 字符上限，续读 p5=%2）").arg(maxC).arg(k);
+                break;
+            }
+            out << line;
+            chars += line.size() + 1;
+            ++shown;
+        }
+        if (shown == 0 && n > 0)
+            out << QStringLiteral("…（p5=%1 超过匹配总数 %2）").arg(st).arg(n);
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // ── 列表页自动成表 table ──
+    if (mode == QLatin1String("table")) {
+        if (!isHtml || p.html.isEmpty())
+            return head.join(QLatin1Char('\n')) + QStringLiteral("\n错误：页面不是 HTML，table 只能用在这类页面上");
+        QVector<WebNode> nodes;
+        parseHtmlTree(p.html, nodes);
+        QVector<int> trs, arts, lis;
+        for (int i = 0; i < nodes.size(); ++i) {
+            const WebNode &nd = nodes.at(i);
+            if (nd.tag == QLatin1String("tr")) {
+                int tds = 0;
+                for (int c : nd.children)
+                    if (nodes.at(c).tag == QLatin1String("td") || nodes.at(c).tag == QLatin1String("th")) ++tds;
+                if (tds >= 2) trs.append(i);
+            } else if (nd.tag == QLatin1String("article")) {
+                arts.append(i);
+            } else if (nd.tag == QLatin1String("li")) {
+                if (webNodeText(nodes, i).size() >= 8) lis.append(i);
+            }
+        }
+        QString kind;
+        QVector<int> items;
+        if (trs.size() >= 3) { kind = QStringLiteral("<tr>"); items = trs; }
+        else if (arts.size() >= 3) { kind = QStringLiteral("<article>"); items = arts; }
+        else if (lis.size() >= 5) { kind = QStringLiteral("<li>"); items = lis; }
+        else {
+            QHash<QString, QVector<int>> byClass;
+            for (int i = 0; i < nodes.size(); ++i) {
+                const WebNode &nd = nodes.at(i);
+                if (nd.tag != QLatin1String("div") && nd.tag != QLatin1String("section")
+                    && nd.tag != QLatin1String("a")) continue;
+                for (const QString &cl : nd.classes)
+                    if (cl.size() >= 3) byClass[cl].append(i);
+            }
+            QString bestCl;
+            int bestN = 0;
+            for (auto it = byClass.constBegin(); it != byClass.constEnd(); ++it) {
+                const int cnt = it.value().size();
+                if (cnt >= 3 && cnt <= 300 && cnt > bestN) { bestN = cnt; bestCl = it.key(); }
+            }
+            if (bestN >= 3) { kind = QStringLiteral(".") + bestCl; items = byClass.value(bestCl); }
+        }
+        if (items.isEmpty())
+            return head.join(QLatin1Char('\n'))
+                   + QStringLiteral("\n没有识别到重复的列表结构（article / li / tr / 公共 class）；可以改用 css= 选择器");
+        const int n = items.size();
+        const int st = qBound(0, offset, n);
+        QStringList out = head;
+        QString intro = QStringLiteral("列表成表：识别到 %1 条记录（%2）").arg(n).arg(kind);
+        if (n > 0) intro += QStringLiteral("，显示第 %1-%2 条").arg(st + 1).arg(qMin(n, st + 200));
+        if (st + 200 < n) intro += QStringLiteral("；续读 p5=%1").arg(st + 200);
+        out << intro;
+        int chars = 0, shown = 0;
+        const QUrl base(p.finalUrl.isEmpty() ? p.askedUrl : p.finalUrl);
+        const int lim = qMin(n, st + 200);
+        for (int k = st; k < lim; ++k) {
+            const int idx = items.at(k);
+            const WebNode &nd = nodes.at(idx);
+            QStringList cells;
+            if (nd.tag == QLatin1String("tr")) {
+                for (int c : nd.children) {
+                    if (nodes.at(c).tag != QLatin1String("td") && nodes.at(c).tag != QLatin1String("th")) continue;
+                    QString t = webNodeTextNoActions(nodes, c);
+                    if (t.isEmpty()) continue;
+                    if (t.size() > 200) t = t.left(200) + QStringLiteral("…");
+                    cells << t;
+                }
+            } else {
+                QStringList blocks;
+                for (int c : nd.children) {
+                    if (!webBlockTags().contains(nodes.at(c).tag)) continue;
+                    const QString t = webNodeTextNoActions(nodes, c);
+                    if (!t.isEmpty()) blocks << t;
+                }
+                if (blocks.size() >= 2 && blocks.size() <= 12) {
+                    for (QString t : blocks) {
+                        if (t.size() > 200) t = t.left(200) + QStringLiteral("…");
+                        cells << t;
+                    }
+                } else {
+                    QString t = webNodeTextNoActions(nodes, idx);
+                    if (t.size() > 500) t = t.left(500) + QStringLiteral("…");
+                    if (!t.isEmpty()) cells << t;
+                }
+            }
+            QString line = QStringLiteral("%1. %2").arg(k + 1).arg(cells.join(QStringLiteral(" | ")));
+            QVector<QPair<QString, QString>> lks;
+            webCollectLinks(nodes, idx, base, lks);
+            if (!lks.isEmpty() && !line.contains(lks.first().second))
+                line += QStringLiteral(" | ") + lks.first().second;
+            if (chars + line.size() + 1 > maxC) {
+                out << QStringLiteral("…（达到 %1 字符上限，续读 p5=%2）").arg(maxC).arg(k);
+                break;
+            }
+            out << line;
+            chars += line.size() + 1;
+            ++shown;
+        }
+        if (shown == 0 && n > 0)
+            out << QStringLiteral("…（p5=%1 超过记录总数 %2）").arg(st).arg(n);
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // ── 正文 / 提示词提取 ──
+    QString text = p.markdown;
+    if (text.trimmed().isEmpty()) {
+        QStringList out = head;
+        out << QStringLiteral("页面正文抽不出来（可能需要 JS 渲染 / 是纯接口返回 / 响应不是网页；HTML 长度 %1 字符）")
+                   .arg(p.html.size());
+        return out.join(QLatin1Char('\n'));
+    }
+
+    // （「内容未变」的提前返回已在上方统一处理，这里只管有变化/强制刷新）
+    if (!force && p.hasPrev && offset == 0 && prompt.isEmpty()) {
+        QString diff = webMakeLineDiff(p.prevMarkdown, text, 80);
+        if (diff.size() > maxC) diff = diff.left(maxC) + QStringLiteral("\n…（差异过长已截断；要看全文加 p4=force）");
+        QStringList out = head;
+        out << QStringLiteral("（页面与上次读取相比有变化，下面只列差异；要全文加 p4=force）") << diff;
+        return out.join(QLatin1Char('\n'));
+    }
+
+    if (!prompt.isEmpty()) {
+        const QString reviewModel = reviewModelFor(model);
+        QString xerr;
+        QString picked = extractPageByModel(text, prompt, p.askedUrl, reviewModel, xerr);
+        bool failed = aiExtractReplyFailed(picked);
+        QString why = failed ? (picked.isEmpty() ? xerr : picked.left(160)) : QString();
+        if (failed && reviewModel != model) {
+            QString xerr2;
+            picked = extractPageByModel(text, prompt, p.askedUrl, model, xerr2);
+            failed = aiExtractReplyFailed(picked);
+            if (failed) {
+                const QString why2 = picked.isEmpty() ? xerr2 : picked.left(160);
+                why = QStringLiteral("审核模型(%1)：%2；同对话模型(%3)：%4")
+                          .arg(reviewModel, why, model, why2);
+            }
+        }
+        if (failed) {
+            const int st0 = qMin(offset, text.size());
+            QString raw = text.mid(st0, maxC);
+            QStringList out = head;
+            out << QStringLiteral("（模型提取失败：%1；下面直接返回原始网页内容）").arg(why) << QString() << raw;
+            return out.join(QLatin1Char('\n'));
+        }
+        if (picked.size() > maxC)
+            picked = picked.left(maxC) + QStringLiteral("\n…（提取结果过长已截断）");
+        return head.join(QLatin1Char('\n')) + QStringLiteral("\n\n") + picked;
+    }
+
+    const int total = text.size();
+    const int st = qMin(offset, total);
+    if (st >= total) {
+        return head.join(QLatin1Char('\n'))
+               + QStringLiteral("\n（续读起点 p5=%1 已到/超过全文 %2 字符；从头读就留空 p5）").arg(st).arg(total);
+    }
+    const QString body = text.mid(st, maxC);
+    const int endPos = st + body.size();
+    QStringList out = head;
+    if (total > maxC || st > 0)
+        out << QStringLiteral("（正文共 %1 字符，本次显示第 %2-%3 字符）")
+                   .arg(QLocale(QLocale::English).toString(total)).arg(st).arg(endPos);
+    QString res = out.join(QLatin1Char('\n')) + QLatin1Char('\n') + body;
+    if (endPos < total) {
+        res += QStringLiteral("\n\n…（已截到 %1/%2 字符；续读把 p5 填 %3（不填提示词时），"
+                              "或用 p2 提示词让模型提取重点）")
+                   .arg(endPos).arg(total).arg(endPos);
+        // 全文落一份本地文件：想分段细读可以直接 read_file，别反复重抓
+        const QString dirPath = QCoreApplication::applicationDirPath() + QStringLiteral("/tmp/ai_web");
+        QDir().mkpath(dirPath);
+        const QString fn = dirPath + QLatin1Char('/')
+                           + QString::fromLatin1(QCryptographicHash::hash(p.askedUrl.toUtf8(),
+                                                                          QCryptographicHash::Md5).toHex().left(12))
+                           + QStringLiteral(".md");
+        QFile f(fn);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(text.toUtf8());
+            f.close();
+            const int lineCount = text.count(QLatin1Char('\n')) + 1;
+            res += QStringLiteral("\n全文已存：%1（共 %2 行；接着读用 p5=偏移，如 p5=%3；"
+                                  "要按行读才用 read_file，p2 是行号不是字符偏移）")
+                       .arg(QDir::toNativeSeparators(fn)).arg(lineCount).arg(endPos);
+        }
+    }
+    return res;
+}
+
+// 链接类型粗判（byss 结果标注：省得每个都点进去）
+static QString webUrlKind(const QString &u)
+{
+    const QString low = u.toLower();
+    const QString pathOnly = QUrl(low).path();
+    if (pathOnly.endsWith(QStringLiteral(".pdf"))) return QStringLiteral("PDF");
+    if (pathOnly.endsWith(QStringLiteral(".doc")) || pathOnly.endsWith(QStringLiteral(".docx")))
+        return QStringLiteral("文档");
+    if (pathOnly.endsWith(QStringLiteral(".xls")) || pathOnly.endsWith(QStringLiteral(".xlsx"))
+        || pathOnly.endsWith(QStringLiteral(".csv")))
+        return QStringLiteral("表格");
+    static const QStringList vidHosts = {
+        QStringLiteral("youtube.com"), QStringLiteral("youtu.be"), QStringLiteral("bilibili.com"),
+        QStringLiteral("b23.tv"), QStringLiteral("v.qq.com"), QStringLiteral("douyin.com"),
+        QStringLiteral("ixigua.com"), QStringLiteral("vimeo.com"), QStringLiteral("youku.com"),
+        QStringLiteral("iqiyi.com"), QStringLiteral("twitch.tv")
+    };
+    const QString host = QUrl(low).host();
+    for (const QString &h : vidHosts)
+        if (host == h || host.endsWith(QLatin1Char('.') + h)) return QStringLiteral("视频");
+    return QStringLiteral("网页");
+}
+
+// 搜索摘要蒸馏成最多 maxLines 行、每行约 lineChars 字（别整段 200 字塞上下文）
+static QString webDistillBrief(const QString &text, int maxLines = 3, int lineChars = 70)
+{
+    const QString t = text.simplified();
+    if (t.isEmpty()) return QString();
+    QStringList parts;
+    int start = 0;
+    for (int i = 0; i < t.size() && parts.size() < maxLines; ++i) {
+        const ushort c = t.at(i).unicode();
+        const bool endPunct = (c == 0x3002 || c == 0xFF01 || c == 0xFF1F
+                               || c == '!' || c == '?'
+                               || (c == '.' && i + 1 < t.size() && t.at(i + 1).isSpace()));
+        if (!endPunct) continue;
+        const QString p = t.mid(start, i - start + (c == '.' ? 1 : 0)).trimmed();
+        if (!p.isEmpty()) parts << p;
+        start = i + 1;
+    }
+    if (parts.size() < maxLines) {
+        const QString tail = t.mid(start).trimmed();
+        if (!tail.isEmpty()) parts << tail;
+    }
+    QStringList lines;
+    for (const QString &p : parts) {
+        QString s = p;
+        if (s.size() > lineChars) s = s.left(lineChars) + QStringLiteral("…");
+        if (!s.isEmpty()) lines << s;
+        if (lines.size() >= maxLines) break;
+    }
+    return lines.join(QLatin1Char('\n'));
 }
 
 // 必应 RSS（format=rss）返回干净的 title/link/description，比啃搜索结果页 HTML 稳得多
@@ -6821,6 +8603,13 @@ static QString bingSearchText(const QString &query, int page, QString &err, int 
     const QRegularExpression reItem(QStringLiteral("<item\\b[\\s\\S]*?</item>"), CI);
 
     QStringList out;
+    int nItem = 0;
+    QString totalHint;
+    {
+        const auto mt = QRegularExpression(QStringLiteral("<[^>]*totalResults[^>]*>\\s*(\\d+)\\s*<"), CI)
+                            .match(xml);
+        if (mt.hasMatch()) totalHint = QStringLiteral("，共约 %1 条").arg(mt.captured(1));
+    }
     auto it = reItem.globalMatch(xml);
     while (it.hasNext()) {
         const QString item = it.next().captured(0);
@@ -6836,9 +8625,24 @@ static QString bingSearchText(const QString &query, int page, QString &err, int 
         const QString t = grab(QStringLiteral("title"));
         const QString l = grab(QStringLiteral("link"));
         const QString d = grab(QStringLiteral("description"));
+        const QString pd = grab(QStringLiteral("pubDate"));
         if (t.isEmpty()) continue;
-        out << QStringLiteral("%1. %2\n   %3\n   %4").arg(out.size() + 1).arg(t, l, d.left(280));
-        if (out.size() >= 10) break;
+        ++nItem;
+        QString dateTxt;
+        if (!pd.isEmpty()) {
+            const QDateTime dt = QDateTime::fromString(pd, Qt::RFC2822Date);
+            dateTxt = dt.isValid() ? dt.toString(QStringLiteral("yyyy-MM-dd")) : pd.left(24);
+        }
+        QString line = QStringLiteral("%1. [%2] %3").arg(nItem).arg(webUrlKind(l), t);
+        if (!dateTxt.isEmpty()) line += QStringLiteral("（%1）").arg(dateTxt);
+        QString block = line + QLatin1Char('\n') + QStringLiteral("   ") + l;
+        QString brief = webDistillBrief(d, 3, 70);
+        if (!brief.isEmpty()) {
+            brief.replace(QLatin1Char('\n'), QStringLiteral("\n     "));
+            block += QStringLiteral("\n   摘要：") + brief;
+        }
+        out << block;
+        if (nItem >= 10) break;
     }
 
     if (out.isEmpty()) {
@@ -6854,7 +8658,11 @@ static QString bingSearchText(const QString &query, int page, QString &err, int 
         return QString();
     }
 
-    QString r = out.join(QStringLiteral("\n\n"));
+    QString r = QStringLiteral("必应「%1」· 第 %2 页 · 本页 %3 条%4 · %5")
+                    .arg(q).arg(page).arg(nItem).arg(totalHint,
+                        nItem >= 10 ? QStringLiteral("后面可能还有（下一页把 p2 填 %1）").arg(page + 1)
+                                    : QStringLiteral("本页不足 10 条，应该没有下一页了"))
+                + QStringLiteral("\n\n") + out.join(QStringLiteral("\n\n"));
     if (r.size() > maxChars) r = r.left(maxChars) + QStringLiteral("\n…（结果过长已截断）");
     return r;
 }
@@ -8958,14 +10766,13 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     }else if(tool_name == "llwye")
     {
         const QString url = obj["p1"].toString();
-        const QString kw  = obj["p2"].toString();
+        const QString prompt = obj["p2"].toString().trimmed();
         int maxChars = argInt(obj, QStringLiteral("p3"), 60000);
         if (maxChars <= 0) maxChars = 60000;
-        maxChars = qBound(2000, maxChars, 120000);
-
-        QString werr;
-        result = fetchUrlText(url, kw, maxChars, werr);
-        if (result.isEmpty()) result = "错误：读不到这个页面 —— " + werr;
+        maxChars = qBound(200, maxChars, 120000);
+        const QString mode = obj["p4"].toVariant().toString().trimmed();
+        const int offset = argInt(obj, QStringLiteral("p5"), 0);
+        result = runLlwyeTool(url, prompt, maxChars, mode, offset, model);
     }
     else if (tool_name == "delete_file") {
         QString filePath = obj["p1"].toString();

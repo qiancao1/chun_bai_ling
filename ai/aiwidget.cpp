@@ -4354,7 +4354,7 @@ QString AiWidget::Ai_post(const QString &model,const QString &msg,int timeoutMs)
 
     if(timeoutMs<=0) timeoutMs=30000;
     if(timeoutMs<=5000) timeoutMs=5000;
-    qDebug() << obj;
+    //qDebug() << obj;
     return Ai_posts(MessageEvent(),index,obj,timeoutMs);
 }
 

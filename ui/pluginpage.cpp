@@ -4520,9 +4520,11 @@ static QLayout *createConfigLayout(QWidget *parent)
 //                    checkbox 是 "1"/"0"；image 项不参与，它只是展示物）：
 //                      · 按钮写了 "group":"A" → 只收 **group 同为 "A"** 的 input / checkbox
 //                      · 按钮没写 group      → 收**整个面板**
-//        image    -> **没有确认按钮、也不会回调 set_config_value**；
+//        image    -> 平时**不回调**（没有确认按钮）；点面板上的「获取图片」时以空串调用
+//                    set_config_value(id, "") 让插件刷新图片（插件重新生成 / 换 default，
+//                    成功后框架重建面板重新读图；失败按按钮一样弹提示）。
 //                    default 是本地图片路径或 http(s) 链接，显示成 32×32 缩略图，
-//                    点击弹独立窗口看原图（详见下面「配置区图片项」）
+//                    点击缩略图弹独立窗口看原图（详见下面「配置区图片项」）
 // 配置项本身不设数量上限，但区域高度按 5 行封顶，多出来的滚动查看。
 
 // 读配置项列表：拿不到（没实现 / 返回空 / 不是 JSON 数组）就返回空串
@@ -4673,10 +4675,12 @@ void PluginPage::clearConfigPanel()
 //   {"desc":"二维码","type":"image","id":"qr","default":"本地图片路径 或 http(s) 链接"}
 // 布局： [标签][32×32 图片框][获取图片]
 //   · 图片框只放缩略图，左键点一下弹**独立窗口**看原图（可拖动 / 缩放 / 双击关）；
-//   · 这类项**没有「确认」按钮** —— 图片是插件产出的展示物，不需要写回；
+//   · 这类项**没有「确认」按钮** —— 图片是插件产出的展示物，不需要手动写回；
 //     插件要自己的按钮就再挂一条 type="button" 的项。
-//   · 「获取图片」按钮 = 重新读本地文件 / 重新下网络图。不点就不重复请求：
-//     本地图按「路径 + 修改时间」缓存，网络图按 TTL 缓存（见下面 configImgCache）。
+//   · 「获取图片」按钮 = 调 set_config_value(id, "") **让插件刷新图片**（和按钮同一条路：
+//     插件重新生成图片写文件 / 换 default，成功后重建面板重新读图；失败弹插件返回的错误）。
+//     平时不点就不会重复请求：本地图按「路径 + 修改时间 + 大小」缓存，网络图按 TTL 缓存
+//     （见下面 configImgCache）。
 //   · 远程图一律异步下载（NetManager::downloadAsync，带体积上限），不卡界面。
 static const int kConfigImageSize   = 32;     // 缩略图边长（框架约定：默认 32×32）
 static const int kConfigImgRemoteTtl = 600;   // 网络图缓存 10 分钟（面板反复重建不用重下）
@@ -5022,7 +5026,14 @@ void PluginPage::rebuildConfigPanel(int index)
             };
             refresh(false);                                 // 建行时先出图（命中缓存就是零开销）
 
-            connect(getBtn, &QPushButton::clicked, row, [refresh]() { refresh(true); });
+            connect(getBtn, &QPushButton::clicked, row, [this, index, id, def]() {
+                // 「获取图片」= 让插件刷新图片：先清掉这张图的缓存（插件刷新后可能覆盖
+                // 同路径文件、或同一个 URL 内容变了，不清的话重建时网络图会命中旧的 TTL 缓存），
+                // 再走和按钮同一条路 —— set_config_value(id, "")，成功后重建面板重新读图
+                // （插件若换了 default 路径也能一并拿到新值），失败弹插件返回的错误。
+                configImgCache().remove(def.trimmed());
+                applyPluginConfig(index, id, QString(), true);
+            });
             thumb->onClick = [row, desc, def, cur]() {
                 showConfigImageDialog(row->window(), desc, def, *cur);
             };

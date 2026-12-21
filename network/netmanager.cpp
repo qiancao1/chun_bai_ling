@@ -1,6 +1,7 @@
 #include "netmanager.h"
 #include "global.h"
 #include <qhash.h>
+#include <QElapsedTimer>
 #include <qmetaobject.h>
 #include <qnetworkreply.h>
 #include <qpointer.h>
@@ -605,6 +606,14 @@ std::future<RawReply> NetManager::getRaw(const QString &url,
 
         QNetworkReply *reply = mgr->get(request);
 
+        // 元信息用：计时 + 重定向次数（redirected 信号每次跳转都会发）
+        auto tick = std::make_shared<QElapsedTimer>();
+        tick->start();
+        auto redirectCnt = std::make_shared<int>(0);
+        QObject::connect(reply, &QNetworkReply::redirected, reply, [redirectCnt](const QUrl &) {
+            ++(*redirectCnt);
+        });
+
         // 边收边自己攒一份：超时 abort 之后 reply->readAll() 未必还拿得到已经收到的字节，
         // 而「断点续传」（Range: bytes=N-）恰恰就靠这段半截图接下去。
         auto acc = std::make_shared<QByteArray>();
@@ -636,7 +645,7 @@ std::future<RawReply> NetManager::getRaw(const QString &url,
             reply->ignoreSslErrors();
         });
 
-        QObject::connect(reply, &QNetworkReply::finished, [self, url, promise, reply, acc]() {
+        QObject::connect(reply, &QNetworkReply::finished, [self, url, promise, reply, acc, tick, redirectCnt]() {
             self->notifyFinished(url);
             acc->append(reply->readAll());
             RawReply r;
@@ -658,6 +667,16 @@ std::future<RawReply> NetManager::getRaw(const QString &url,
             r.error       = reply->error();
             r.errorString = reply->errorString();
             r.finalUrl    = reply->url().toString();
+            // 网页抓取元信息：Content-Type / 压缩 / ETag / 重定向次数 / 耗时
+            r.contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString();
+            if (r.contentType.isEmpty())
+                r.contentType = QString::fromLatin1(reply->rawHeader("Content-Type"));
+            r.contentEncoding = QString::fromLatin1(reply->rawHeader("Content-Encoding"));
+            r.etag           = QString::fromLatin1(reply->rawHeader("ETag"));
+            r.lastModified   = QString::fromLatin1(reply->rawHeader("Last-Modified"));
+            r.redirects      = *redirectCnt;
+            if (r.redirects == 0 && !r.finalUrl.isEmpty() && r.finalUrl != url) r.redirects = 1;
+            r.elapsedMs      = tick->elapsed();
             // Operation canceled 基本只有一种来源：我们自己 abort（超时 / 取消）——
             // 它不是「链接坏了」，而是「时间到了」。调用方要区别对待。
             r.aborted     = (r.error == QNetworkReply::OperationCanceledError);

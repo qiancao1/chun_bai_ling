@@ -43,6 +43,13 @@ struct RawReply {
     qint64 contentLength = -1;                           // 服务器给的总长度，-1 = 没给
     qint64 rangeTotal    = -1;                           // 206 时从 Content-Range 尾部读出的**整份**长度
     bool   aborted       = false;                        // 是我们自己 abort 的（超时/取消），不是链接坏
+    // 网页抓取要看的元信息（抓取类工具首行摘要用：状态/类型/压缩/重定向/耗时）
+    QString contentType;                                 // Content-Type 响应头（原样，含 charset）
+    QString contentEncoding;                             // Content-Encoding（gzip/br 等；body 已被 QNAM 解开）
+    QString etag;                                        // ETag（条件请求 / 缓存差异）
+    QString lastModified;                                // Last-Modified
+    int     redirects    = 0;                            // 重定向次数
+    qint64  elapsedMs    = 0;                            // 从发请求到收完的耗时
 };
 
 

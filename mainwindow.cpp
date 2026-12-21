@@ -92,6 +92,11 @@
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.7.3.283  (2026-12-21)
+- 增加 对新版Ark的支持
+- 优化 agent对网页功能的扩展
+
+
 ## v1.7.2.281  (2026-12-20)
 - 修复 两处没按照我预期跑的代码
 - 增加 日志右键菜单 打开文件目录

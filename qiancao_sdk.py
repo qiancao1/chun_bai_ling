@@ -243,7 +243,7 @@ class QQApi:
         发送 ARK 卡片消息。
         :param type_: 消息类型，0=群聊，1=频道，2=私聊，3=频道私聊
         :param openid: 接收者 openid
-        :param ark: ARK 数据（字典或 JSON 字符串）
+        :param ark: ARK 数据（字典或 JSON 字符串）  pic_url url 等 可尝试为空  {"content":{"description":"深圳 多云转晴 24°C~32°C，紫外线强，注意防晒","pic_url":"https://xx.png","title":"今日天气预报","url":"https://xxx"},"type":"tuwen"} 可旧版ark 如模板id那种
         :param msgid: 消息ID，空字符串表示主动模式
         :param is_wakeup: 是否为私聊的唤醒消息（与 msgid 互斥，仅私聊有效）
         :param recall_sec: 发送后多少秒**自动撤回**（0 = 不撤，上限 110）。
