@@ -145,11 +145,15 @@ private:
 #endif
 
 
-#define APP_VERSION_STR "v1.7.3.285"
-#define APP_BUILD_NUMBER 285
+#define APP_VERSION_STR "v1.7.4.290"
+#define APP_BUILD_NUMBER 290
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.7.4.290  (2026-12-23)
+- 优化 token占用 agent 增加问答定时的操作
+- 优化 滑块宽度增加
+
 ## v1.7.3.285  (2026-12-21)
 - 增加 对新版Ark的支持
 - 优化 agent对网页功能的扩展 转发手机支持 屏蔽思考 工具调用了
