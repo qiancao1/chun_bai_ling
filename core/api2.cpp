@@ -696,7 +696,7 @@ QPair<int, QString> splitWrappedMsgId(const QString &wrapped, int expectType) {
     return qMakePair(addr, realMsgId);
 }
 QString QQBotClient::send_Media(int type,const QString &openid,const QString &pname,const QString &info,qint64 now_us,
-                                const QString &msgid,const QString &is_wakeup,bool noref, MessageLogContext ctx, int fileType,
+                                const QString &msgid,int is_wakeup,bool noref, MessageLogContext ctx, int fileType,
                                 bool multiPart)
 {
     QJsonObject json;
@@ -758,7 +758,7 @@ QString QQBotClient::send_Media(int type,const QString &openid,const QString &pn
 
 QString QQBotClient::send_messages(int type, const QString &openid, const QString &text, const QString &info,
                                    const QJsonArray &prompt_keyboard, const QString &message_reference, const QString &msgid,
-                                   const QString &is_wakeup, int seq_index, const MessageLogContext ctx,bool noref)
+                                   int is_wakeup, int seq_index, const MessageLogContext ctx,bool noref)
 {
     QJsonObject json;
     if(info.isEmpty())
@@ -791,7 +791,7 @@ QString QQBotClient::send_messages(int type, const QString &openid, const QStrin
 
 QString QQBotClient::send_messages_ark(int type, const QString &openid,const QString &pname,
                                        const QJsonObject &ark, const QString &msgid,
-                                       const QString &is_wakeup, int seq_index,const MessageLogContext ctx)
+                                       int is_wakeup, int seq_index,const MessageLogContext ctx)
 {
     QJsonArray prompt_keyboard;
     auto now = std::chrono::steady_clock::now();
@@ -842,13 +842,13 @@ QString QQBotClient::send_messages_ark(int type, const QString &openid,const QSt
 
 QString QQBotClient::send_messages_markdown(int type, const QString &openid,const QString &markdown,const QJsonArray &prompt_keyboard,
                                             const QJsonValue &keyboard,const QString &message_reference,
-                                            const QString &msgid,const QString &is_wakeup,int seq_index,const MessageLogContext ctx,bool noref)
+                                            const QString &msgid,int is_wakeup,int seq_index,const MessageLogContext ctx,bool noref)
 {
     QJsonObject json;
     json["msg_type"] = 2;
     json["markdown"] = QJsonObject{{"content", markdown}};
     json["noref"] = noref;
-    bool reward = (is_wakeup.size()==32);
+    bool reward = (is_wakeup == 2);
     if(!reward){
         if (keyboard.isArray()) {
             QJsonArray arr = keyboard.toArray();
@@ -886,15 +886,12 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
     QString url;
     url = get_url(type,openid, "messages");
 
-
-
     if(ctx.openid.isEmpty()) {
         return  PostSync(url, json,QString(), 30000);
     }
     QList<CosPutPoolEntry> cosPending = takeCosPutPending();   // 异步：pending 转交回调，HTTP 真正完成后才回池
     if(reward){
-        json["reward_data"] = "...";
-        json["target_user_openid"] = is_wakeup;
+        json["reward_data"] = ".";
     }
 
     PostAsync(url, json, "", 30000,
@@ -997,7 +994,7 @@ QString QQBotClient::send_messages_pd(const QString &url,const QString &msgId, c
 
 QString QQBotClient::send_messages_mb(int type, const QString &openid,const QString &markdown,const QJsonArray &prompt_keyboard,
                                       const QJsonValue  &keyboard,const QString &message_reference,
-                                      const QString &msgid, const QString &is_wakeup, int seq_index,const MessageLogContext ctx,bool noref)
+                                      const QString &msgid, int is_wakeup, int seq_index,const MessageLogContext ctx,bool noref)
 {
     QJsonObject json;
     json["msg_type"] = 2;

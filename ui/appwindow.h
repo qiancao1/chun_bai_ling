@@ -194,8 +194,7 @@ private:
     QJsonArray m_fun;
     QLabel *pathLabel = nullptr;
     QString m_dir;
-    QCheckBox *nosh = nullptr;      // 不审核（ai_confirm_mode = off）
-    QCheckBox *autosh = nullptr;    // 自动审核（ai_confirm_mode = auto，只放行安全的）
+    QComboBox *confirmModeCombo = nullptr;   // 命令确认方式（每次询问 / 不审核 / 自动审核）
     QJsonObject sxw;
     int model_index=0;
     bool m_run=false;
@@ -214,7 +213,6 @@ private:
     void appendLiveChunk(const QString &chunk);
     void flushLiveChunk();
     QPushButton *sendimg = nullptr, *sendBtn = nullptr;
-    QPushButton *clearBtn = nullptr;
     QComboBox *modelCombo = nullptr;   // 对话模型（左栏底部）
     QComboBox *drawModelCombo = nullptr;   // 画图模型（左栏底部，draw_image 工具用）
     QComboBox *reviewModelCombo = nullptr; // 审核模型（执行 cmd/py 时「AI检查」用；空=同对话）

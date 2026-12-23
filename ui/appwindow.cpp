@@ -24,6 +24,7 @@
 #include <QStatusBar>
 #include <QTextBrowser>
 #include <QTextDocument>
+#include <QPalette>
 #include <QTimer>
 #include <QImage>
 #include <QImageReader>
@@ -52,6 +53,7 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QApplication>
 #include <QClipboard>
@@ -75,69 +77,54 @@
 bool g_不审核=false;
 
 bool g_自动审核=false;
-
-// ── QQ 转发的「接管者」──────────────────────────────────────────────────
-// 同一时刻只让一个工作台窗口接管 QQ 消息（设置里配 appid+openid 的那个）；
-// 后开开关的顶掉先开的。用 QPointer：窗口销毁时自动变空，钩子那条线程
-// 不会拿着一个已经没了的 QWidget 去 invokeMethod。
 static QPointer<AppWindow> g_qqOwner;
 
-// ── 「要你拍板」的请求（审核弹窗）转 QQ ─────────────────────────────────
-// 目前只有一处：AI 要 exec_cmd / run_python 时的确认框（confirmCommandExecution）。
-// 手机上看不到那个弹窗，所以 QQ 发起的任务里改由 AppWindow 装这个钩子接管：
-// 把要执行的内容发到 QQ、等人回「同意 / 拒绝」，期间那个工具线程就卡在等待里
-// （用户明确说过卡住线程没关系；GUI 线程用局部事件循环等，界面照常能转、网络照常收发）。
-// 返回 true = 钩子处理了（*ok 是结论）；false = 不归我管，走原来的弹窗。
 std::function<bool(const QString &title, const QString &body, bool *ok)> g_aiAskUser;
 
-static QString buildGSystem()
+// ── 按需文档（get_doc）──────────────────────────────────────────────
+// rules + 常用 API 默认拼进系统提示；其余大块（msg+main 模板 / 事件表 / SDK 接口 / 按钮）调 get_doc(p1=xxx) 取。
+static QString docRules()
 {
-    QString s;
-    s.reserve(80000);
-    s += QStringLiteral(R"QZS0(注意 生成的插件是md语法 请 尽量使用[]() 【排版 是 [6字]() [6字]() 不要一行太多内容】 ButtonGroup(api.send_msgEx(msg,回复内容+ButtonGroup.to_json())) 表格 # 特殊表情 加粗 比如数独 可以用表格 表格里面 支持md语法
-=======重要提示
-1.请分多个py文件 写出 因为 当某个文件需要修改 像ui 这种可能频繁修改添加ui的 如果内容太多就很麻烦 这个由你决定
-2.由于环境是 q.qq.com腾讯官方机器人 开放给qq所有人使用 用户可能比较多 你可能需要使用数据库来存数据 你可以用sqlite 以及其他数据库
-3.定时器 使用 threading.Timer(5.0, repeat_task) 时间自己决定
-4.像定时器 全局 等变量启动后 插件被卸载必须得关闭
-5.请注意 插件可能是在 多群环境运行 请根据用户说的类型来决定是 分群玩还是 分个人玩
-6.由于环境是 pybind11 库，在运行目录 有个文件夹 plugin_data 你在里面创建个文件夹 写入数据，注意： 由于运行目录是 exe的目录 并不是 py入口目录 你写出数据得在 【plugin_data/插件名/xxx.json】插件名自己写 啥都可以
-7.当前py环境是 python3.14.6t 自由线程版本 所以全局变量请加锁
-8.如果引用到第三方库 将数据写到 requirements.txt 文件 没有就自己创建
-9.写好插件需要载入一次 这样子才知道能不能载入 会不会有啥保存
-10.注意优化 如 定时器不要启动多个 可以全局的 没必要 每个类都创建一个 什么代码都先考虑 单个 而不是放类里面重复创建
-11.最重要的 先列出清单 比如道具 以及是否多人 是否要显示用户昵称(可能包含违禁词) 以及尽量省略指令 指令不应该过长 等先列出来让用户确认
-12.用于是手机版 所以游戏返回文本请注意排版
-13.不要在思考模式写代码 调检查指令是否存在工具尽量一次测完
-14.默认优先用普通同步函数直接拿返回值（如 r = api.get_groups_info(appid, gid)）；只有「需要先发提醒/内容再继续执行」或要避免等待堵塞时才用异步：handler 写 async def，用 await api.xxx_async(...) / await api.send_messageEx_async(msg, 文本)；send_msgEx 默认异步不等结果、不堵塞，别传 wait=True
-===================
-1.注意 你可以直接调用读写工具 请勿输出要用户手动复制 注意本地没main.py文件时 你要生成一个main.py文件 当然 __init__.py 也是必不可少的 哪怕是空的
-2.你主要内容 帮助用户 编写插件代码,编写代码最好的方式是 每个功能都单独整一个py 文件
-3.用户可能并不喜欢 /开头的指令 你可以先询问再 一般来说不会以/开头
-4.你可以需要 在main.py中 get_plugin_info 的 description 包含指令 因为并不是所有用户都看得懂代码 所以直接说明指令 当然 description 支持md格式文本 是 QTextEdit
-5.请在 返回的文本中 多添加[指令]() 等文本 因为在QQ点击这个标签可以快捷插入聊天框
-6.艾特语法是 <@id> 如 "<@"+msg.user+">
-7.为了减少请求次数 你在调用工具的时候 先考虑好 比如 要写出3个文件 就一次性调3个 工具 而不是一个一个来
-8.检查语法用 pycheck（整个目录一次扫完，输出 文件:行号:错误）；试跑一段逻辑用 run_python，它能把插件目录当 plugin 包导入（如 from plugin import db）、异常堆栈行号对应你写的代码；⚠ 它不改工作目录（cwd 进程级），插件里的相对路径用 plugin_path("data/x.json")
-9.1 用户说「点了没反应 / 报错」时先 read_log 看日志（事件=框架事件日志，运行=插件 print 和异常堆栈），看完再改代码，别猜
-10.2 要查数据用 sqlite 工具（.tables / .schema 看结构，SELECT 看数据）；做「开始游戏」这类公共指令前用 cmd_conflicts 看有没有被别的插件占了
-11.发送图片 语音 视频 文件 使用这个格式[image,path=本地路径|路径] 图片语法还支持![#24px #24px](本地路径|链接)，#24px 是高宽 另外还有 语音[audio,path=本地路径|路径] 视频[video,path=本地路径|路径] 文件[file,path=本地路径|路径]
-12.制图请使用 PIL 制图库
-13.编写插件允许发送 LaTeX 格式文本 进行布局ui
-14.目录有个qiancao_api.py 里面有一些可以操作框架的操作 你可以看看 前提是打开 webhook ws 才能处理指令
-========
-#文件目录 不要执行cmd查看目录 也不要读 ai对话.json（那是你的上下文存档文件）
-要看有哪些文件、各文件里有什么函数 调 list_files（给文件名 大小 py 还会列 def/class） 要看具体内容再 read_file
-======= 你的工作笔记（AI笔记.md）！！！
-它不再自动出现在上下文里。要接上上次进度 就 read_file 读一次 AI笔记.md
-做完一件事 定了方案 踩了坑 就调 write_note 记一行 只记结论 别记过程流水账
-========
-查资料：先用 byss 搜，再用 llwye 读具体页面。llwye 首行是 fetch 摘要（状态码/类型/大小/重定向/耗时），先看它判断值不值得深读；正文太少/疑似兜底页会有警告，别把软404当数据——标了「软404（404错误页）」就说明路径不存在，别再猜它的JSON接口；p3 可给小值（最小200）当试读。别整页塞进上下文：p2 写提示词让审核模型提取；长文被截断就填 p5 续读偏移接着读；只要链接用 p4=links，列表页成表用 p4=table，结构化提取用 p4=css=选择器或 p4=re=正则（re= 正文没匹配会自动改在源码匹配）；JSON 会自动出字段摘要；同一 URL 再读没变只回一句、有变只给 diff（要全文 p4=force）；p1 写多行 URL 是批量。p2 留空才返回正文 markdown。
-要图片（插件图标、插图、帮助图）就调 draw_image，它会存进插件目录并给回相对路径；别自己编 base64，也别假设文件已经存在。
-图要指定比例就给 p3（16:9、9:16、1:1、横图、竖图）；这个绘图模型只认比例，像素只是参考。
-要改图/图生图（去背景、换风格、照着这张改）就把原图路径放 p4（相对插件目录、可多张、也可 http），提示词写清楚改成什么样。
-要看图片（用户给的截图、报错图、设计稿、UI 参考）就调 loadimg 把本地图片载入上下文，载入后你能直接看到画面，一次最多 4 张。图多、或只想看个大概/找元素时用 p2=low（约 85 token/张）；要读报错文字、读代码、比对细节用 p2=high（约 1000+ token/张）。别只凭文件名猜图里是什么。⚠
-========
+    QString s = QStringLiteral(R"QDOC1(注意：插件回复是 md 语法。命令标签写成 [6字]()（QQ 里点一下直接填进输入框），一行别塞太多内容；支持表格（如数独）、# 标题、**加粗** 等。
+
+======= 做事流程
+- 先列清单跟用户确认再动手：功能/道具、是否多人、是否显示用户昵称（可能含违禁词）、指令名（尽量短）。
+- 代码直接写文件（读写工具），别输出给用户手动复制；没有 main.py 就建，__init__.py 必须有（空的也行）。
+- 按功能拆多个 py 文件（UI 这种常改的单独放）；同一轮要写多个文件就一次多调几个写文件工具，省请求次数。
+- 写完调 LoadPlugin 载入一次看自检报告；语法用 pycheck（全目录一次扫），逻辑试跑用 run_python。
+- 用户说「没反应 / 报错」先 read_log 看日志再改（事件=框架日志，运行=插件 print 与堆栈），别猜。
+- 查库数据用 sqlite 工具（.tables / .schema 看结构）；做「开始游戏」「签到」这类公共指令前先 cmd_conflicts 看是否被别的插件占了。
+- 指令名一般不用 / 开头（先问用户；模板里的 "/ping" 只是示例）；回复里多写 [指令]() 方便点击；get_plugin_info 的 description 要写清指令（支持 md），普通用户只看这个。
+
+======= 环境与规范
+- pybind11，python 3.14.6t 自由线程版 → 全局变量/共享状态要加锁。
+- 运行目录是 exe 目录不是插件目录：数据写到 plugin_data/<插件名>/xxx.json（插件名自定）。
+- 可能多群/多人同时用：按用户场景定「分群玩」还是「分个人玩」，数据量大用 sqlite 等数据库。
+- 第三方库把依赖写进 requirements.txt 再调 pypip 安装。
+- 定时器 threading.Timer(5.0, fn)；全局起一个就够，别每个类/用户各建；定时器和全局资源在 on_unload / on_disable 时关掉。
+- 优先用同步函数拿返回值（r = api.get_groups_info(appid, gid)）；只有「要先发提醒再继续」或怕堵塞才用异步（async def + await api.xxx_async(...)）；send_msgEx 默认异步不阻塞，别传 wait=True。
+- 用户多在手机上看：回复注意排版（短句、分行、列表/表格）。
+- 别在思考阶段写代码；能一次测完的检查一次测完。
+
+======= 消息与资源
+- 艾特：<@id>，如 "<@"+msg.user+">"。
+- 媒体标签：[image,path=本地路径|链接] [audio,path=..] [video,path=..] [file,path=..]；图片还可 ![#24px #24px](本地路径|链接)（#24px=宽高）。
+- 画图用 PIL；需要素材可调 draw_image 生成（存进插件目录返回相对路径，别自己编 base64）。
+- 可发 LaTeX 做复杂排版/UI。
+- 目录里的 qiancao_api.py 是框架接口，需要先开 webhook ws 才能用。
+
+======= 工具速记（细节看各工具自己的说明）
+- 别用 cmd 列目录，也别读 ai对话.json（很大的上下文存档）。看结构用 list_files，看内容用 read_file。
+- 查资料流程：byss 搜 → llwye 读。标「软404」= 路径不存在，别猜接口；正文太长先 p2 要提取要点、被截断用 p5 续读，别整页塞上下文。
+- 要图片素材用 draw_image（存插件目录并回相对路径，别自己编 base64）；制图也可用 PIL。看图/截图用 loadimg 载入后再回答，别凭文件名猜内容。
+- 工作笔记 AI笔记.md 不会自动进上下文：开工先 read_file 读它接上次进度；定了方案/踩坑用 write_note 记一行结论，别写流水账。
+)QDOC1");
+    return s;
+}
+
+static QString docMsg()
+{
+    QString s = QStringLiteral(R"QDOC2(========
 消息结构体
 当接收到消息事件时，event 对象包含以下字段（均为可读写属性）：
 msg.groupid      : 群ID 发送消息无条件使用这个字段 私聊环境也可用传这个参数 包括 频道 和 频道私聊 因为可用让代码同时支持 各种事件来源(字符串)
@@ -160,7 +147,13 @@ msg.user2        : 目前已知 用于群聊申请加群时 邀请人 (字符串
 msg.extra        : 附加内容已知是 用户申请加群是 附加的内容 个是 问题:xxx\n答案：xxx 如果是邀请可能是空
 msg.bot_is_admin : 机器人是否为当前群管理员 (bool)
 msg.admin_role   : 0无权限 1机器人创建者(只针对当前机器人有管理权限) 2后台管理(针对所有机器人有管理权限)
-========================
+)QDOC2");
+    return s;
+}
+
+static QString docEvents()
+{
+    QString s = QStringLiteral(R"QDOC3(========================
 事件类型 可订阅 可以不用
 频道事件：
 GUILD_CREATE // 当机器人加入新guild时
@@ -212,8 +205,13 @@ GROUP_MSG_REJECT  // 群管理员主动在机器人资料页操作关闭通知
 GROUP_MSG_RECEIVE // 群管理员主动在机器人资料页操作开启通知
 
 INTERACTION_CREATE // 互动事件创建时 也就是回调
-)QZS0");
-    s += QStringLiteral(R"QZS1(================
+)QDOC3");
+    return s;
+}
+
+static QString docMain()
+{
+    QString s = QStringLiteral(R"QDOC4(================
 插件主要文件main.py 下面是main.py内容
 ======
 #main.py
@@ -231,13 +229,13 @@ api = None
 #指令 注册 与 get_plugin_info 二选一
 @equals("ping")
 def ping(msg):
-    return "ping 这个指令只是例子 非异步 可以返回"
+    return "ping 这个指令只是例子 非异步 可以返回" #建议不需要请求api的 全部用这个方法直接返回值
 
 @equals("ping2")
-async def ping2(msg):
-    # 先发消息、等发送完成(拿消息ID)再继续 → 用 async def + await 异步版
+async def ping2(msg): #代码执行期间需要发送消息 或者请求http 使用异步
+    # ⚠ async def 的 return 不会被当成回复发出去（框架只把协程扔后台跑，返回值丢弃）→ 要回内容必须自己 await 发
     r = await api.send_messageEx_async(msg, "这条要拿返回值")
-    return f"发送成功，消息 ID 是: {r.get('id')}，完整响应: {r}"
+    await api.send_messageEx_async(msg, f"发送成功，消息 ID 是: {r.get('id')}，完整响应: {r}")
 """
 def set_plugin_path(path):
     """与main.py目录 相当于 {path}main.py 带\或者 /结尾 根据系统而定 如果有与文件同目录 可记录路径"""
@@ -261,9 +259,7 @@ def get_config_list(): #本函数可不写到main.py
         # group="A"：把它归到 A 组
         {"desc": "示例配置", "type": "input", "id": "demo", "default": "xxx", "group": "A"},
         {"desc": "自动发送", "type": "checkbox", "id": "auto_send", "default": "1"},
-        # 图片项：default 给本地路径或 http(s) 链接（不存在就显示空框，不报错）；
-        # 点「获取图片」时框架会调 set_config_value("qr", "") 让插件刷新
-        {"desc": "二维码", "type": "image", "id": "qr", "default": "C:/path/to/qrcode.png"},
+        {"desc": "二维码", "type": "image", "id": "qr", "default": "C:/path/to/qrcode.png"}, #default 可空 会默认生成按钮 点击后会触发id为qr(自己定义的)的事件 来刷新图片
         # 这个按钮也在 A 组 → 点下去只收 A 组的项（demo），不会带上 auto_send
         {"desc": "保存本组", "type": "button", "id": "save_a", "group": "A"},
         # 这个按钮没写 group → 点下去收整个面板
@@ -271,8 +267,44 @@ def get_config_list(): #本函数可不写到main.py
     ]
 
 def set_config_value(id,value): #本函数可不写到main.py
-    """ 都是字符串参数 id是 上面那个函数 给的  value 根据类型 如果是输入框这里将是输入框数据 checkbox 类型是01 代表是否打勾 按钮这里是空 """
-    return "保存成功" #不想弹提示返回空
+    """配置面板改动 / 按钮被点时框架调这里。两个参数都是字符串：
+      id    = get_config_list 里那条的 id
+      value = input    → 输入框里的文字（用户回车才触发）
+              checkbox → "1" 打勾 / "0" 未打勾
+              button   → 面板里 input/checkbox 拼成的 JSON 文本，键=项id、值=字符串，
+                         如 {"demo":"xxx","auto_send":"1"}（image 项不在里面）
+                         按钮写了 group → 只含 group 相同的项；没写 group → 收整个面板
+              image    → 平时不调；用户点「获取图片」时 value 固定是 ""
+      返回值：返回 "" 或 None = 成功（button / image 成功后会重建面板 → 重新调 get_config_list，
+              所以想让图片刷新，就让 get_config_list 返回新的 default）；
+              返回非空文字 = 提示/失败原因，界面弹出来。
+
+    例（把 id 和存值方式换成自己的）：
+    cfg = {"demo": "xxx", "auto_send": "1"}     # 实际一般从 json 文件读
+
+    def set_config_value(id, value):
+        if id == "demo":                  # 输入框
+            cfg["demo"] = value
+            save_cfg()
+            return "已保存"                # 返回 "" 则成功不弹窗
+        if id == "auto_send":             # 复选框：value 就是 "1" / "0"
+            cfg["auto_send"] = value
+            save_cfg()
+            return "自动发送：" + ("开" if value == "1" else "关")
+        if id == "qr":                    # 图片项点了「获取图片」，value == ""
+            cfg["qr"] = make_qr()         # 重新生成图；get_config_list 里 default 用这个路径
+            return ""
+        if id == "save_a":                # 带 group="A" 的按钮：只收到 A 组的项
+            data = json.loads(value)      # {"demo": "xxx"}
+            cfg.update(data)
+            save_cfg()
+            return "已保存：" + data.get("demo", "")
+        if id == "reload":                # 没写 group 的按钮：收到整个面板
+            data = json.loads(value)      # {"demo": "...", "auto_send": "1"}
+            cfg.update(data)
+            return "已重载"
+        return ""
+    """
 
 
 def get_plugin_info(uuid):
@@ -325,7 +357,13 @@ def on_ping(msg):
 def on_echo(msg):
     return "你的id: " + msg.user
 
-================提供的api=============
+)QDOC4");
+    return s;
+}
+
+static QString docSdk()
+{
+    QString s = QStringLiteral(R"QDOC5(================提供的api=============
 # 以下为 qiancao_sdk.py 的接口签名与说明（实现省略为 ...）。方法名/参数以此为准，别自己编。
 # 用法原则：**优先用普通同步函数 + 返回值**（如 r = api.get_groups_info(appid, gid)，直接拿 dict）。
 #   - 需要「先发提醒/内容，再继续执行后面的逻辑」时，用 async def handler + await api.xxx_async(...) /
@@ -448,8 +486,8 @@ class QQApi:
     def botlist(self) -> List[Dict[str, Any]]:
         """
         获取 Bot 列表，每个字典包含以下字段（由 C++ 提供）：
-)QZS1");
-    s += QStringLiteral(R"QZS2(        - appid, name, qq, avatarPath, received, send, online, id, union_openid, startup_time
+)QDOC5");
+    s += QStringLiteral(R"QDOC6(        - appid, name, qq, avatarPath, received, send, online, id, union_openid, startup_time
         - online_duration: 已格式化的在线时长字符串，例如 "2天3小时5分钟"
         """
         ...
@@ -705,13 +743,18 @@ class QQApi:
         """异步查询群黑名单。"""
         ...
 
-)QZS2");
-    s += QStringLiteral(R"QZS3(    async def set_group_blacklist_async(self, appid: int, group_openid: str, user_list: str, op: bool) -> Dict:
+)QDOC6");
+    s += QStringLiteral(R"QDOC7(    async def set_group_blacklist_async(self, appid: int, group_openid: str, user_list: str, op: bool) -> Dict:
         """异步设置群黑名单（op=True 为添加）。"""
         ...
 
+)QDOC7");
+    return s;
+}
 
-class ButtonGroup:
+static QString docButton()
+{
+    QString s = QStringLiteral(R"QDOC8(class ButtonGroup:
     def add(self,
             name: str,                         # 按钮显示文本
             data: str,                         # 按钮携带的数据（回调时返回）
@@ -742,8 +785,70 @@ class ButtonGroup:
     def to_json(self, indent=None) -> str:
         """输出符合标准格式的 JSON 字符串，顶层包含 content.rows"""
         ...
-)QZS3");
+)QDOC8");
     return s;
+}
+
+static QString getDocText(const QString &rawKey)
+{
+    const QString k = rawKey.trimmed().toLower();
+    if (k.isEmpty() || k == QLatin1String("list") || k == QLatin1String("help")
+        || k == QLatin1String("index") || k == QStringLiteral("目录") || k == QStringLiteral("帮助"))
+        return QStringLiteral("可用文档（get_doc p1=名字；rules 已默认在系统提示里，不用再取）：\n"
+                              "main   = 消息结构体 msg 字段 + main.py 模板（指令注册、配置面板、get_plugin_info、生命周期）\n"
+                              "events = 可订阅事件类型（频道/群聊/互动）\n"
+                              "sdk    = qiancao_sdk / QQApi 接口说明（发消息、群管理、定时器等）\n"
+                              "button = ButtonGroup 按钮完整参数");
+    if (k == QLatin1String("rules") || k == QLatin1String("rule") || k == QStringLiteral("规范")
+        || k == QStringLiteral("开发规范") || k == QStringLiteral("注意") || k == QStringLiteral("要求"))
+        return docRules();
+    if (k == QLatin1String("msg") || k == QLatin1String("message") || k == QLatin1String("msgstruct")
+        || k == QLatin1String("main") || k == QLatin1String("main.py") || k == QLatin1String("template")
+        || k == QStringLiteral("消息") || k == QStringLiteral("消息结构体") || k == QStringLiteral("结构体")
+        || k == QStringLiteral("模板") || k == QStringLiteral("示例"))
+        return docMsg() + docMain();   // 消息结构体 + main.py 模板 放同一页
+    if (k == QLatin1String("events") || k == QLatin1String("event") || k == QStringLiteral("事件")
+        || k == QStringLiteral("事件类型"))
+        return docEvents();
+    if (k == QLatin1String("sdk") || k == QLatin1String("api") || k == QLatin1String("qqapi")
+        || k == QLatin1String("qiancao_sdk") || k == QStringLiteral("接口"))
+        return docSdk();
+    if (k == QLatin1String("button") || k == QLatin1String("buttons") || k == QLatin1String("buttongroup")
+        || k == QStringLiteral("按钮") || k == QStringLiteral("按钮组"))
+        return docButton();
+    if (k == QLatin1String("all") || k == QStringLiteral("全部") || k == QStringLiteral("所有"))
+        return docRules() + docMsg() + docMain() + docEvents() + docSdk() + docButton();
+    return QStringLiteral("未知文档「%1」。可用：main（消息结构体+模板）/ events / sdk / button（p1 空=看目录）").arg(rawKey.trimmed());
+}
+
+// 常用 API 速记：默认进系统提示（写插件几乎每次都要用，不值得再调工具取）
+static QString docCommonApi()
+{
+    return QStringLiteral(
+        "\n======= 常用 API =======\n"
+        "# 发送消息：api.send_msgEx(msg, 文本, is_wakeup=False, wait=False, recall_sec=0)\n"
+        "#   默认异步、不等结果、不阻塞；msg 传事件对象即可（自动按来源发到群/私聊/频道），不用管 msgid\n"
+        "#   引用回复：api.send_msgEx(msg, msg.replyto + \"回复内容\")\n"
+        "#   自动撤回：api.send_msgEx(msg, \"文本\", recall_sec=30)   # 0=不撤，上限 110 秒\n"
+        "#   要等发送完成再继续：handler 写 async def，r = await api.send_messageEx_async(msg, 文本)（⚠ async handler 的 return 不会发出去，要回内容得自己 await 发）\n"
+        "# 按钮：bg = ButtonGroup()\n"
+        "#       bg.add(\"按钮文字\", \"点击携带的数据\")  # action_type: 0=链接 1=回调 2=发送(默认，点一下把 data 发到聊天框)\n"
+        "#       bg.add(\"第二行\", \"数据\"); bg.newrow()  # newrow()=换行，之后的 add 进新行\n"
+        "#       api.send_msgEx(msg, \"正文\" + bg.to_json())  # to_json() 自带标记，直接拼在正文后\n"
+        "#   可选：enter=True 点击立即发送、modal_content=\"确认文案\" 弹确认框、color 样式、permission_type 权限等（完整见 get_doc(p1=button)）\n"
+        "# 其他常用：api.get_groups_info(appid, gid) / api.get_user_name(appid, uid) / api.http_request(url) / api.add_timer(...)\n");
+}
+
+static QString buildGSystem()
+{
+    // 默认进系统提示 = 整理后的开发规范（rules）+ 常用 API 速记；
+    // 其余大块文档（msg+main 模板 / 事件表 / SDK 全量接口 / 按钮完整参数）调 get_doc 按需取。
+    return docRules() + docCommonApi() + QStringLiteral(
+        "\n需要详细文档时调 get_doc，p1 传对应名字（一次只取用得上的，别一口气全取）：\n"
+        "get_doc(p1=main)   → 消息结构体 msg 字段 + main.py 模板（指令注册、配置面板、get_plugin_info、生命周期）\n"
+        "get_doc(p1=events) → 可订阅事件类型（频道/群聊/互动）\n"
+        "get_doc(p1=sdk)    → qiancao_sdk / QQApi 接口说明书（发消息、群管理、定时器等）\n"
+        "get_doc(p1=button) → ButtonGroup 按钮完整参数\n");
 }
 QString g_system = buildGSystem();
 
@@ -1009,6 +1114,9 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
         return t.size() > n ? t.left(n) + QStringLiteral("…") : t;
     };
 
+    if (name == QLatin1String("get_doc")) {
+        return QStringLiteral("📖 文档 ") + (p1.isEmpty() ? QStringLiteral("目录") : clip(p1, 16));
+    }
     if (name == QLatin1String("write_note")) {
         if (p2.compare(QStringLiteral("clear"), Qt::CaseInsensitive) == 0) return QStringLiteral("📝 清空笔记");
         if (p2.compare(QStringLiteral("replace"), Qt::CaseInsensitive) == 0) return QStringLiteral("📝 重写笔记");
@@ -1062,6 +1170,15 @@ QString AppWindow::chipTextFor(const QString &name, const QString &args)
     if (name == QLatin1String("snapshot"))         return QStringLiteral("📸 快照") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
     if (name == QLatin1String("text_width"))       return QStringLiteral("📐 算排版");
     if (name == QLatin1String("run_timer"))        return QStringLiteral("⏱ 定时任务") + (p1.isEmpty() ? QString() : QLatin1Char(' ') + clip(p1, 12));
+    if (name == QLatin1String("manage_timer") || name == QLatin1String("manage_qa")) {
+        QString act = p1.trimmed();
+        if (act.isEmpty()) act = o.value(QStringLiteral("action")).toString().trimmed();
+        QString ap = p2.trimmed();
+        if (ap.isEmpty()) ap = o.value(QStringLiteral("appid")).toVariant().toString().trimmed();
+        return (name == QLatin1String("manage_timer") ? QStringLiteral("⏰ 定时 ") : QStringLiteral("💬 问答 "))
+             + (act.isEmpty() ? QStringLiteral("管理") : clip(act, 10))
+             + (ap.isEmpty() ? QString() : QStringLiteral(" · ") + clip(ap, 12));
+    }
     if (name == QLatin1String("exec_cmd"))         return QStringLiteral("⌨ cmd ") + clip(p1, 24);
     if (name == QLatin1String("LoadPlugin"))       return QStringLiteral("🔄 重载插件");
     if (name == QLatin1String("uninstall_Plugin")) return QStringLiteral("⏏ 卸载插件");
@@ -3230,6 +3347,7 @@ void AppWindow::applyStyle()
         "                     border-radius: 6px; padding: 4px 10px; }"
         "QPushButton#topBtn:hover { background: #FFE6CC; }"
         "QLabel#aiPath { color: #8A8172; font-size: 12px; }"
+        "QLabel#aiPath:hover { color: #FF7F32; }"
         "QLabel#aiMini { color: #9A9384; font-size: 12px; }"
         "QComboBox#aiModel { background: #FFFFFF; border: 1px solid #E7D9C8; border-radius: 6px;"
         "                    padding: 2px 6px; color: #3A4048; font-size: 12px; }"
@@ -3247,6 +3365,24 @@ void AppWindow::applyStyle()
         "QTextEdit#aiInput { background: #FFFFFF; border: 1px solid #E7D9C8; border-radius: 8px; padding: 6px; }"
     ));
 }
+
+// 可点击的标签（当前文件夹名：点一下打开目录选择）
+class ClickLabel : public QLabel
+{
+public:
+    explicit ClickLabel(QWidget *parent = nullptr) : QLabel(parent)
+    {
+        setCursor(Qt::PointingHandCursor);
+        setTextInteractionFlags(Qt::NoTextInteraction);
+    }
+    std::function<void()> onClick;
+protected:
+    void mouseReleaseEvent(QMouseEvent *e) override
+    {
+        if (e->button() == Qt::LeftButton && rect().contains(e->pos()) && onClick) onClick();
+        QLabel::mouseReleaseEvent(e);
+    }
+};
 
 // ─────────────────────────────────────────────────────────────
 //  左栏：历史会话 + 底部工具区（新建插件 / 打开文件夹 / 对话模型 / 画图模型）
@@ -3313,14 +3449,6 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
     h->addWidget(newChatBtn);
     h->addWidget(newBtn);
     v->addLayout(h);
-    QPushButton *openBtn = new QPushButton(QStringLiteral("打开文件夹"), left);
-    openBtn->setObjectName(QStringLiteral("topBtn"));
-    openBtn->setCursor(Qt::PointingHandCursor);
-    openBtn->setFocusPolicy(Qt::NoFocus);
-    openBtn->setToolTip(QStringLiteral("打开一个已有的插件目录"));
-    openBtn->setFixedHeight(30);
-    connect(openBtn, &QPushButton::clicked, this, &AppWindow::openFolder);
-    v->addWidget(openBtn);
 
     // 代码备份 / 回滚（像 git 一样留版本，但存在 data/ai_backups，不动插件目录）
     QPushButton *backupBtn = new QPushButton(QStringLiteral("🗂 代码备份"), left);
@@ -3666,7 +3794,7 @@ void AppWindow::buildLeftPanel(QSplitter *splitter)
         onChk->setChecked(qqChk->isChecked());
         dv->addWidget(onChk);
 
-        // 命令审核方式不在这里配：右栏输入框下面「自动审核 / 不审核」两个勾选框就是，
+        // 命令审核方式不在这里配：右栏输入框下面「每次询问 / 不审核 / 自动审核」下拉框就是，
         // 这里再放一份只会让人以为两处各管一半。
 
         QHBoxLayout *bh = new QHBoxLayout;
@@ -3916,50 +4044,39 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
 
     // 新建 / 打开 / 模型选择都在左栏底部（buildLeftPanel 里建）
     // 命令确认方式：g_config["ai_confirm_mode"] = ask / auto / off（默认 ask）
-    // 两个勾选框互斥，且和「转发到 QQ → 设置」里那个下拉是同一份配置：
-    //   都不勾 = ask（每条都问）· 自动审核 = auto（危险的才问）· 不审核 = off（全放行）
+    // 用下拉框三选一（每次询问 / 不审核 / 自动审核），和手机 QQ「#审核」改的是同一份配置：
+    //   ask = 每条命令都弹窗问 · auto = 只放行安全的（危险的才问）· off = 全放行
     {
         const QString mode = g_config.value(QStringLiteral("ai_confirm_mode")).toString();
         g_不审核   = (mode == QStringLiteral("off"));
         g_自动审核 = (mode == QStringLiteral("auto"));
     }
-    // 三档切换只走这一个入口：写配置 + 同步两个勾选框（挡住 clicked，否则互相触发写回 ask）
-    auto setConfirmMode = [this](const QString &m) {
+    confirmModeCombo = new QComboBox(right);
+    confirmModeCombo->setObjectName(QStringLiteral("aiModel"));
+    confirmModeCombo->setFixedHeight(28);
+    confirmModeCombo->setToolTip(QStringLiteral(
+        "AI 执行命令 / 跑 Python 前怎么问：\n"
+        "· 每次询问：每条都弹窗确认（默认）\n"
+        "· 不审核：直接跑，不再问（危险，慎用）\n"
+        "· 自动审核：只放行安全的命令（读文件、git status 这类），rm / format / shutdown 等照样问"));
+    confirmModeCombo->addItem(QStringLiteral("每次询问"), QStringLiteral("ask"));
+    confirmModeCombo->addItem(QStringLiteral("不审核"),   QStringLiteral("off"));
+    confirmModeCombo->addItem(QStringLiteral("自动审核"), QStringLiteral("auto"));
+    {
+        const QString mode = g_config.value(QStringLiteral("ai_confirm_mode")).toString();
+        const int idx = confirmModeCombo->findData(mode.isEmpty() ? QStringLiteral("ask") : mode);
+        confirmModeCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+    }
+    connect(confirmModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int idx) {
+        if (idx < 0) return;
+        const QString m = confirmModeCombo->itemData(idx).toString();
+        if (m.isEmpty()) return;
         g_config[QStringLiteral("ai_confirm_mode")] = m;
         g_不审核   = (m == QStringLiteral("off"));
         g_自动审核 = (m == QStringLiteral("auto"));
-        if (nosh)   { const QSignalBlocker b(nosh);   nosh->setChecked(g_不审核); }
-        if (autosh) { const QSignalBlocker b(autosh); autosh->setChecked(g_自动审核); }
         saveConfig();
-    };
-
-    autosh = new QCheckBox(QStringLiteral("自动审核"), right);
-    autosh->setChecked(g_自动审核);
-    autosh->setToolTip(QStringLiteral(
-        "勾上 = 只自动放行不危险的（读文件、跑脚本、git status 这类），\n"
-        "rm / format / shutdown / git reset --hard 这些危险命令照样弹窗问你。\n"
-        "两个都不勾 = 每条都问。"));
-    connect(autosh, &QCheckBox::clicked, this, [this, setConfirmMode]() {
-        setConfirmMode(autosh->isChecked() ? QStringLiteral("auto")
-                                           : QStringLiteral("ask"));
     });
-
-    nosh = new QCheckBox(QStringLiteral("不审核"), right);
-    nosh->setChecked(g_不审核);
-    nosh->setToolTip(QStringLiteral(
-        "勾上 = AI 执行命令 / 跑 Python 不再问你，直接跑（危险，慎用）。\n"
-        "只想放行安全的，勾左边「自动审核」。"));
-    connect(nosh, &QCheckBox::clicked, this, [this, setConfirmMode]() {
-        setConfirmMode(nosh->isChecked() ? QStringLiteral("off")
-                                         : QStringLiteral("ask"));
-    });
-
-    clearBtn = new QPushButton(QStringLiteral("清空"), right);
-    clearBtn->setObjectName(QStringLiteral("topBtn"));
-    clearBtn->setCursor(Qt::PointingHandCursor);
-    clearBtn->setFocusPolicy(Qt::NoFocus);
-    clearBtn->setMinimumWidth(72);
-    connect(clearBtn, &QPushButton::clicked, this, &AppWindow::clearChat);
 
     // ── 动作流 ──
     m_scroll = new QScrollArea(right);
@@ -3967,6 +4084,17 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     m_scroll->setWidgetResizable(true);
     m_scroll->setFrameShape(QFrame::NoFrame);
     m_scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    // 全局样式里滚动条 8px 再扣掉左右 2px margin，只剩 4px 的条，太细不好拖；
+    // 这里单独把对话流滚动条加宽到 8px 可见（总宽 14px），悬停再深一点
+    if (QScrollBar *vsb = m_scroll->verticalScrollBar()) {
+        vsb->setStyleSheet(QStringLiteral(
+            "QScrollBar:vertical { background: transparent; width: 14px; margin: 4px 3px 4px 3px; }"
+            "QScrollBar::handle:vertical { background: #E0CFBB; border-radius: 4px; min-height: 40px; }"
+            "QScrollBar::handle:vertical:hover { background: #CDB79F; }"
+            "QScrollBar::handle:vertical:pressed { background: #C0A88E; }"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"));
+    }
 
     m_streamHost = new QWidget(m_scroll);
     m_streamHost->setObjectName(QStringLiteral("aiStream"));
@@ -3987,6 +4115,13 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     AiInputEdit *edit = new AiInputEdit(right);
     messageInput = edit;
     messageInput->setObjectName(QStringLiteral("aiInput"));
+    // 占位提示色：Qt5 的 QSS 不支持 ::placeholder（mainwindow 里那条会被忽略），
+    // 只能用 QPalette::PlaceholderText；QSS 给本控件设过样式后默认会回落到正文黑字。
+    {
+        QPalette pal = messageInput->palette();
+        pal.setColor(QPalette::PlaceholderText, QColor(0xA3, 0x9A, 0x8A));
+        messageInput->setPalette(pal);
+    }
     messageInput->setPlaceholderText(QStringLiteral(
         "说说要做什么（Ctrl+Enter 发送；截图可以直接 Ctrl+V 粘进来）…"));
     messageInput->setFixedHeight(92);
@@ -4089,16 +4224,23 @@ void AppWindow::buildRightPanel(QSplitter *splitter)
     m_statusLabel->setObjectName(QStringLiteral("aiStatus"));
     updateTokenStatus();      // 先把「输入 0 · 补全 0 · 缓存 -」摆上，别留空白
 
-    // ── 输入框下面一行：状态 + 开关/按钮（路径标签已去掉）──
+    // 底栏最左：当前文件夹名（只显示文件夹名，点一下打开文件夹选择）
+    ClickLabel *folderLbl = new ClickLabel(right);
+    folderLbl->setObjectName(QStringLiteral("aiPath"));
+    folderLbl->onClick = [this]() { openFolder(); };
+    pathLabel = folderLbl;
+    updatePathLabel();
+
+    // ── 输入框下面一行：当前文件夹 + 状态 + 开关/按钮 ──
     QHBoxLayout *bar = new QHBoxLayout;
     bar->setSpacing(8);
     bar->setContentsMargins(0, 0, 0, 0);
+    bar->addWidget(pathLabel, 0);
+    bar->addSpacing(4);
     bar->addStretch(1);
     bar->addWidget(m_statusLabel, 0);
     bar->addSpacing(2);
-    bar->addWidget(autosh);
-    bar->addWidget(nosh);
-    bar->addWidget(clearBtn);
+    bar->addWidget(confirmModeCombo);
     bar->addWidget(sendimg);
     bar->addWidget(sendBtn);
     v->addLayout(bar);
@@ -4140,21 +4282,20 @@ void AppWindow::openFolder()
     Folder();
 }
 
-// 路径标签：宽度有限，中间省略，完整路径放 tooltip
+// 路径标签：底栏左下只显示文件夹名（不再显示完整路径），点一下打开目录选择；
+// 完整路径放 tooltip。
 void AppWindow::updatePathLabel()
 {
     if (!pathLabel) return;
 
     const QString full = m_dir.isEmpty() ? QStringLiteral("未选择文件夹")
                                          : QDir::toNativeSeparators(m_dir);
-    pathLabel->setToolTip(full);
-
-    // 界面上显示相对程序目录的短路径（plugins/xxx），完整路径留给 tooltip
-    const QString shown = m_dir.isEmpty() ? full : QDir::toNativeSeparators(aiDirToStore(m_dir));
-
-    int w = pathLabel->width();
-    if (w <= 120) w = qMax(200, width() - 320);   // 布局还没算好时的兜底
-    pathLabel->setText(pathLabel->fontMetrics().elidedText(shown, Qt::ElideMiddle, qMax(60, w - 4)));
+    const QString name = m_dir.isEmpty()
+        ? full
+        : QFileInfo(QDir::cleanPath(m_dir)).fileName();
+    pathLabel->setToolTip(full + QStringLiteral("\n点击切换文件夹"));
+    pathLabel->setText(pathLabel->fontMetrics().elidedText(
+        name, Qt::ElideMiddle, 140));
 }
 
 // 发送按钮的文字/提示跟着状态走：
@@ -4195,6 +4336,7 @@ void AppWindow::updateSendBtn()
 // 现在启动、Folder()、openSession()、clearChat()、跑完一轮都走这里刷一遍，
 // 而且数字本身是从会话文件里读回来的（sxw["usage"]），关掉再开也还在。
 static int estMsgTokens(const QJsonObject &m);   // 定义在后面「上下文预算估算 + 压缩」一节
+static qint64 estContextTokens(const QJsonArray &msgs, const QString &sysPrompt);
 
 void AppWindow::updateTokenStatus()
 {
@@ -4211,10 +4353,10 @@ void AppWindow::updateTokenStatus()
     int budgetTok = g_config.value(QStringLiteral("ai_ctx_budget")).toInt(300000);
     if (budgetTok < 20000) budgetTok = 20000;
     qint64 ctxTok = 0;
-    if (sxw.contains(QStringLiteral("messages")) && sxw[QStringLiteral("messages")].isArray()) {
-        const QJsonArray msgs = sxw[QStringLiteral("messages")].toArray();
-        qint64 estAll = 0;
-        for (const QJsonValue &v : std::as_const(msgs)) estAll += estMsgTokens(v.toObject());
+    {
+        const QJsonArray msgs = sxw.value(QStringLiteral("messages")).toArray();
+        // 含系统提示词：会话里 system 消息被清空 / 还没发过请求时，也按 buildSystemPrompt() 补算
+        const qint64 estAll = estContextTokens(msgs, buildSystemPrompt());
         ctxTok = estAll;
         if (m_lastPromptTokens > 0 && m_lastSentMsgCount > 0 && m_lastSentMsgCount <= msgs.size()) {
             qint64 tail = 0;
@@ -4225,15 +4367,20 @@ void AppWindow::updateTokenStatus()
                 ctxTok = qMax(realBased, estAll);
         }
     }
+    // 数字格式：量在前、百分比放括号里，例如
+    // 「缓存 63.2k(84.8%)」「上下文 137.2k / 300.0k (45.7%)」
+    auto fmtTok64 = [](qint64 v) -> QString {
+        return formatTokens(static_cast<int>(qBound<qint64>(0, v, 2147483647)));
+    };
     const double ctxPct = budgetTok > 0 ? (ctxTok * 100.0 / budgetTok) : 0.0;
-    const QString ctxTxt = QStringLiteral("%1/%2k")
-                               .arg(formatTokens(static_cast<int>(qMin<qint64>(ctxTok, 2147483647))),
-                                    QString::number(budgetTok / 1000));
+    const QString ctxPctTxt = QString::number(ctxPct, 'f', 1) + QStringLiteral("%");
+    const QString ctxTxt = QStringLiteral("%1 (%2)").arg(fmtTok64(ctxTok), ctxPctTxt);
 
     // 一行放得下的紧凑写法；没数据时缓存显示「-」，别假装命中 0%
-    QString cacheTxt = inTok > 0 ? formatTokens(hitTok) : QStringLiteral("-");
-    if (inTok > 0)
-        cacheTxt += QStringLiteral("（%1%）").arg(QString::number(rate, 'f', 1));
+    const QString cacheTxt = inTok > 0
+        ? QStringLiteral("%1(%2%)").arg(fmtTok64(hitTok),
+                                        QString::number(rate, 'f', 1))
+        : QStringLiteral("-");
 
     m_statusLabel->setText(QStringLiteral("输入 %1 · 补全 %2 · 缓存 %3 · 上下文 %4")
                                .arg(formatTokens(inTok),
@@ -4243,11 +4390,10 @@ void AppWindow::updateTokenStatus()
 
     const QString rateTxt = inTok > 0 ? QStringLiteral(" = %1%").arg(QString::number(rate, 'f', 1))
                                       : QString();
-    const QString ctxTip = QStringLiteral("当前上下文：约 %1 token / 预算 %2k（%3%）\n"
-                                          "（估算：上次真实 prompt_tokens + 之后新增部分；"
+    const QString ctxTip = QStringLiteral("上下文 %1 / %2 (%3)\n"
+                                          "（估算：含系统提示词；上次真实 prompt_tokens + 之后新增部分；"
                                           "超过预算下一轮会自动压缩，左栏「上下文」可调）\n\n")
-                               .arg(ctxTok).arg(budgetTok / 1000)
-                               .arg(QString::number(ctxPct, 'f', 1));
+                               .arg(fmtTok64(ctxTok), fmtTok64(budgetTok), ctxPctTxt);
     if (m_lastUsageRaw.isEmpty()) {
         m_statusLabel->setToolTip(
             ctxTip + QStringLiteral("本次会话累计：输入 %1 · 补全 %2（合计 %3）\n"
@@ -5524,119 +5670,79 @@ void AppWindow::内置函数(const QString &Nmae,const QString &remark,const QSt
 
 void AppWindow::内置函数()
 {
+    内置函数("get_doc", "取文档（rules 和常用 API 已在系统提示里，不用取）：main=msg 字段+main.py 模板 / events=事件名 / sdk=完整接口 / button=按钮参数。别一次全取",
+             {"文档名 main/events/sdk/button 可空=列目录"});
+    内置函数("write_note", "写插件目录 AI笔记.md（不进上下文，清上下文也不丢；开工先 read_file 读它）。只记结论：需求、接口约定、踩坑、下一步",
+             {"笔记内容 一行一条", "模式 空=追加 / replace=整份重写 / clear=清空"});
+    内置函数("draw_image", "画图，存进插件目录并返回相对路径（别编 base64）；给 p4 就是改图。失败会带接口原始返回，据此换模型或改提示词，别原样重试",
+             {"提示词 越具体越好", "保存路径 空=assets/draw_时间.png",
+              "比例 16:9、9:16、1:1、方图、横图、竖图；空=默认",
+              "参考图 可空 路径或 http，多张逗号分隔，最多 4 张",
+              "张数 空=1 最多 4，多张自动加 _2 _3"});
+    内置函数("list_files", "列目录（递归 12 层、默认最多 1000 条，带大小，py 会列 def/class 和行号）。p1 可给子目录 / .. / ~ / 绝对路径。★ 文件多时用 p2 过滤或 p3=dirs",
+             {"目录 空=插件根目录", "扩展名 如 py,json", "模式 dirs=只列当层文件夹", "最多条数 空=1000 最多2000"});
+    内置函数("read_file", "读文件：默认按文本（p2 起始行 / p3 行数）；p4=hex/base64 按字节读（p2 起始字节 / p3 字节数）",
+             {"文件路径 相对插件目录或绝对路径", "起始行/字节 空=1/0",
+              "行数 空=400 最多2000；字节数 空=256 最多4096", "格式 空=文本 / hex / base64"});
+    内置函数("grep_files", "搜内容或文件名，返回 文件:行号:内容。p1 前缀可叠加：re:=正则、name:=文件名、files:=只回文件名、count:=每个文件命中数",
+             {"搜索内容（可带前缀）", "目录或单个文件 空=插件根", "扩展名 如 py,json", "上下文行数 0-5"});
+    内置函数("edit_lines", "按行改文件：第 N-M 行整段替换（p3 空=删）。优先 p2 锚点 \"def a~def b\"（按内容找区间，结束锚点保留，右半空=到文件尾）；用行号时必带 p4 原文校验",
+             {"文件路径", "行号（12 / 12-20）或 锚点 \"def a~def b\"", "新内容 空=删除这些行", "校验原文 可空"});
+    内置函数("edit_file", "替换原文（默认须唯一，多处会报错）；p4 可填第 N 处或 all；p2 以 re: 开头按正则，p3 可用 \\1 回引。小改用这个，别整份重写",
+             {"文件路径", "原文 逐字一致 含缩进；re:=正则", "新内容 空=删除", "第几处 空=唯一 / N / all"});
+    内置函数("w_file", "整份写文件（不存在就建，父目录自动建）。⚠ p1 路径 p2 内容，别传反；改几行用 edit_file / edit_lines",
+             {"文件路径", "文件内容"});
+    内置函数("delete_file", "删除文件", {"文件路径"});
+    内置函数("append_file", "文件末尾追加（不存在就创建）", {"文件路径","追加文本"});
 
-    内置函数("write_note", "写工作笔记（插件目录下的 AI笔记.md）。笔记不会自动进上下文 但清空上下文也不丢 下次开工用 read_file 读它接进度；用来记住：已确认的需求、接口/数据约定、踩过的坑、下一步。只记结论 别记过程", {"笔记内容 一行一条 建议 - 开头", "模式 可空=追加；replace=整份重写（笔记太长时整理）；clear=清空"});
-    内置函数("draw_image", "画图：生成插件要用的图标/插图/海报，图直接存进插件目录，返回相对路径。需要图片资产时用它，别自己编 base64。"
-                         "失败时会把接口的原始返回（截 256 字符）一并给你，照它判断原因（内容审核/模型不支持出图/key 没权限），"
-                         "该换模型或改提示词就改，别拿同一句硬重试；"
-                         "① 尺寸 p3：填 16:9 / 9:16 / 1:1 / 方图 / 横图 / 竖图（这个模型只认比例，像素只作参考）；"
-                         "② 改图/图生图 p4：给参考图路径（相对插件目录，可用逗号分隔多张，也可 http 链接），"
-                         "提示词里直接写「把这张图改成…」「去掉背景，只保留人物」这种要求 —— 有 p4 就是改图，没有就是新画；"
-                         "③ 一次多张 p5：填 2-4 会尽量一次出多张（直出接口走 n 字段，对话式绘图模型在提示词里要求出多张），"
-                         "多张时返回里每张各有一行「已生成图片：路径（…）」，文件名自动加 _2 _3 不覆盖",
-                         {"提示词 描述画什么/改成什么样 越具体越好", "保存路径 可空 默认 assets/draw_时间.png",
-                          "比例 可空 如 16:9、9:16、1:1、方图、横图、竖图；不填=模型默认",
-                          "参考图 可空 要改的那张图（相对插件目录 / 绝对路径 / http），多张用逗号分隔，最多 4 张",
-                          "张数 可空 默认 1 最多 4：一次要几张；多张时文件名自动加 _2 _3…"});
-    内置函数("list_files", "列目录（递归最多 12 层、默认最多 1000 条）。不限于插件目录：p1 可以是子目录、..、~ 或绝对路径（盘符开头）。带文件大小；python 文件还会列出其中的 def/class（带行号 L12，能直接用 edit_lines 改那一行）。开工先调它看清结构。"
-                            "★ 文件多时别裸列：p2 给扩展名（支持多个 如 py,json）、找文件夹用 p3=dirs（只列当层文件夹，不递归不列文件）", {"目录 可空=插件根目录；也可给子目录 / .. / 绝对路径", "扩展名过滤 可空 支持多个 如 .py 或 py,json；文件多时必须给", "模式 可空=全部（递归列文件）；dirs/dir/folders/文件夹 = 只列当层文件夹", "最多条数 可空 默认 1000 最多 2000"});    内置函数("read_file", "读取文件。默认按文本读（p2/p3 = 起始行/行数）；p4 给 hex 或 base64 就按字节读，此时 p2/p3 = 起始字节/字节数 —— 看文件头、核对魔数、判断某个文件到底是什么格式时用（会先报「头部识别」：PNG/ZIP/PE/ELF/PDF/SQLite…）", {"文件路径 相对插件目录，也可绝对路径", "文本：起始行 从1开始 可空默认1；hex/base64：起始字节 可空默认0", "文本：读多少行 可空默认400 最多2000；hex/base64：字节数 可空默认256 最多4096", "格式 可空=按文本读；hex=十六进制+ASCII；base64"});
-    内置函数("grep_files", "按关键词搜内容或文件名，返回 文件:行号:内容。定位函数/指令/报错字符串用它，比整份读文件省上下文。p1 前缀可叠加：re:=正则、name:=按文件名找、files:=只回命中的文件、count:=每个文件命中几处", {"搜索内容 普通文本；re: 开头按正则 如 re:def\\s+\\w+；name: 开头按文件名（支持 * ? 通配）；files: / count: 改输出方式", "限定目录 可空=整个插件；也可给 .. 或绝对路径；也可以直接给一个文件（如 core.py）就只搜它", "扩展名过滤 可空 如 .py 或 py,json", "上下文行数 可空 0-5：填 2 就把命中行上下各 2 行一起带回来（定位后可以照着直接改）"});
-    内置函数("edit_lines", "按行改文件：第 N-M 行整段换成新内容（p3 留空=删掉这些行）。"
-                          "⚠ 行号会变，同一个文件连着改几次就容易错位 —— 优先用 p2 锚点写法 "
-                          "\"def cat_panel~def item_panel\"（按内容找区间，结束锚点那行保留；右半边留空=改到文件尾）；"
-                          "用行号时一定要带 p4=这几行现在的原文，对不上会拒绝改动并把实际内容回给你",
-                         {"文件路径 相对插件目录",
-                          "行号或锚点 如 12、12-20，或 \"def a~def b\"（推荐锚点，不看行号）",
-                          "替换成的新内容 可空=删除这些行",
-                          "内容校验 可空；填这几行**现在**的原文（多行用换行分隔，缩进可省），对不上就不改"});
-    内置函数("edit_file", "精确修改文件：把一段原文替换成新内容。默认要求原文唯一（多处会报错并列出行号）；"
-                          "p4 可指定第 N 处或 all，p2 以 re: 开头则按正则替换（p3 里能用 \\1 回引）。"
-                          "小改用这个，别整份重写；要按行号改就用 edit_lines",
-                         {"文件路径 相对插件目录", "要替换的原文 必须逐字一致 含缩进空行；re: 开头=正则",
-                          "替换成的新内容 可空=删除这段", "第几处 可空；不填=要求唯一，2=第二处，all=全改"});
-    内置函数("w_file", "把整份内容写入文件（不存在就创建，父目录自动建）。⚠ p1 是文件路径 p2 是文件内容 别传反；只在新建文件或整体重写时用，改几行请用 edit_file / edit_lines", {"文件路径 支持不存在的文件夹 如 xx/a.py 不存在就创建", "文件内容"});
-    内置函数("delete_file", "删除某个文件", {"文件路径"});
-    内置函数("append_file", "在文件末尾追加内容（文件不存在会创建）", {"文件路径","追加文本"});
-
-    内置函数("LoadPlugin", "添加当前插件到框架 如果不存在就添加 存在就重载。返回自检报告：实际注册成功的指令（含处理函数名）、"
-                            "被静默跳过的规则（fun 写错/正则写错）、认领到的定时任务条数 —— 载入有异常时直接把 traceback 回给你", {"无参数"});
+    内置函数("LoadPlugin", "加载/重载当前插件，返回自检报告：实际注册的指令、被跳过的规则、认领的定时任务；异常会带 traceback", {"无参数"});
     内置函数("uninstall_Plugin", "卸载当前插件", {"无参数"});
-    内置函数("testplugin", "把用户会打的整句真跑一遍插件，并把插件想发出去的消息拦下来一起回给你。"
-                            "默认测当前插件；**要测别的已载入插件（比如「点歌」）就填 p7=它的插件名/关键字**。"
-                            "★ p1 可以写多行 = 连续发多条消息（同一个用户/同一个群/同一份插件实例，状态机才测得动）；"
-                            "返回值会说明「命中了哪条指令、调的是哪个函数」，空输出也能分清是没命中还是 handler 没说话",
-                         {"指令 一行一句 = 一轮；多轮就多行，如「开始游戏\\nA猜 苹果\\nB猜 香蕉」；"
-                          "某轮要换发送者就写「u:openid 正文」",
-                          "发送者 openid 可空 默认 32 个 0；换人测试就填不同的",
-                          "群 openid 可空 默认 TEST_GROUP_OPENID",
-                          "权限 可空 1超管/2机器人管理/3群主/4群管理/5代管/6群成员 默认 1",
-                          "昵称 可空",
-                          "事件类型 可空 默认 GROUP_AT_MESSAGE_CREATE，如 GROUP_MEMBER_ADD",
-                          "目标插件 可空=当前插件；填插件列表里的名字或关键字 如 点歌（只测其它插件时用）"});
-    内置函数("read_log", "读日志：先看日志再改代码。p1 给关键字（如插件名、报错、Timeout），p3 选来源。"
-                          "「事件」= 框架事件日志（载入失败/Python 报错/发送失败都在里面）；"
-                          "「运行」= 插件运行时输出（print 和异常堆栈 —— 这个以前完全看不到）",
-                         {"关键字 可空=不过滤；如 开始游戏、Traceback、Timeout",
-                          "取最近多少条 可空 默认 80 最多 500",
-                          "来源 可空=都看；event/事件 只框架日志，print/运行 只插件输出"});
-    内置函数("run_python", "执行 python 代码，捕获 print + 完整堆栈（堆栈行号对应你给的代码）。"
-                            "★ 会把插件目录加进 sys.path 并造一个名为 plugin 的包 —— 插件里 `from . import db` 的模块，"
-                            "这里可以写 `from plugin import db`，于是存档/算分/SQL 这类纯逻辑能单独验证，不用上线试。"
-                            "⚠ 不改工作目录：cwd 是进程级的，改了会影响正在同时跑的其他插件/定时任务。"
-                            "要读写插件目录里的文件，用 plugin_path(\"data/x.json\")（相对路径按插件目录拼绝对路径），"
-                            "或直接用 _ai_work 自己 os.path.join。别在末尾写 return",
-                         {"python代码 用 print 输出", "插件目录 可空 默认=当前插件目录（只影响 import，不改工作目录）"});
-    内置函数("pypip", "pip 下载某python些库 请将需要安装的库写到 requirements.txt 文件", {"无参数"});
-    内置函数("sqlite", "直接查 sqlite 库：p2 写 SQL（SELECT/UPDATE/CREATE 都行），或者 .tables / .schema 看表结构。"
-                        "写完库自己查一遍，别靠 print 猜。相对路径先按插件目录找，找不到再按 exe 目录找（返回里会回显实际用的绝对路径）",
-                     {"库文件路径 相对插件目录 如 data/game.db",
-                      "SQL 或 .tables / .schema", "最多显示多少行 可空 默认 30"});
-    内置函数("w_files", "一次写多个文件（新建插件常要一次写 5~6 个）。p1 = JSON 数组："
-                          "[{\"path\":\"main.py\",\"content\":\"...\"},{\"path\":\"db.py\",\"content\":\"...\"}]。"
-                          "单个文件用 w_file，改几行用 edit_file / edit_lines",
-                         {"JSON 数组字符串 每项 {\"path\":..., \"content\":...}"});
-    内置函数("pycheck", "整个目录做语法检查（py_compile 口径：compile() 全文件），输出 文件:行号:错误，"
-                          "最后一行给总数。比逐个 run_python 稳，也不会漏文件", {"子目录 可空=插件根目录"});
-    内置函数("cmd_conflicts", "查现有插件都占了哪些指令（做「开始游戏」「签到」这种公共指令前先看一眼，"
-                                "免得两个插件抢同一句）", {"关键字 可空=列出全部；填了就只筛含它的指令"});
-    内置函数("snapshot", "给插件目录打一个快照（改大文件前先存一份）。和左栏「🗂 代码备份」是同一套，改坏了能回滚",
-                         {"备注 可空 如 改 get_plugin_info 前"});
-    内置函数("text_width", "估排版宽度：算这段文字在手机群聊卡片里会不会折行（半角/全角分开算，"
-                            "按钮 [文字]() 按「文字 + +2 箭头占位」整体算，不按字拆）",
-                         {"文本 可含换行和 [按钮]()", "每行可用宽度 px 可空 默认 300"});
-    内置函数("run_timer", "看当前插件的定时任务（api.add_timer 登记的）：p1 留空=列出来，p1=序号=立刻执行那一条"
-                          "（把「等到点」缩成 0 秒，不用真等到时间）",
-                         {"序号 或 关键字 可空=只列出"});
+    内置函数("testplugin", "用模拟消息真跑插件，并把它要发的消息拦下来一起返回。p1 多行=连续多条（同一用户/群）；某轮换发送者写「u:openid 正文」；测别的插件填 p7",
+             {"指令 一行一句=一轮，多轮多行", "发送者 openid 空=默认", "群 openid 空=默认",
+              "权限 1超管/2机器人管理/3群主/4群管理/5代管/6群成员 空=1", "昵称 空=可省",
+              "事件类型 空=GROUP_AT_MESSAGE_CREATE", "目标插件 空=当前插件；填插件名或关键字"});
+    内置函数("read_log", "读日志。来源：事件=框架日志（载入失败 / Python 报错 / 发送失败），运行=插件 print 和异常堆栈",
+             {"关键字 空=不过滤", "最近多少条 空=80 最多500", "来源 空=都看 / event 或 事件 / print 或 运行"});
+    内置函数("run_python", "执行 python，捕获 print+堆栈。插件目录在 sys.path，可写 `from plugin import db`。⚠ 不改工作目录：读写文件用 plugin_path(\"data/x.json\") 或 _ai_work 拼路径；别写 return",
+             {"python代码 用 print 输出", "插件目录 空=当前插件"});
+    内置函数("pypip", "安装 requirements.txt 里的库", {"无参数"});
+    内置函数("sqlite", "查 sqlite：p2 写 SQL 或 .tables / .schema；相对路径先按插件目录找，再按 exe 目录",
+             {"库文件路径 如 data/game.db", "SQL 或 .tables / .schema", "最多行数 空=30"});
+    内置函数("w_files", "一次写多个文件：p1 = JSON 数组 [{\"path\":\"main.py\",\"content\":\"...\"}]",
+             {"JSON 数组字符串"});
+    内置函数("pycheck", "整个目录 py_compile 语法检查，输出 文件:行号:错误 + 总数", {"子目录 空=插件根"});
+    内置函数("cmd_conflicts", "查现有插件占用的指令（做公共指令前先看一眼）", {"关键字 空=全部；只筛含它的"});
+    内置函数("snapshot", "给插件目录打快照（改大文件前），对应左栏「代码备份」", {"备注 空=可省"});
+    内置函数("text_width", "估文字在手机群聊卡片是否折行（[按钮]() 按整体算）", {"文本 可含换行和 [按钮]()", "每行宽度 px 空=300"});
+    内置函数("run_timer", "列当前插件定时任务（api.add_timer）；p1=序号 立刻执行那一条", {"序号或关键字 空=只列出"});
+    内置函数("manage_timer", "管理「订阅…/定时」任务（按 appid 存）。p1=list/get/add/update/enable/disable/delete；p2=appid；p3=mark 或 1 起序号（list 时当关键字筛）；p4=字段 JSON。"
+                             "字段：remark、time（\"8,10\"=每天8:10，多条用 |，格式 年,月,日,时,分 可省高位，-3=每3小时）、reply（文本或 #python 代码）、"
+                             "executeCount（-1 无限）、executeType（0 每群一次 默认 / 1 只一次）、role（0 开发者 / 1 管理员 / 2 所有人 默认）、enabled、"
+                             "addCmd/cancelCmd、addReply/cancelReply（python）。update 只传要改的字段；add 必填 time+reply",
+                         {"操作 list/get/add/update/enable/disable/delete", "appid 必填", "mark 或序号 空=list筛选",
+                          "字段 JSON add必填 update按需"});
+    内置函数("manage_qa", "管理「问答」关键词规则（按 appid 存，顺序即优先级）。p1=list/get/add/update/enable/disable/delete；p2=appid；p3=序号或关键词（list 时当关键字筛）；p4=字段 JSON。"
+                          "字段：keywords（||| 分隔或数组）、matchType（0 精确 / 1 指令头 / 2 包含 默认）、reply（文本或 #python 代码）、"
+                          "forbidden（任一出现即不触发，||| 分隔或数组）、enabled、cans（参数数量，仅类型1）、err（参数不符回复，仅类型1）。"
+                          "update 只传要改的字段；add 必填 keywords+reply",
+                     {"操作 list/get/add/update/enable/disable/delete", "appid 必填", "序号或关键词 空=list筛选",
+                      "字段 JSON add必填 update按需"});
 
-    内置函数("getFunctionCode", "读取某个py文件的某个函数代码", {"py文件名","函数名 如 my_function","类名 如果有 没有可空 如 MyClass"});
-    内置函数("replaceFunction", "替换个py文件的某个函数代码", {"py文件名","函数名 如 my_function","替换的代码 如","类名 如果有 没有可空 如 MyClass"});
+    内置函数("getFunctionCode", "读 py 文件里某个函数的代码", {"py文件名","函数名","类名 可空"});
+    内置函数("replaceFunction", "替换 py 文件里某个函数的代码", {"py文件名","函数名","新代码","类名 可空"});
 
-
-    内置函数("byss","必应搜索，返回标题+链接+摘要（带发布时间、链接类型[网页/PDF/视频/文档]、摘要蒸馏成最多3行）；页头会写第几页/本页条数/下一页提示",QStringList() << "搜索关键词 如 原神" << "页码 1开始 如 1 可空");
-    内置函数("llwye","浏览网页（llwye）。先看首行 fetch 摘要（状态码/类型/大小/压缩/重定向/耗时）判断值不值得深读。"
-                          "p2 提示词：整页交给审核模型提取重点，只返回结果、不塞整页；p2 留空返回正文 markdown。"
-                          "p4 模式（可空=正文）：css=选择器（如 css=#listApi article，结构化提取每个匹配节点）；"
-                          "re=正则（匹配正文；正文无匹配会自动改在 HTML 源码里再试并标注）/ rehtml=正则（匹配源码）；table=列表自动成表（article/li/tr 一行一条，自动去掉「查看文档」类按钮文字）；"
-                          "links=同域链接清单（links=all 全部）；json=JSON 美化+字段树；site=站点链接发现（robots/sitemap/首页一层）；"
-                          "force=忽略缓存强制重读。"
-                          "p5=续读起点（字符偏移：上次被截断就把它填成上次末尾继续读；css/table/links/re 时是跳过条数）。"
-                          "p1 写多行 URL（2 个以上）=批量抓取，每页只回元信息+2 行摘要。"
-                          "同一 URL 二次读：没变化只回一句提示，有变化只给差异（要全文 p4=force）。"
-                          "响应是 JSON 会自动直出字段摘要+美化；<pre> 保留为代码围栏；正文太少/疑似兜底页会给警告。",
-                     QStringList() << "链接 如 https://example.com；多行=批量（每页 2 行摘要）"
-                                   << "提示词 可空 想看/提取什么（交审核模型，只返回提取结果；留空=直接读正文）"
-                                   << "最多多少字符 可空 默认 60000，最小 200（小值可当试读；正文截断长度；批量时是总输出上限）"
-                                   << "模式或选择器 可空=正文；css=选择器 / re=正则 / rehtml=正则 / table / links / links=all / json / site / force；也可直接填数字=续读偏移"
-                                   << "续读起点 可空 默认0：字符偏移（正文/JSON 截断后续读）；css/table/links/re 时是跳过条数");
-    内置函数("exec_cmd", "在操作系统命令行中执行一个指令，并返回执行结果（标准输出+标准错误）。命令会先 cd 到当前插件目录；"
-                         "跑得久就把 p2 调大（默认 60 秒，最多 600），别拿它跑需要交互输入的命令（会一直等到超时）",
-                         {"执行命令 注意已经自动 cd 到 py文件目录 非exe目录", "超时秒数 可空 默认60 最多600"});
-    内置函数("loadimg", "读取本地图片并真正载入上下文，之后你能直接看到图上内容（截图、报错图、设计稿、UI 参考都行）。一次最多 4 张，大图会自动缩。"
-                        "p2 选清晰度：low=只看大体（压到 512，约 85 token/张，看版式/找元素/确认有没有）  "
-                        "high=看细节和文字（1280，约 1000+ token/张，读报错、读代码、比对像素时用）  auto=默认",
-                        {"图片路径 可写 ![img](本地路径) 多张用换行分隔",
-                         "清晰度 low/high/auto 可空 默认 auto 图多的时候用 low 省上下文"});
-
+    内置函数("byss","必应搜索，返回标题+链接+摘要", {"搜索关键词","页码 空=1"});
+    内置函数("llwye","浏览网页。p2=提取提示词（交模型只回结果）；留空回正文 md。p4 模式：css=选择器 / re=正则 / rehtml=正则(源码) / table / links / links=all / json / site / force；"
+                        "p5=续读偏移（css/table/links/re 时为跳过条数）。p1 多行=批量；同 URL 没变只回一句、变了只回 diff",
+                     {"链接 多行=批量",
+                      "提取要求 可空 想看什么；空=读正文",
+                      "最大字符 空=60000 最小200",
+                      "模式或选择器 可空=正文；也可直接填数字=续读偏移",
+                      "续读起点 空=0 字符偏移"});
+    内置函数("exec_cmd", "执行命令（已 cd 到插件目录），返回 stdout+stderr；别跑交互式命令", {"命令","超时秒 空=60 最多600"});
+    内置函数("loadimg", "把本地图片载入上下文，之后能直接看到；一次最多 4 张，大图自动缩",
+                        {"图片路径 多张换行分隔",
+                         "清晰度 low（≈85 token/张 看大概）/ high（≈1000+ 读文字细节）/ auto 默认"});
 }
 
 QString onMessageReceived2(const MessageEvent &msg,int i);
@@ -5921,7 +6027,14 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
         << QStringLiteral("content") << QStringLiteral("text") << QStringLiteral("code")
         << QStringLiteral("data") << QStringLiteral("body") << QStringLiteral("value");
 
-    if (name == QLatin1String("w_file") || name == QLatin1String("append_file")) {
+    if (name == QLatin1String("get_doc")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("doc") << QStringLiteral("topic")
+                                                 << QStringLiteral("name") << QStringLiteral("section")
+                                                 << QStringLiteral("key") << QStringLiteral("type")
+                                                 << QStringLiteral("kind") << QStringLiteral("which")
+                                                 << QStringLiteral("文档") << QStringLiteral("文档名")
+                                                 << QStringLiteral("模块") << QStringLiteral("主题"));
+    } else if (name == QLatin1String("w_file") || name == QLatin1String("append_file")) {
         fill(QStringLiteral("p1"), pathNames);
         fill(QStringLiteral("p2"), textNames);
     } else if (name == QLatin1String("edit_file")) {
@@ -6071,6 +6184,30 @@ static QJsonObject normalizeToolArgs(const QString &name, const QJsonObject &in)
     } else if (name == QLatin1String("run_timer")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("index") << QStringLiteral("id")
                                                  << QStringLiteral("keyword") << QStringLiteral("remark"));
+    } else if (name == QLatin1String("manage_timer")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("action") << QStringLiteral("op")
+                                                 << QStringLiteral("operation") << QStringLiteral("cmd")
+                                                 << QStringLiteral("操作"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("appid") << QStringLiteral("app_id")
+                                                 << QStringLiteral("bot") << QStringLiteral("bot_appid"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("mark") << QStringLiteral("id")
+                                                 << QStringLiteral("index") << QStringLiteral("key")
+                                                 << QStringLiteral("任务号") << QStringLiteral("序号"));
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("fields") << QStringLiteral("data")
+                                                 << QStringLiteral("json") << QStringLiteral("task")
+                                                 << QStringLiteral("config") << QStringLiteral("参数"));
+    } else if (name == QLatin1String("manage_qa")) {
+        fill(QStringLiteral("p1"), QStringList() << QStringLiteral("action") << QStringLiteral("op")
+                                                 << QStringLiteral("operation") << QStringLiteral("cmd")
+                                                 << QStringLiteral("操作"));
+        fill(QStringLiteral("p2"), QStringList() << QStringLiteral("appid") << QStringLiteral("app_id")
+                                                 << QStringLiteral("bot") << QStringLiteral("bot_appid"));
+        fill(QStringLiteral("p3"), QStringList() << QStringLiteral("index") << QStringLiteral("id")
+                                                 << QStringLiteral("key") << QStringLiteral("keyword")
+                                                 << QStringLiteral("序号") << QStringLiteral("规则号"));
+        fill(QStringLiteral("p4"), QStringList() << QStringLiteral("fields") << QStringLiteral("data")
+                                                 << QStringLiteral("json") << QStringLiteral("rule")
+                                                 << QStringLiteral("config") << QStringLiteral("参数"));
     } else if (name == QLatin1String("cmd_conflicts")) {
         fill(QStringLiteral("p1"), QStringList() << QStringLiteral("keyword") << QStringLiteral("command")
                                                  << QStringLiteral("cmd") << QStringLiteral("search"));
@@ -6229,6 +6366,29 @@ static int estMsgTokens(const QJsonObject &m)
             QJsonDocument(m.value(QStringLiteral("tool_calls")).toArray())
                 .toJson(QJsonDocument::Compact)));
     }
+    return t;
+}
+
+// 当前上下文总估算：messages 逐条 + 保证算上系统提示词。
+// 会话一般第一条就是 role=system；但老会话里 system.content 可能被清成空串，
+// 或者一条消息都还没有（新对话）——这时按即将发送的 buildSystemPrompt() 补一份，
+// 否则状态栏的「上下文」会少算整段系统提示词。
+static qint64 estContextTokens(const QJsonArray &msgs, const QString &sysPrompt)
+{
+    qint64 t = 0;
+    bool hasSys = false;
+    for (const QJsonValue &v : msgs) {
+        const QJsonObject m = v.toObject();
+        t += estMsgTokens(m);
+        if (m.value(QStringLiteral("role")).toString() == QLatin1String("system")) {
+            const QJsonValue c = m.value(QStringLiteral("content"));
+            const bool nonEmpty = c.isString() ? !c.toString().trimmed().isEmpty()
+                                               : c.isArray() && !c.toArray().isEmpty();
+            if (nonEmpty) hasSys = true;
+        }
+    }
+    if (!hasSys && !sysPrompt.isEmpty())
+        t += estTextTokens(sysPrompt) + 4;
     return t;
 }
 
@@ -9894,8 +10054,11 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     }
     QJsonObject obj = normalizeToolArgs(tool_name, doc.object());   // 语义键 → p1/p2…
 
-    // 2. 确保工作目录有效
-    if (m_dir.isEmpty()) {
+    // 2. 确保工作目录有效（定时/问答管理不依赖插件目录）
+    const bool noDirNeeded = (tool_name == QLatin1String("manage_timer")
+                              || tool_name == QLatin1String("manage_qa")
+                              || tool_name == QLatin1String("get_doc"));
+    if (m_dir.isEmpty() && !noDirNeeded) {
         return "错误：当前未打开任何文件夹，无法执行文件操作或命令。";
     }
 
@@ -9904,7 +10067,10 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     m_diffHtml.clear();
     m_diffStat.clear();
 
-    if (tool_name == "write_note") {
+    if (tool_name == "get_doc") {
+        // ---------- 按需文档：系统提示只留索引，详细提示词按 p1 在这里返回 ----------
+        return getDocText(obj.value(QStringLiteral("p1")).toVariant().toString());
+    } else if (tool_name == "write_note") {
         // ---------- 工作笔记 / 日志：清空上下文后靠它接上进度 ----------
         const QString content = obj["p1"].toString().trimmed();
         const QString mode = obj["p2"].toString().trimmed().toLower();
@@ -11593,6 +11759,37 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
                                    "标⚠的是三条都没命中、但确实存在库里的任务）");
         return out.join(QLatin1Char('\n'));
     }
+    else if (tool_name == "manage_timer" || tool_name == "manage_qa") {
+        // ---------- 定时/订阅任务（manage_timer）& 问答规则（manage_qa）管理：按 appid 增删改查 ----------
+        const bool isTimer = (tool_name == QLatin1String("manage_timer"));
+        const QString act = obj.value(QStringLiteral("p1")).toVariant().toString().trimmed();
+        const int appid = argInt(obj, QStringLiteral("p2"), 0);
+        const QString key = obj.value(QStringLiteral("p3")).toVariant().toString().trimmed();
+        QJsonValue fv = obj.value(QStringLiteral("p4"));
+        if (fv.isUndefined() || fv.isNull() || (fv.isString() && fv.toString().trimmed().isEmpty())) {
+            const QStringList fkeys = QStringList() << QStringLiteral("fields") << QStringLiteral("data")
+                                                    << QStringLiteral("json") << QStringLiteral("task")
+                                                    << QStringLiteral("rule") << QStringLiteral("config");
+            for (const QString &k : fkeys) {
+                const QJsonValue v = obj.value(k);
+                if (v.isObject() || v.isArray()) { fv = v; break; }
+            }
+        }
+        QString fields;
+        if (fv.isObject())
+            fields = QString::fromUtf8(QJsonDocument(fv.toObject()).toJson(QJsonDocument::Compact));
+        else if (fv.isArray())
+            fields = QString::fromUtf8(QJsonDocument(fv.toArray()).toJson(QJsonDocument::Compact));
+        else
+            fields = fv.toVariant().toString();
+        if (isTimer) {
+            if (!schedule) return QStringLiteral("错误：调度器还没就绪");
+            result = schedule->aiManageTasks(act, appid, key, fields);
+        } else {
+            if (!::keyword) return QStringLiteral("错误：问答规则模块还没就绪");
+            result = ::keyword->aiManageRules(act, appid, key, fields);
+        }
+    }
     else if(tool_name == "getFunctionCode"){
         QString pyfile_name = obj["p1"].toString();
         QString myfun =  obj["p2"].toString();
@@ -12781,7 +12978,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
         return true;
     }
 
-    // ── #审核：在手机上直接改命令审核方式（和右栏两个勾选框同一份配置）──
+    // ── #审核：在手机上直接改命令审核方式（和右栏那个下拉框同一份配置）──
     // 不带参数 = 看当前是哪种；认「自动 / 不审核 / 每次」这几种说法（也吃 off/auto/ask）。
     // 也放在「审核等待中」之前：#审核 不是答复，不该被那句「正在等你确认」吞掉。
     QString askCmd = c;
@@ -12815,8 +13012,11 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
                 g_config[QStringLiteral("ai_confirm_mode")] = want;
                 g_不审核   = (want == QStringLiteral("off"));
                 g_自动审核 = (want == QStringLiteral("auto"));
-                if (nosh)   { const QSignalBlocker b(nosh);   nosh->setChecked(g_不审核); }
-                if (autosh) { const QSignalBlocker b(autosh); autosh->setChecked(g_自动审核); }
+                if (confirmModeCombo) {
+                    const QSignalBlocker b(confirmModeCombo);
+                    const int ci = confirmModeCombo->findData(want);
+                    if (ci >= 0) confirmModeCombo->setCurrentIndex(ci);
+                }
                 saveConfig();
                 head = QStringLiteral("✅ 命令审核方式已改成：") + qqModeName(want);
                 if (want == QStringLiteral("off"))
@@ -13697,8 +13897,7 @@ bool AppWindow::maybeCompressContext(int forceBudget)
                               && idleMs > static_cast<qint64>(cacheTtlMin) * 60 * 1000;
 
     QJsonArray msgs = sxw["messages"].toArray();
-    qint64 estAll = 0;
-    for (const QJsonValue &v : std::as_const(msgs)) estAll += estMsgTokens(v.toObject());
+    qint64 estAll = estContextTokens(msgs, buildSystemPrompt());
 
     // 真实基线优先：服务端每轮回报的 prompt_tokens 就是「上次那批消息 + system + tools」的实际大小，
     // 比字符估算准得多（各家分词器差别大，估算能差 1.5~2 倍）。
@@ -14584,9 +14783,8 @@ void AppWindow::onStreamFinished()
             // 先按「当前体量的一半」强制压一次。不能只按配置阈值压：
             // 配置写 300k 而网关真实窗口只有 128k 时，按 300k 判断根本不会动手，
             // 于是只能反复删最后一条，白跑三次。
-            qint64 est = 0;
             const QJsonArray cmpMsgs = sxw[QStringLiteral("messages")].toArray();
-            for (const QJsonValue &v : cmpMsgs) est += estMsgTokens(v.toObject());
+            const qint64 est = estContextTokens(cmpMsgs, buildSystemPrompt());
             const bool zipOk = maybeCompressContext(
                 static_cast<int>(qBound<qint64>(20000, est / 2, 200000)));
             if (!zipOk) {

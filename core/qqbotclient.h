@@ -40,6 +40,15 @@
 #include "cnbuploader.h"   // ImgUploadCtx / ImgUploadResult（图片上传链的上下文与出参）
 using Callback = std::function<void(const QString&, QNetworkReply::NetworkError)>;
 
+// is_wakeup 文本 → 整数（发送管线 is_wakeup 参数已统一为 int）：
+//   空 / "false" → 0（false）；"true" → 1（true）；其他（如 32 位目标用户 openid）→ 2
+inline int wakeupToInt(const QString &v)
+{
+    if (v.isEmpty() || v == QLatin1String("false")) return 0;
+    if (v == QLatin1String("true")) return 1;
+    return 2;
+}
+
 // 「上传富媒体」异步链的统一回调（同步版靠出参 ok / expireTime / md5 / outurl 回值，异步版改走这里）
 //   result     ：成功 = file_info；失败 = 平台错误文本（原样发给用户即可）
 //   expireTime ：链接过期时间（秒）；URL 直传那条没有 raw_url，恒为 0
@@ -244,15 +253,15 @@ public:
     // 发送消息接口
 
     QString send_msgAsync(int type, const QString &openid, const QString &pname, QString &text,
-                          const QString &msgid, const QString &is_wakeup=QString(), bool mode=false, int sendType=0, bool noref=false, Callback cb=Callback(), int recallSec=0);
+                          const QString &msgid, int is_wakeup=0, bool mode=false, int sendType=0, bool noref=false, Callback cb=Callback(), int recallSec=0);
 
     QString send_messages(int type, const QString &openid, const QString &pname, QString &text, const QString &msgid=QString(),
-                          const QString &is_wakeup=QString(), bool mode=false, int sendType= 0, bool noref=false, int recallSec=0);
+                          int is_wakeup=0, bool mode=false, int sendType= 0, bool noref=false, int recallSec=0);
     QString send_messagesAsync(int type, const QString &openid,const QString &pname, QString &text,
-                                            const QString &msgid,const QString &is_wakeup=QString(),bool mode=false,int sendType=0,bool noref=false,Callback cb=Callback(), int recallSec=0);
+                                            const QString &msgid,int is_wakeup=0,bool mode=false,int sendType=0,bool noref=false,Callback cb=Callback(), int recallSec=0);
 
     QString send_messagesAsync2(int type, const QString &openid, const QString &pname, QString &text,
-                                const QString &msgid, const QString &is_wakeup, bool mode, int sendType, bool noref, const QString &mb2,
+                                const QString &msgid, int is_wakeup, bool mode, int sendType, bool noref, const QString &mb2,
                                 const QJsonArray &prompt_keyboard, const QJsonValue &keyboard,Callback cb=Callback(), int recallSec=0);
 
     // ── 发送后自动撤回（插件 API 的第 8 参数 `_8`，单位秒）──
@@ -265,21 +274,21 @@ public:
     QString send_messages(int type, const QString &openid, const QString &text, const QString &info,
                           const QJsonArray &prompt_keyboard,
                           const QString &message_reference, const QString &msgid,
-                          const QString &is_wakeup, int seq_index, const MessageLogContext ctx, bool noref);
+                          int is_wakeup, int seq_index, const MessageLogContext ctx, bool noref);
 
     QString send_messages_ark(int type, const QString &openid, const QString &pname, const QJsonObject &ark,
-                              const QString &msgid, const QString &is_wakeup=QString(), int seq_index=0, const MessageLogContext ctx = MessageLogContext());
+                              const QString &msgid, int is_wakeup=0, int seq_index=0, const MessageLogContext ctx = MessageLogContext());
 
 
 
     QString send_messages_markdown(int type, const QString &openid, const QString &markdown, const QJsonArray &prompt_keyboard,
                                    const QJsonValue &keyboard, const QString &message_reference,
-                                   const QString &msgid, const QString &is_wakeup=QString(), int seq_index=0, const MessageLogContext ctx = MessageLogContext(), bool noref=false);
+                                   const QString &msgid, int is_wakeup=0, int seq_index=0, const MessageLogContext ctx = MessageLogContext(), bool noref=false);
 
 
     QString send_messages_mb(int type, const QString &openid, const QString &markdown, const QJsonArray &prompt_keyboard,
                              const QJsonValue &keyboard, const QString &message_reference,
-                             const QString &msgid, const QString &is_wakeup , int seq_index, const MessageLogContext ctx, bool noref);
+                             const QString &msgid, int is_wakeup , int seq_index, const MessageLogContext ctx, bool noref);
 
 
     QString send_messages_pd(const QString &url, const QString &msgId, const QString &content, const QString &imagePath,
@@ -387,20 +396,20 @@ private:
 
     void fetchGatewayUrl(Callback calls);
     // token 刷新已改由主线程定时任务 onRefreshReplyFinished() 统一处理
-    void initjgt(int type, QJsonObject &json, const QJsonArray &prompt_keyboard, const QString &message_reference, const QString &msgid, const QString &is_wakeup , int logindex, int index);
+    void initjgt(int type, QJsonObject &json, const QJsonArray &prompt_keyboard, const QString &message_reference, const QString &msgid, int is_wakeup , int logindex, int index);
     // info = 平台给的**裸 file_info**（上传函数直接返回它，不再有 "[类型,path=…]" 包装）
     // fileType：1图片/2视频/3音频/4文件，**只用于日志** —— 写回日志时还原成
     //   "[<类型>,path=…,]" 形态，UI(chatpage) 靠它认媒体标签并把整段从气泡正文里剥掉；0 = 不包装
     // multiPart：本次是「同一轮回复的多段媒体」的其中一段（true 时不受 noref 去重影响，
     //   否则第 2 段起会被当成"重复发送"直接吞掉 → 4 段音频只发出 1 段）
     QString send_Media(int type, const QString &openid, const QString &pname, const QString &info, qint64 now_us,
-                       const QString &msgid, const QString &is_wakeup , bool noref, MessageLogContext ctx, int fileType = 0,
+                       const QString &msgid, int is_wakeup , bool noref, MessageLogContext ctx, int fileType = 0,
                        bool multiPart = false);
     // ctx 只读：函数内部仅取 ctx.openid / ctx.cb，并按值转发给 send_Media。
     // 必须是 const 引用 —— 否则调用方传临时对象（如 send_messages 传 MessageLogContext()）
     // 在 GCC/Clang 下报 “cannot bind non-const lvalue reference to an rvalue”，
     // MSVC 把这个当语言扩展放过了，所以 Windows 能过、Linux 不能。
-    QString sendOneMedia(int type, const QString &openid, const QString &pname, QString &text, qint64 now_us, const QString &msgid,const QString &is_wakeup , bool mode, int, bool noref, const MessageLogContext &ctx);
+    QString sendOneMedia(int type, const QString &openid, const QString &pname, QString &text, qint64 now_us, const QString &msgid,int is_wakeup , bool mode, int, bool noref, const MessageLogContext &ctx);
     // sendOneMedia 的**纯回调版**：整条链没有任何阻塞点，也不新建线程（给 send_messagesAsync 用）。
     //   无 [file|audio|video,...] 媒体标签 → 直接同步回调（绝大多数发送走这条）；
     //   有媒体标签 → md5/缓存 → ffmpeg 探测/转码/切段（QProcess 异步，进程退出才回调）
@@ -414,7 +423,7 @@ private:
     //   两条路径都保证 ctx.cb 触发**恰好一次**（踩过的坑：send_Media 的 PostAsync 已经触发过一次，
     //   这里再回调就是两次 → 插件/Python 当成两轮 → 循环重发）。
     void sendOneMediaAsync(int type, const QString &openid, const QString &pname, QString text, qint64 now_us,
-                           const QString &msgid, const QString &is_wakeup , bool mode, int sendType, bool noref,
+                           const QString &msgid, int is_wakeup , bool mode, int sendType, bool noref,
                            const MessageLogContext &ctx,
                            std::function<void(const QString &, const QString &)> onDone);
 
@@ -425,7 +434,7 @@ private:
     //                    而正文要等 api 异步回来才是最终版本，没法等回来再解析）
     //   seq_index 两条路径一致：命中序号 → 1；否则随机 2..99（noref 直接回 {} 不发）。
     QString sendMessagesAsyncCore(int type, const QString &openid, const QString &pname, QString text,
-                                  const QString &msgid, const QString &is_wakeup , bool mode, int sendType,
+                                  const QString &msgid, int is_wakeup , bool mode, int sendType,
                                   bool noref, Callback cb, bool preParsed,
                                   const QString &mbIn, const QJsonArray &promptKbIn,
                                   const QJsonValue &kbIn, int recallSec = 0);

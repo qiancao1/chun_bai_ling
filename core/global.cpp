@@ -635,7 +635,7 @@ void botnomsg(int appid,int type,const QString &openid,const QString &msgid,int 
             QString reply = hintFillFallback(c->m_info->fallbackReply,
                                              hintUserText(tabIndex, appidStr, openid, seq), appid);
             if(!reply.isEmpty())
-                c->send_msgAsync(type, openid, "[未被处理回应]", reply, msgid, "false", false, 0, true);
+                c->send_msgAsync(type, openid, "[未被处理回应]", reply, msgid, 0, false, 0, true);
             return;
         }
 
@@ -684,7 +684,7 @@ void botnomsg(int appid,int type,const QString &openid,const QString &msgid,int 
                 QString reply = hintFillFallback(c2->m_info->fallbackReply,
                                                  hintUserText(tabIndex, appidStr, openid, seq), appid);
                 if (!reply.isEmpty())
-                    c2->send_msgAsync(type, openid, "[未被处理回应]", reply, msgid, "false", false, 0, true);
+                    c2->send_msgAsync(type, openid, "[未被处理回应]", reply, msgid, 0, false, 0, true);
 
                 timer->deleteLater();  // 任务完成，清理定时器
             });

@@ -40,6 +40,8 @@ class PluginPage;
 class ChatPage;
 #ifdef _WIN32
 class SharedMemoryBridge;
+class QAbstractNativeEventFilter;
+class QcSessionEventFilter;
 #endif
 
 
@@ -85,6 +87,19 @@ private:
     void beginResize(Qt::Edges edges, const QPoint &globalPos);
     void performResize(const QPoint &globalPos);
     void setWindowShadowMargin(int m);   // 最大化/全屏时把外圈阴影带收掉
+#ifdef _WIN32
+    // ── 远程桌面（RDP）重连后分层窗口“幽灵帧”兜底 ──
+    friend class QcSessionEventFilter;
+    void registerRemoteSessionWatch();                    // 注册 WTS 通知 + 原生事件过滤器 + 轮询
+    void handleRemoteSessionEvent(int wtsCode, const QString &src);
+    void pollWtsConnectState();                           // 轮询会话连接状态（兜底）
+    void scheduleWindowRecover(int delayMs);              // 排一次“最小化→还原”恢复
+    void performWindowRecover();
+    QAbstractNativeEventFilter *m_sessionEventFilter = nullptr;
+    int m_wtsConnectState = -1;
+    bool m_recoverInFlight = false;
+    qint64 m_lastRecoverMs = 0;
+#endif
     void updateCurrentBotInfo();
     void cycleCurrentBot();
     void showBotSelectorMenu();

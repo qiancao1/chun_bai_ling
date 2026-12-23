@@ -234,12 +234,12 @@ void AddAccountDialog::setupUI() {
         }
         QScrollBar:vertical {
             background: transparent;
-            width: 10px;
-            margin: 2px;
+            width: 14px;
+            margin: 3px;
         }
         QScrollBar::handle:vertical {
             background: #C9D5E3;
-            border-radius: 5px;
+            border-radius: 4px;
             min-height: 36px;
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {

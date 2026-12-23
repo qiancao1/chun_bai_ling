@@ -187,12 +187,12 @@ AccountPage::AccountPage(QWidget *parent)
         }
         QScrollBar:vertical {
             background: transparent;
-            width: 10px;
-            margin: 2px;
+            width: 14px;
+            margin: 3px;
         }
         QScrollBar::handle:vertical {
             background: #D9C9B8;
-            border-radius: 5px;
+            border-radius: 4px;
             min-height: 36px;
         }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {

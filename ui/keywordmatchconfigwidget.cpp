@@ -13,6 +13,7 @@
 #include <QJsonObject>
 #include <QFile>
 #include <QComboBox>
+#include <QThread>
 
 #include <QQueue>
 #include <qevent.h>
@@ -511,7 +512,10 @@ void KeywordMatchConfigWidget::onTableDataChanged() {
 void KeywordMatchConfigWidget::onSaveToFile() {
     if (g_appid == 0) return;
     saveCurrentRulesToMap();
-    saveAllRulesToFile();
+    if (!saveAllRulesToFile()) {
+        QMessageBox::warning(this, "保存失败", "关键词匹配规则写入 keyword_match_rules.json 失败");
+        return;
+    }
     buildMatcherForRobot(g_appid);
     QMessageBox::information(this, "保存成功", "关键词匹配规则已保存到 keyword_match_rules.json");
 }
@@ -564,7 +568,7 @@ void KeywordMatchConfigWidget::addRowsFromTSV(const QString &tsv) {
     }
 }
 
-void KeywordMatchConfigWidget::saveAllRulesToFile(const QString &filePath) {
+bool KeywordMatchConfigWidget::saveAllRulesToFile(const QString &filePath) {
     QJsonObject root;
     for (auto it = rulesMap.begin(); it != rulesMap.end(); ++it) {
         QJsonArray arr;
@@ -575,9 +579,11 @@ void KeywordMatchConfigWidget::saveAllRulesToFile(const QString &filePath) {
     QFile file(filePath);
     if (!file.open(QIODevice::WriteOnly)) {
         qWarning() << "Cannot save keyword match rules to" << filePath;
-        return;
+        return false;
     }
     file.write(QJsonDocument(root).toJson(QJsonDocument::Compact));
+    file.close();
+    return true;
 }
 
 void KeywordMatchConfigWidget::loadAllRulesFromFile(const QString &filePath) {
@@ -721,4 +727,377 @@ QString KeywordMatchConfigWidget::match(int appid, const QString &msg) {
         }
     }
     return QString();
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// AI 工作台 manage_qa 工具：按 appid 管理问答（关键词匹配规则）
+// ──────────────────────────────────────────────────────────────────────────
+static QStringList kwFieldList(const QJsonObject &f, const QStringList &keys, bool *found)
+{
+    *found = false;
+    for (const QString &k : keys) {
+        if (!f.contains(k)) continue;
+        *found = true;
+        const QJsonValue v = f.value(k);
+        QStringList out;
+        if (v.isArray()) {
+            for (const QJsonValue &it : v.toArray()) {
+                const QString s = it.toVariant().toString().trimmed();
+                if (!s.isEmpty()) out << s;
+            }
+        } else {
+            const QString s = v.toVariant().toString();
+            for (const QString &p : s.split(QStringLiteral("|||"), Qt::SkipEmptyParts)) {
+                const QString t = p.trimmed();
+                if (!t.isEmpty()) out << t;
+            }
+        }
+        return out;
+    }
+    return QStringList();
+}
+
+static QString kwFieldStr(const QJsonObject &f, const QStringList &keys, bool *found)
+{
+    *found = false;
+    for (const QString &k : keys) {
+        if (!f.contains(k)) continue;
+        *found = true;
+        const QJsonValue v = f.value(k);
+        if (v.isNull() || v.isUndefined()) return QString();
+        return v.toVariant().toString();
+    }
+    return QString();
+}
+
+static int kwParseMatchType(const QJsonValue &v)
+{
+    if (v.isDouble()) {
+        const int m = v.toInt();
+        return (m >= 0 && m <= 2) ? m : 0;
+    }
+    const QString s = v.toVariant().toString().trimmed();
+    if (s == QLatin1String("0")) return 0;
+    if (s == QLatin1String("1")) return 1;
+    if (s == QLatin1String("2")) return 2;
+    if (s.contains(QStringLiteral("精确")) || s.contains(QStringLiteral("完全"))
+        || s.contains(QStringLiteral("exact"), Qt::CaseInsensitive))
+        return 0;
+    if (s.contains(QStringLiteral("指令头")) || s.contains(QStringLiteral("开头"))
+        || s.contains(QStringLiteral("前缀")) || s.contains(QStringLiteral("head"), Qt::CaseInsensitive)
+        || s.contains(QStringLiteral("prefix"), Qt::CaseInsensitive))
+        return 1;
+    if (s.contains(QStringLiteral("包含")) || s.contains(QStringLiteral("全部"))
+        || s.contains(QStringLiteral("contains"), Qt::CaseInsensitive)
+        || s.contains(QStringLiteral("include"), Qt::CaseInsensitive))
+        return 2;
+    return 0;
+}
+
+static bool kwParseBool(const QJsonValue &v, bool def)
+{
+    if (v.isBool()) return v.toBool();
+    if (v.isDouble()) return v.toInt() != 0;
+    const QString s = v.toVariant().toString().trimmed().toLower();
+    if (s.isEmpty()) return def;
+    if (s == QLatin1String("0") || s == QLatin1String("false") || s == QLatin1String("off")
+        || s == QLatin1String("no") || s.contains(QStringLiteral("停用")) || s.contains(QStringLiteral("禁用"))
+        || s.contains(QStringLiteral("关闭")) || s == QStringLiteral("否"))
+        return false;
+    if (s == QLatin1String("1") || s == QLatin1String("true") || s == QLatin1String("on")
+        || s == QLatin1String("yes") || s.contains(QStringLiteral("启用")) || s.contains(QStringLiteral("开启"))
+        || s == QStringLiteral("是"))
+        return true;
+    return def;
+}
+
+// 规则定位：1 起的序号（#2 / 2 都认）；不是数字则按关键词精确匹配第一条
+static int kwIndexOfRule(const QList<KeywordMatchRule> &rules, const QString &key)
+{
+    QString k = key.trimmed();
+    if (k.isEmpty()) return -1;
+    QString numStr = k;
+    if (numStr.startsWith(QLatin1Char('#'))) numStr = numStr.mid(1).trimmed();
+    bool ok = false;
+    const int num = numStr.toInt(&ok);
+    if (ok) {
+        if (num >= 1 && num <= rules.size()) return num - 1;
+        return -1;
+    }
+    for (int i = 0; i < rules.size(); ++i) {
+        if (rules.at(i).keywords.contains(k)) return i;
+    }
+    return -1;
+}
+
+static QString kwClipOneLine(const QString &s, int maxLen)
+{
+    QString t = s;
+    t.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+    t = t.simplified();
+    return t.size() > maxLen ? t.left(maxLen) + QStringLiteral("…") : t;
+}
+
+static QString kwTypeName(int matchType)
+{
+    if (matchType == 0) return QStringLiteral("0精确");
+    if (matchType == 1) return QStringLiteral("1指令头(首个为头,其余必含)");
+    return QStringLiteral("2包含(全部须出现)");
+}
+
+QString KeywordMatchConfigWidget::aiManageRules(const QString &action, int appid, const QString &key, const QString &fieldsJson)
+{
+    // 工具可能在 AI 工作线程里调用：转到本控件所在（GUI）线程执行，动表格/UI 才安全
+    if (QThread::currentThread() != this->thread()) {
+        QString ret;
+        QMetaObject::invokeMethod(this, [&]() {
+            ret = aiManageRules(action, appid, key, fieldsJson);
+        }, Qt::BlockingQueuedConnection);
+        return ret;
+    }
+
+    QString act = action.trimmed().toLower();
+    if (act.isEmpty()) act = QStringLiteral("list");
+    if (act == QStringLiteral("列出") || act == QStringLiteral("列表") || act == QStringLiteral("查看")
+        || act == QStringLiteral("读取") || act == QStringLiteral("read") || act == QStringLiteral("ls")
+        || act == QStringLiteral("show"))
+        act = QStringLiteral("list");
+    else if (act == QStringLiteral("详情") || act == QStringLiteral("查看详情") || act == QStringLiteral("查"))
+        act = QStringLiteral("get");
+    else if (act == QStringLiteral("添加") || act == QStringLiteral("新增") || act == QStringLiteral("新建")
+             || act == QStringLiteral("create") || act == QStringLiteral("new"))
+        act = QStringLiteral("add");
+    else if (act == QStringLiteral("修改") || act == QStringLiteral("更新") || act == QStringLiteral("编辑")
+             || act == QStringLiteral("edit") || act == QStringLiteral("modify") || act == QStringLiteral("set")
+             || act == QStringLiteral("update"))
+        act = QStringLiteral("update");
+    else if (act == QStringLiteral("启用") || act == QStringLiteral("开启") || act == QStringLiteral("打开")
+             || act == QStringLiteral("on") || act == QStringLiteral("enable"))
+        act = QStringLiteral("enable");
+    else if (act == QStringLiteral("停用") || act == QStringLiteral("禁用") || act == QStringLiteral("关闭")
+             || act == QStringLiteral("off") || act == QStringLiteral("disable"))
+        act = QStringLiteral("disable");
+    else if (act == QStringLiteral("删除") || act == QStringLiteral("移除") || act == QStringLiteral("删")
+             || act == QStringLiteral("del") || act == QStringLiteral("remove") || act == QStringLiteral("delete"))
+        act = QStringLiteral("delete");
+
+    if (act != QStringLiteral("list") && act != QStringLiteral("get") && act != QStringLiteral("add")
+        && act != QStringLiteral("update") && act != QStringLiteral("enable")
+        && act != QStringLiteral("disable") && act != QStringLiteral("delete"))
+        return QStringLiteral("错误：未知操作「%1」，可用 list / get / add / update / enable / disable / delete")
+            .arg(action);
+
+    if (appid <= 0)
+        return QStringLiteral("错误：需要在 p2 指定机器人 appid（正整数，如 10020001）");
+
+    if (act == QStringLiteral("list")) {
+        const QString kw = key.trimmed();
+        const auto it = rulesMap.constFind(appid);
+        if (it == rulesMap.constEnd() || it.value().isEmpty())
+            return QStringLiteral("appid=%1 下没有问答规则。").arg(appid);
+        const QList<KeywordMatchRule> &rules = it.value();
+        QStringList lines;
+        for (int i = 0; i < rules.size(); ++i) {
+            const KeywordMatchRule &r = rules.at(i);
+            if (!kw.isEmpty()) {
+                bool hit = r.replyContent.contains(kw, Qt::CaseInsensitive);
+                if (!hit) for (const QString &k : r.keywords) if (k.contains(kw, Qt::CaseInsensitive)) { hit = true; break; }
+                if (!hit) for (const QString &k : r.forbiddenWords) if (k.contains(kw, Qt::CaseInsensitive)) { hit = true; break; }
+                if (!hit) continue;
+            }
+            QString line = QStringLiteral("%1. %2 类型=%3 关键词=%4 禁止词=%5 回复=%6")
+                .arg(i + 1)
+                .arg(r.enabled ? QStringLiteral("[启用]") : QStringLiteral("[停用]"))
+                .arg(kwTypeName(r.matchType))
+                .arg(r.keywords.isEmpty() ? QStringLiteral("(无)") : r.keywords.join(QStringLiteral("|||")))
+                .arg(r.forbiddenWords.isEmpty() ? QStringLiteral("(无)") : r.forbiddenWords.join(QStringLiteral("|||")))
+                .arg(kwClipOneLine(r.replyContent, 80));
+            if (r.matchType == 1)
+                line += QStringLiteral(" 参数数量=%1 参数不足回复=%2").arg(r.cans).arg(kwClipOneLine(r.err, 30));
+            lines << line;
+        }
+        if (lines.isEmpty())
+            return QStringLiteral("appid=%1 下没有匹配「%2」的问答规则。").arg(appid).arg(kw);
+        return QStringLiteral("appid=%1 共 %2 条问答规则（顺序即匹配优先级；p3 可传序号或关键词；p1=get 看完整内容）：\n%3")
+            .arg(appid).arg(lines.size()).arg(lines.join(QLatin1Char('\n')));
+    }
+
+    if (act == QStringLiteral("get")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：get 需要在 p3 指定规则序号或关键词（可先 p1=list 查看）");
+        const QList<KeywordMatchRule> rules = rulesMap.value(appid);
+        const int idx = kwIndexOfRule(rules, key);
+        if (idx < 0)
+            return QStringLiteral("错误：appid=%1 下找不到规则「%2」（共 %3 条，可先 p1=list 查看）")
+                .arg(appid).arg(key.trimmed()).arg(rules.size());
+        QJsonObject o = rules.at(idx).toJson();
+        o[QStringLiteral("appid")] = appid;
+        o[QStringLiteral("index")] = idx + 1;
+        return QStringLiteral("appid=%1 第 %2 条问答规则完整数据：\n%3").arg(appid).arg(idx + 1)
+            .arg(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Indented)));
+    }
+
+    // 字段别名（中英文都认）
+    const QStringList kKeywords = QStringList() << QStringLiteral("keywords") << QStringLiteral("keyword")
+                                                << QStringLiteral("关键词") << QStringLiteral("key");
+    const QStringList kMatchT   = QStringList() << QStringLiteral("matchType") << QStringLiteral("match_type")
+                                                << QStringLiteral("type") << QStringLiteral("匹配类型");
+    const QStringList kReply    = QStringList() << QStringLiteral("reply") << QStringLiteral("replyContent")
+                                                << QStringLiteral("content") << QStringLiteral("code")
+                                                << QStringLiteral("python") << QStringLiteral("text")
+                                                << QStringLiteral("回复内容") << QStringLiteral("回复")
+                                                << QStringLiteral("内容");
+    const QStringList kForbid   = QStringList() << QStringLiteral("forbidden") << QStringLiteral("forbiddenWords")
+                                                << QStringLiteral("forbidden_words") << QStringLiteral("禁止词")
+                                                << QStringLiteral("禁止");
+    const QStringList kEnabled  = QStringList() << QStringLiteral("enabled") << QStringLiteral("启用");
+    const QStringList kCans     = QStringList() << QStringLiteral("cans") << QStringLiteral("paramCount")
+                                                << QStringLiteral("参数数量");
+    const QStringList kErr      = QStringList() << QStringLiteral("err") << QStringLiteral("errorReply")
+                                                << QStringLiteral("参数不满足回复") << QStringLiteral("报错回复");
+
+    QJsonObject f;
+    if (act == QStringLiteral("add") || act == QStringLiteral("update")) {
+        QJsonParseError pe;
+        const QJsonDocument fd = QJsonDocument::fromJson(fieldsJson.trimmed().toUtf8(), &pe);
+        if (fieldsJson.trimmed().isEmpty() || pe.error != QJsonParseError::NoError || !fd.isObject())
+            return QStringLiteral("错误：p4 需要是 JSON 对象，例如 {\"keywords\":\"气泡测试\",\"matchType\":2,\"reply\":\"回复内容\"}");
+        f = fd.object();
+    }
+    const auto hasKey = [&f](const QStringList &ks) {
+        for (const QString &k : ks) if (f.contains(k)) return true;
+        return false;
+    };
+    const auto fieldVal = [&f](const QStringList &ks) -> QJsonValue {
+        for (const QString &k : ks) if (f.contains(k)) return f.value(k);
+        return QJsonValue();
+    };
+
+    const bool hadKey = rulesMap.contains(appid);
+    const QList<KeywordMatchRule> oldRules = rulesMap.value(appid);
+    const auto rollbackSave = [&]() {
+        if (hadKey) rulesMap[appid] = oldRules;
+        else rulesMap.remove(appid);
+    };
+    const auto commit = [&]() -> bool {
+        if (!saveAllRulesToFile()) {
+            rollbackSave();
+            return false;
+        }
+        buildMatcherForRobot(appid);
+        if (appid == g_appid) refreshTable();
+        return true;
+    };
+
+    if (act == QStringLiteral("add")) {
+        KeywordMatchRule r;
+        bool okK = false;
+        r.keywords = kwFieldList(f, kKeywords, &okK);
+        if (r.keywords.isEmpty())
+            return QStringLiteral("错误：缺少 keywords 关键词（字符串用 ||| 分隔多个，或 JSON 数组）");
+        bool okR = false;
+        r.replyContent = kwFieldStr(f, kReply, &okR);
+        if (r.replyContent.trimmed().isEmpty())
+            return QStringLiteral("错误：缺少 reply 回复内容（普通文本，或以 #python 开头的 Python 代码）");
+        r.matchType = hasKey(kMatchT) ? kwParseMatchType(fieldVal(kMatchT)) : 2;
+        if (r.matchType == 1) {
+            bool okC = false;
+            r.cans = qint16(kwFieldStr(f, kCans, &okC).toInt());
+            bool okE = false;
+            r.err = kwFieldStr(f, kErr, &okE);
+        }
+        bool okF = false;
+        r.forbiddenWords = kwFieldList(f, kForbid, &okF);
+        r.enabled = hasKey(kEnabled) ? kwParseBool(fieldVal(kEnabled), true) : true;
+        r.keywordCount = r.keywords.size();
+        r.primaryLen = r.keywords.first().length();
+        rulesMap[appid].append(r);
+        if (!commit())
+            return QStringLiteral("错误：保存 data/keyword_match_rules.json 失败，规则未添加");
+        return QStringLiteral("添加成功：appid=%1 第 %2 条 关键词=%3 类型=%4")
+            .arg(appid).arg(rulesMap[appid].size()).arg(r.keywords.join(QStringLiteral("|||")), kwTypeName(r.matchType));
+    }
+
+    if (act == QStringLiteral("update")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：update 需要在 p3 指定规则序号或关键词（可先 p1=list 查看）");
+        if (!rulesMap.contains(appid) || rulesMap.value(appid).isEmpty())
+            return QStringLiteral("appid=%1 下没有问答规则。").arg(appid);
+        QList<KeywordMatchRule> &rules = rulesMap[appid];
+        const int idx = kwIndexOfRule(rules, key);
+        if (idx < 0)
+            return QStringLiteral("错误：appid=%1 下找不到规则「%2」（可先 p1=list 查看）")
+                .arg(appid).arg(key.trimmed());
+        KeywordMatchRule &r = rules[idx];
+        if (hasKey(kKeywords)) {
+            bool okK = false;
+            const QStringList kws = kwFieldList(f, kKeywords, &okK);
+            if (kws.isEmpty()) {
+                rollbackSave();
+                return QStringLiteral("错误：keywords 关键词不能改成空");
+            }
+            r.keywords = kws;
+        }
+        if (hasKey(kReply)) {
+            bool okR = false;
+            const QString rp = kwFieldStr(f, kReply, &okR);
+            if (rp.trimmed().isEmpty()) {
+                rollbackSave();
+                return QStringLiteral("错误：reply 回复内容不能改成空");
+            }
+            r.replyContent = rp;
+        }
+        if (hasKey(kMatchT)) r.matchType = kwParseMatchType(fieldVal(kMatchT));
+        if (hasKey(kForbid)) {
+            bool okF = false;
+            r.forbiddenWords = kwFieldList(f, kForbid, &okF);
+        }
+        if (hasKey(kEnabled)) r.enabled = kwParseBool(fieldVal(kEnabled), r.enabled);
+        if (hasKey(kCans)) {
+            bool okC = false;
+            r.cans = qint16(kwFieldStr(f, kCans, &okC).toInt());
+        }
+        if (hasKey(kErr)) {
+            bool okE = false;
+            r.err = kwFieldStr(f, kErr, &okE);
+        }
+        r.keywordCount = r.keywords.size();
+        r.primaryLen = r.keywords.isEmpty() ? 0 : r.keywords.first().length();
+        if (!commit())
+            return QStringLiteral("错误：保存 data/keyword_match_rules.json 失败，规则未修改");
+        return QStringLiteral("更新成功：appid=%1 第 %2 条").arg(appid).arg(idx + 1);
+    }
+
+    if (act == QStringLiteral("enable") || act == QStringLiteral("disable")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：%1 需要在 p3 指定规则序号或关键词（可先 p1=list 查看）").arg(act);
+        if (!rulesMap.contains(appid) || rulesMap.value(appid).isEmpty())
+            return QStringLiteral("appid=%1 下没有问答规则。").arg(appid);
+        QList<KeywordMatchRule> &rules = rulesMap[appid];
+        const int idx = kwIndexOfRule(rules, key);
+        if (idx < 0)
+            return QStringLiteral("错误：appid=%1 下找不到规则「%2」（可先 p1=list 查看）")
+                .arg(appid).arg(key.trimmed());
+        const bool on = (act == QStringLiteral("enable"));
+        rules[idx].enabled = on;
+        if (!commit())
+            return QStringLiteral("错误：保存 data/keyword_match_rules.json 失败，状态未修改");
+        return QStringLiteral("%1成功：appid=%2 第 %3 条")
+            .arg(on ? QStringLiteral("启用") : QStringLiteral("停用")).arg(appid).arg(idx + 1);
+    }
+
+    // delete
+    if (key.trimmed().isEmpty())
+        return QStringLiteral("错误：delete 需要在 p3 指定规则序号或关键词（可先 p1=list 查看）");
+    if (!rulesMap.contains(appid) || rulesMap.value(appid).isEmpty())
+        return QStringLiteral("appid=%1 下没有问答规则。").arg(appid);
+    QList<KeywordMatchRule> &rules = rulesMap[appid];
+    const int idx = kwIndexOfRule(rules, key);
+    if (idx < 0)
+        return QStringLiteral("错误：appid=%1 下找不到规则「%2」（可先 p1=list 查看）")
+            .arg(appid).arg(key.trimmed());
+    rules.removeAt(idx);
+    if (!commit())
+        return QStringLiteral("错误：保存 data/keyword_match_rules.json 失败，规则未删除");
+    return QStringLiteral("删除成功：appid=%1 原第 %2 条").arg(appid).arg(idx + 1);
 }

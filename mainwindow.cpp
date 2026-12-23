@@ -78,6 +78,7 @@
 #include <QDialog>
 #include <QGuiApplication>
 #include <QApplication>     // qApp->installEventFilter / setOverrideCursor
+#include <QPalette>         // PlaceholderText（QSS 不支持 ::placeholder）
 #include <QPushButton>
 #include <QTextBrowser>     // ⚠ 不能用 QTextEdit：本 TU 里被 #define 成 PlaceholderTextEdit
 #include <QTextBlockFormat> // 标签说明正文行距
@@ -85,6 +86,63 @@
 #include <QDesktopServices> // 「标签说明」里打开 data/tags_help.md
 #include <QScreen>
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
+
+#ifdef Q_OS_WIN
+#ifndef _WINDOWS_
+#include <windows.h>
+#endif
+#include <QAbstractNativeEventFilter>
+#include <QPointer>
+// WTS API 全部动态加载：不想给工程额外加 wtsapi32.lib 依赖
+typedef BOOL (WINAPI *QcWtsRegisterFn)(HWND, DWORD);
+typedef BOOL (WINAPI *QcWtsQueryStateFn)(HANDLE, DWORD, int, LPWSTR *, LPDWORD);
+typedef VOID (WINAPI *QcWtsFreeMemoryFn)(PVOID);
+static QcWtsRegisterFn   g_qcWtsRegister   = nullptr;
+static QcWtsQueryStateFn g_qcWtsQueryState = nullptr;
+static QcWtsFreeMemoryFn g_qcWtsFreeMemory = nullptr;
+#ifndef WM_WTSSESSION_CHANGE
+#define WM_WTSSESSION_CHANGE 0x02B1
+#endif
+enum {
+    QcWtsConsoleConnect = 0x1,   // WTS_CONSOLE_CONNECT
+    QcWtsRemoteConnect  = 0x3,   // WTS_REMOTE_CONNECT（远程桌面连回已有会话）
+    QcWtsSessionUnlock  = 0x8,   // WTS_SESSION_UNLOCK
+    QcWtsInfoConnectState = 8,   // WTS_INFO_CLASS::WTSConnectState
+};
+enum {
+    QcWtsStateActive       = 0,
+    QcWtsStateDisconnected = 4,
+};
+
+// 应用级原生事件过滤器：QWidget::nativeEvent 对非控件消息不保证回调，
+// 这里直接收 Windows 消息，确保 WM_WTSSESSION_CHANGE 一定拿得到。
+class QcSessionEventFilter : public QAbstractNativeEventFilter
+{
+public:
+    explicit QcSessionEventFilter(MainWindow *owner) : m_owner(owner) {}
+    bool nativeEventFilter(const QByteArray &eventType, void *message, long *result) override
+    {
+        Q_UNUSED(result);
+        if (!m_owner || !message) return false;
+        if (eventType != "windows_generic_MSG" && eventType != "windows_dispatcher_MSG")
+            return false;
+        const MSG *msg = static_cast<const MSG *>(message);
+        // 只看本窗口的：WTS 通知是发给注册窗口的，显示变化是广播给所有顶层窗口的。
+        // 用 internalWinId() 动态取，万一 Qt 重建过 HWND 也不会漏。
+        const HWND selfHwnd = reinterpret_cast<HWND>(m_owner->internalWinId());
+        if (!selfHwnd || msg->hwnd != selfHwnd) return false;
+        if (msg->message == WM_WTSSESSION_CHANGE) {
+            m_owner->handleRemoteSessionEvent(static_cast<int>(msg->wParam), QStringLiteral("WTS通知"));
+        } else if (msg->message == WM_DISPLAYCHANGE) {
+            // 远程桌面重连 / 远程工具重连常常伴随分辨率变化
+            m_owner->handleRemoteSessionEvent(-1, QStringLiteral("显示变化"));
+        }
+        return false;
+    }
+private:
+    QPointer<MainWindow> m_owner;
+};
+#endif
 
 
 #define APP_VERSION_STR "v1.7.3.285"
@@ -626,6 +684,13 @@ MainWindow::MainWindow(QWidget *parent): QMainWindow(parent), resizing(false), e
     });
     cleanTimer->start(30000); // 每30秒检查一次
 
+#ifdef Q_OS_WIN
+    // 远程桌面重连兜底：本窗口是 WA_TranslucentBackground 分层窗口，
+    // 最小化 → 断开 RDP → 重连后 DWM 可能留下旧帧（看得见但点不动，要任务栏最小化→还原）。
+    // 这里是 WTS 通知 + 原生事件过滤器 + 轮询三路检测（不同环境能拿到的信号不一样）。
+    registerRemoteSessionWatch();
+#endif
+
 }
 
 void MainWindow::xr()
@@ -1079,6 +1144,14 @@ static void showTagHelpDialog()
 
 MainWindow::~MainWindow()
 {
+#ifdef Q_OS_WIN
+    if (m_sessionEventFilter) {
+        if (qApp) qApp->removeNativeEventFilter(m_sessionEventFilter);
+        delete m_sessionEventFilter;
+        m_sessionEventFilter = nullptr;
+    }
+#endif
+
     delete ScreenA;
     ScreenA = nullptr;
 
@@ -2085,6 +2158,153 @@ void MainWindow::changeEvent(QEvent *event)
     QMainWindow::changeEvent(event);
 }
 
+// ═════════════════ 远程桌面（RDP）重连兜底 ═════════════════
+// 窗口是 FramelessWindowHint + WA_TranslucentBackground → Windows 上是 WS_EX_LAYERED
+// 分层窗口（内容靠 UpdateLayeredWindow 提交）。最小化后断开远程桌面（会话没退出，进程继续跑），
+// 再连回来时窗口可能变成“看得见但点不动”，手动在任务栏「最小化 → 还原」一次才恢复。
+// 检测走三路（不同环境能拿到的信号不一样）：
+//   ① WTS 会话通知（WTSRegisterSessionNotification → WM_WTSSESSION_CHANGE）
+//   ② 应用级原生事件过滤器（保证 WM_WTSSESSION_CHANGE / WM_DISPLAYCHANGE 收得到）
+//   ③ 两秒一次轮询 WTSConnectState（某些 RDP/远程工具重连根本不发通知）
+void MainWindow::registerRemoteSessionWatch()
+{
+#ifdef Q_OS_WIN
+    if (!g_qcWtsRegister || !g_qcWtsQueryState) {
+        if (HMODULE wts = ::LoadLibraryW(L"wtsapi32.dll")) {
+            // 故意不 FreeLibrary：进程活着就一直用
+            g_qcWtsRegister   = reinterpret_cast<QcWtsRegisterFn>(::GetProcAddress(wts, "WTSRegisterSessionNotification"));
+            g_qcWtsQueryState = reinterpret_cast<QcWtsQueryStateFn>(::GetProcAddress(wts, "WTSQuerySessionInformationW"));
+            g_qcWtsFreeMemory = reinterpret_cast<QcWtsFreeMemoryFn>(::GetProcAddress(wts, "WTSFreeMemory"));
+        }
+    }
+    HWND h = reinterpret_cast<HWND>(winId());
+    if (!h) return;
+
+    if (!m_sessionEventFilter) {
+        m_sessionEventFilter = new QcSessionEventFilter(this);
+        qApp->installNativeEventFilter(m_sessionEventFilter);
+    }
+    if (g_qcWtsRegister) {
+        if (!g_qcWtsRegister(h, 0 /* NOTIFY_FOR_THIS_SESSION */))
+            AppendEventLog("远程会话通知注册失败（WTSRegisterSessionNotification 返回 0）", 0x888888);
+    }
+
+    // 轮询兜底：记录初始连接状态
+    QTimer *poll = new QTimer(this);
+    poll->setInterval(2000);
+    connect(poll, &QTimer::timeout, this, [this]() { pollWtsConnectState(); });
+    poll->start();
+    pollWtsConnectState();
+#endif
+}
+
+void MainWindow::handleRemoteSessionEvent(int wtsCode, const QString &src)
+{
+#ifdef Q_OS_WIN
+    bool need = false;
+    if (wtsCode == QcWtsRemoteConnect || wtsCode == QcWtsConsoleConnect) {
+        need = true;
+    } else if (wtsCode == QcWtsSessionUnlock) {
+        // 服务器策略「断开即锁定」：重连后先解锁。只认远程会话里的解锁，本地 Win+L 不打扰
+        need = (::GetSystemMetrics(SM_REMOTESESSION) != 0);
+    } else if (wtsCode < 0) {
+        // 显示变化（远程桌面/远程工具重连时常伴随分辨率切换）
+        need = true;
+    }
+    if (!need) return;
+
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // 同一波重连会连着来好几条（通知 + 显示变化 + 轮询），1.5 秒内只排一次
+    if (now - m_lastRecoverMs < 1500) return;
+    m_lastRecoverMs = now;
+
+    const QString codeStr = (wtsCode < 0) ? QStringLiteral("-") : QString::number(wtsCode);
+    AppendEventLog(QStringLiteral("检测到远程会话变化（%1 code=%2），稍后自动恢复窗口").arg(src, codeStr), 0x888888);
+    scheduleWindowRecover(600);
+#else
+    Q_UNUSED(wtsCode);
+    Q_UNUSED(src);
+#endif
+}
+
+void MainWindow::pollWtsConnectState()
+{
+#ifdef Q_OS_WIN
+    if (!g_qcWtsQueryState) return;
+    LPWSTR buf = nullptr;
+    DWORD bytes = 0;
+    if (!g_qcWtsQueryState(nullptr /* WTS_CURRENT_SERVER_HANDLE */,
+                           0xFFFFFFFFu /* WTS_CURRENT_SESSION */,
+                           QcWtsInfoConnectState, &buf, &bytes) || !buf) {
+        return;
+    }
+    const int state = *reinterpret_cast<int *>(buf);
+    if (g_qcWtsFreeMemory) g_qcWtsFreeMemory(buf);
+
+    const int prev = m_wtsConnectState;
+    m_wtsConnectState = state;
+    // WTSDisconnected(4) → 重新连回（Active/Connected）：某些环境不发 WTS_REMOTE_CONNECT，靠这里兜底
+    if (prev == QcWtsStateDisconnected && state != QcWtsStateDisconnected) {
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (now - m_lastRecoverMs >= 1500) {
+            m_lastRecoverMs = now;
+            AppendEventLog(QStringLiteral("轮询发现远程会话重连（%1 → %2），稍后自动恢复窗口").arg(prev).arg(state), 0x888888);
+            scheduleWindowRecover(800);
+        }
+    }
+#endif
+}
+
+void MainWindow::scheduleWindowRecover(int delayMs)
+{
+#ifdef Q_OS_WIN
+    if (m_recoverInFlight) return;
+    m_recoverInFlight = true;
+    // 第一次在重连后约 0.6s；隔 2.5s 再补一次（防止第一次时 DWM/Explorer 还没把桌面搭好）
+    QTimer::singleShot(delayMs, this, [this]() {
+        performWindowRecover();
+        QTimer::singleShot(2500, this, [this]() {
+            performWindowRecover();
+            m_recoverInFlight = false;
+        });
+    });
+#else
+    Q_UNUSED(delayMs);
+#endif
+}
+
+void MainWindow::performWindowRecover()
+{
+#ifdef Q_OS_WIN
+    // 隐藏（置托盘/未显示）就不管；最小化时 Qt 的 isVisible() 仍为 true
+    if (!isVisible()) return;
+    HWND h = reinterpret_cast<HWND>(winId());
+    if (!h || !::IsWindow(h)) return;
+
+    const bool wasIconic = (::IsIconic(h) != 0);
+    if (!wasIconic) {
+        // 先真的最小化，等 Explorer/DWM 处理完再还原 —— 等价于手动在任务栏做一次
+        ::ShowWindow(h, SW_MINIMIZE);
+    }
+    QTimer::singleShot(wasIconic ? 100 : 450, this, [this, wasIconic]() {
+        if (!isVisible()) return;
+        HWND wnd = reinterpret_cast<HWND>(winId());
+        if (!wnd || !::IsWindow(wnd)) return;
+        // 用 Win32 还原（不走 Qt showNormal，免得丢掉原来的最大化状态）
+        ::ShowWindow(wnd, SW_RESTORE);
+        ::BringWindowToTop(wnd);
+        ::SetForegroundWindow(wnd);
+        // 强制整窗重绘：分层窗口靠 UpdateLayeredWindow 提交，防止 DWM 还拿旧帧
+        ::RedrawWindow(wnd, nullptr, nullptr,
+                       RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME);
+        raise();
+        activateWindow();
+        AppendEventLog(QStringLiteral("远程重连窗口恢复：已执行最小化→还原（原本%1）")
+                       .arg(wasIconic ? QStringLiteral("已最小化") : QStringLiteral("可见")), 0x888888);
+    });
+#endif
+}
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     event->accept();
@@ -3026,10 +3246,8 @@ void MainWindow::applyStyleSheet()
             background: #FFFFFF;
             border: 1px solid #FFB066;
         }
-        /* 新增 placeholder 颜色 */
-        QLineEdit::placeholder, QTextEdit::placeholder, QPlainTextEdit::placeholder {
-            color: #AfAfAf;
-        }
+        /* placeholder 颜色不能用 QSS 设（Qt5 不认 ::placeholder 伪元素，写了也被忽略），
+           统一在 applyStyleSheet() 末尾用 QPalette::PlaceholderText 设置。 */
         QPushButton {
             /* 浅橙实底 + 细描边 + 深色字：比原来的「无边框 + 橙字」更清楚，
                深色主题下三色都会被替换成暗橙底 / 深灰边 / 浅字，不会糊成一片 */
@@ -3049,8 +3267,8 @@ void MainWindow::applyStyleSheet()
         }
         QScrollBar:vertical {
             background: transparent;
-            width: 8px;
-            margin: 4px 2px 4px 2px;
+            width: 14px;
+            margin: 4px 3px 4px 3px;
         }
         QScrollBar::handle:vertical {
             background: #E7D9C8;
@@ -3165,12 +3383,12 @@ void MainWindow::applyStyleSheet()
         }
         QScrollBar:horizontal {
             background: transparent;
-            height: 6px;
-            margin: 0px 2px 0px 2px;
+            height: 12px;
+            margin: 2px 4px 2px 4px;
         }
         QScrollBar::handle:horizontal {
             background: #E7D9C8;
-            border-radius: 3px;
+            border-radius: 4px;
             min-width: 40px;
         }
         QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
@@ -3210,4 +3428,11 @@ void MainWindow::applyStyleSheet()
         "  font-family: \"Segoe UI\", \"Microsoft YaHei\", sans-serif;"
         "  font-size: 12px;"
         "}"));
+
+    // 占位提示文本颜色：QSS 的 ::placeholder 在 Qt5 里无效，只能改调色板
+    {
+        QPalette pal = QApplication::palette();
+        pal.setColor(QPalette::PlaceholderText, QColor(0xAF, 0xAF, 0xAF));
+        QApplication::setPalette(pal);
+    }
 }

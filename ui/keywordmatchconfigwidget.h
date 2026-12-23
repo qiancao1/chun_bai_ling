@@ -65,6 +65,11 @@ public:
     // 给 WebUI 用：网页上改完规则文件后调用，立刻生效。
     void webuiReload() { loadAllRulesFromFile(); }
 
+    // AI 工作台 manage_qa 工具：按 appid 读/增/改/启用/停用/删关键词匹配规则。
+    // action = list/get/add/update/enable/disable/delete；key = 1 起的规则序号（或关键词）；
+    // fieldsJson = JSON 对象字符串（add/update 的字段）。可在任意线程调用（内部会转回 GUI 线程）。
+    QString aiManageRules(const QString &action, int appid, const QString &key, const QString &fieldsJson);
+
 signals:
     void needLoadRules(int robotId);
     void needRefreshTable();  // 新增：异步刷新信号
@@ -93,7 +98,7 @@ private:
     void addRowFromRuleItem(const KeywordMatchRule &rule);
     QStringList getTableAsTSV() const;
     void addRowsFromTSV(const QString &tsv);
-    void saveAllRulesToFile(const QString &filePath = "data/keyword_match_rules.json");
+    bool saveAllRulesToFile(const QString &filePath = "data/keyword_match_rules.json");
     void loadAllRulesFromFile(const QString &filePath = "data/keyword_match_rules.json");
 
     enum Column {

@@ -269,6 +269,10 @@ public:
     QString add_byAi(const QString &remark,int appid,const QString &时间,int 执行次数 ,const QString &python_code);
     QString get_aids_list(int appid,const QString &openid);
     QString remov_ds_byai(int appid,int mark);
+    // AI 工作台 manage_timer 工具：按 appid 读/增/改/启用/停用/删定时(订阅)任务。
+    // action = list/get/add/update/enable/disable/delete；key = 任务 mark 或 1 起的序号（list 时为关键字）；
+    // fieldsJson = JSON 对象字符串（add/update 的字段）。可在任意线程调用（内部会转回 GUI 线程）。
+    QString aiManageTasks(const QString &action, int appid, const QString &key, const QString &fieldsJson);
     // 把界面上「当前机器人」的任务表整个重刷一遍（删完多条之后用，避免连续 removeRow 错位）
     void refreshTaskTable();
     // 数据

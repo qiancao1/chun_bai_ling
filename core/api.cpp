@@ -1247,7 +1247,7 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
         }
         QString text =toQString(_3);
         QString msgid = toQString(_4);
-        QString is_wakeup = toQString(_5);
+        int is_wakeup = wakeupToInt(toQString(_5));
         if(logPage->wanzjson){
             logPage->onNewLogAdded(QString("appid:%1 群id:%2 消息：%3 msgid:%4").arg(appid).arg(openid,text,msgid));
         }
@@ -1293,7 +1293,7 @@ static const char* myCallbackImpl(const char* uuid, int apiId, int appid, const 
         QString openid = toQString(_2);
         QJsonObject ark = toJsonObject(_3);
         QString msgid = toQString(_4);
-        QString is_wakeup = toQString(_5);
+        int is_wakeup = wakeupToInt(toQString(_5));
 
         MessageLogContext ctx;
         ctx.recallSec = qBound(0, toInt(_8), QQBotClient::kRecallMaxSec);
@@ -5398,7 +5398,7 @@ struct QQBotClient::MediaSendChain {
     int                  type = 0;
     QString              openid, pname, msgid;
     qint64               now_us = 0;
-    QString              is_wakeup;
+    int                  is_wakeup = 0;
     bool mode = false, noref = false;
     int                  sendType = 0;
     MessageLogContext    ctx;
@@ -5817,7 +5817,7 @@ void QQBotClient::mediaRemoteAudioFallback(std::shared_ptr<MediaSendChain> st, s
 //   没有媒体标签 → 直接同步回调（零线程零等待，绝大多数发送走这条）
 //   有媒体标签 → 交给媒体线程上的异步链（调用方线程立刻返回）
 void QQBotClient::sendOneMediaAsync(int type, const QString &openid, const QString &pname, QString text,
-                                    qint64 now_us, const QString &msgid, const QString &is_wakeup, bool mode,
+                                    qint64 now_us, const QString &msgid, int is_wakeup, bool mode,
                                     int sendType, bool noref, const MessageLogContext &ctx,
                                     std::function<void(const QString &, const QString &)> onDone)
 {
@@ -5876,7 +5876,7 @@ void QQBotClient::sendOneMediaAsync(int type, const QString &openid, const QStri
 }
 
 QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString &pname,QString &text,qint64 now_us,
-                                  const QString &msgid,const QString &is_wakeup,bool mode,int 发送类型,bool noref,const MessageLogContext &ctx)
+                                  const QString &msgid,int is_wakeup,bool mode,int 发送类型,bool noref,const MessageLogContext &ctx)
 {
     // 匹配短标签或全名标签：f/file, a/audio, v/video, flie(笔误)
     static QRegularExpression re(R"(\[(f(?:ile)?|a(?:udio)?|v(?:ideo)?|flie)\s*,\s*([^\]]+)\])",
@@ -6183,7 +6183,7 @@ QString QQBotClient::sendOneMedia(int type, const QString &openid,const QString 
 
 
 
-void QQBotClient::initjgt(int type,QJsonObject &json,const QJsonArray &prompt_keyboard,const QString &message_reference, const QString &msgid, const QString &is_wakeup,int logindex,int index)
+void QQBotClient::initjgt(int type,QJsonObject &json,const QJsonArray &prompt_keyboard,const QString &message_reference, const QString &msgid, int is_wakeup,int logindex,int index)
 {
     if (!message_reference.isEmpty()) {
         QJsonObject refObj;
@@ -6196,7 +6196,7 @@ void QQBotClient::initjgt(int type,QJsonObject &json,const QJsonArray &prompt_ke
 
     }
 
-    if(is_wakeup=="true") //至于为什么是 文本 因为这个变量可能传用户id 为什么传用户id 只能说 为未来设计的
+    if(is_wakeup == 1) // 0=false/空，1=true，2=非 true/false 的其他值（如 32 位目标用户 openid，见 send_messages_markdown 的 reward）
         json["is_wakeup"] = true;
     else if (msgid.startsWith("ROBOT")|| !msgid.contains(":"))
         json["msg_id"] = msgid;
@@ -6635,7 +6635,7 @@ static bool stripSendPrefix(QString &text, bool &mode, int &sendType)
 }
 
 QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString &pname, QString &text,
-                              const QString &msgid,const QString &is_wakeup,bool mode,int sendType,bool noref,Callback cb,int recallSec)
+                              const QString &msgid,int is_wakeup,bool mode,int sendType,bool noref,Callback cb,int recallSec)
 {
     CosPutPendingGuard _cosPutPoolGuard;   // 发送完成后（含异常路径）把本次用过的 put 链接立即回池
     if(type==18) type =0;
@@ -6715,7 +6715,7 @@ QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString
 // 这里只负责在关键节点 mark() / addMedia() / addSend()，再把账本交给 addmsglog。
 
 QString QQBotClient::send_messages(int type, const QString &openid,const QString &pname, QString &text,
-                                    const QString &msgid,const QString &is_wakeup,bool mode,int sendType,bool noref,int recallSec)
+                                    const QString &msgid,int is_wakeup,bool mode,int sendType,bool noref,int recallSec)
 {
     CosPutPendingGuard _cosPutPoolGuard;   // 发送完成后（含异常路径）把本次用过的 put 链接立即回池
     auto st = std::make_shared<MsgTimeStat>();   // 耗时统计账本（开关关掉时全程空转）
@@ -6883,7 +6883,7 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
 // ⚠ 回调契约：**每条路径都必须把 ctx.cb 触发恰好一次** —— send_messages* 是唯一会触发它的地方，
 //   所以凡是不派发 send_messages* 就返回的路径（纯媒体 / noref / 模板不支持），都在下面手工补一次。
 QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, const QString &pname, QString text,
-                                          const QString &msgid, const QString &is_wakeup, bool mode, int sendType,
+                                          const QString &msgid, int is_wakeup, bool mode, int sendType,
                                           bool noref, Callback cb, bool preParsed,
                                           const QString &mbIn, const QJsonArray &promptKbIn,
                                           const QJsonValue &kbIn, int recallSec)
@@ -7135,7 +7135,7 @@ QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, cons
 }
 // ── 两个公开入口：都只是「预处理差异」的描述，派发逻辑全在 sendMessagesAsyncCore ──
 QString QQBotClient::send_messagesAsync(int type, const QString &openid,const QString &pname, QString &text,
-                                   const QString &msgid,const QString &is_wakeup,bool mode,int sendType,bool noref,Callback cb,int recallSec)
+                                   const QString &msgid,int is_wakeup,bool mode,int sendType,bool noref,Callback cb,int recallSec)
 {
 
     return sendMessagesAsyncCore(type, openid, pname, text, msgid, is_wakeup, mode, sendType, noref, cb,
@@ -7143,7 +7143,7 @@ QString QQBotClient::send_messagesAsync(int type, const QString &openid,const QS
 }
 
 QString QQBotClient::send_messagesAsync2(int type, const QString &openid, const QString &pname, QString &text,
-                                         const QString &msgid, const QString &is_wakeup, bool mode, int sendType, bool noref, const QString &mb2,
+                                         const QString &msgid, int is_wakeup, bool mode, int sendType, bool noref, const QString &mb2,
                                          const QJsonArray &prompt_keyboard, const QJsonValue  &keyboard, Callback cb, int recallSec)
 {
     // 与 send_messagesAsync 共用 sendMessagesAsyncCore，差别只在预处理：

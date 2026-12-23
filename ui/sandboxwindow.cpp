@@ -494,7 +494,7 @@ void SandboxWindow::applyStyleSheet()
         QPushButton:pressed { background: #FFD7A8; }
         QLineEdit { background: #F9F9F9; border: 1px solid #F2E8DE; border-radius: 10px; padding: 8px 14px; }
         QLineEdit:focus { border: 1px solid #FFB066; background: #FFFFFF; }
-        QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 2px; }
+        QScrollBar:vertical { background: transparent; width: 14px; margin: 4px 3px; }
         QScrollBar::handle:vertical { background: #E7D9C8; border-radius: 4px; min-height: 40px; }
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
     )"));

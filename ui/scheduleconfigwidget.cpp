@@ -908,7 +908,7 @@ void processAppidTasks(int appid) {
                 const int delMark = t.mark;
                 const uint8_t delType = static_cast<uint8_t>(type);
                 const QString delGid = openid;
-                client->send_messagesAsync(type, openid, text, data, msgid, "false", false, 0, false,
+                client->send_messagesAsync(type, openid, text, data, msgid, 0, false, 0, false,
                     [delAppid, delMark, delType, delGid](const QString &resp, auto){
                         if (scheduleSendState(resp) != 2) return;              // 成功 / 结果不明 → 不动
                         if (resp.contains(QStringLiteral("频率"))) return;     // 限频不是群的问题
@@ -947,7 +947,7 @@ void cleanupAppidTasks(int appid) {
                 }
             }
             if (ok) {
-                dsdb->remove(QString("t_%1_%2").arg(appid).arg(it2->mark));
+                dsdb->remove(QString("task_%1_%2").arg(appid).arg(it2->mark));
                 it2 = list.erase(it2);
                 continue;
             }
@@ -962,7 +962,7 @@ void cleanupAppidTasks(int appid) {
             continue;
         }
         if (s.zdsc) {
-            dsdb->remove(QString("t_%1_%2").arg(appid).arg(it2->mark));
+            dsdb->remove(QString("task_%1_%2").arg(appid).arg(it2->mark));
             it2 = list.erase(it2);
         } else {
             s.enabled = false;
@@ -1166,6 +1166,466 @@ QString ScheduleConfigWidget::remov_ds_byai(int appid, int mark)
     }
 
     return "删除定时成功";
+}
+
+// ──────────────────────────────────────────────────────────────────────────
+// AI 工作台 manage_timer 工具：按 appid 管理定时/订阅任务
+// 语义键兼容中英文，fields 是 JSON 对象字符串（add 全量、update 只填要改的字段）
+// ──────────────────────────────────────────────────────────────────────────
+static QString schedFieldsStr(const QJsonObject &f, const QStringList &keys)
+{
+    for (const QString &k : keys) {
+        if (!f.contains(k)) continue;
+        const QJsonValue v = f.value(k);
+        if (v.isNull() || v.isUndefined()) return QString();
+        if (v.isBool()) return v.toBool() ? QStringLiteral("1") : QStringLiteral("0");
+        if (v.isArray()) {
+            QStringList parts;
+            for (const QJsonValue &it : v.toArray()) {
+                const QString s = it.toVariant().toString().trimmed();
+                if (!s.isEmpty()) parts << s;
+            }
+            return parts.join(QStringLiteral("|||"));
+        }
+        return v.toVariant().toString();
+    }
+    return QString();
+}
+
+static int schedParseCount(const QJsonValue &v, int def)
+{
+    if (v.isDouble()) return v.toInt();
+    const QString s = v.toVariant().toString().trimmed();
+    if (s.isEmpty()) return def;
+    if (s.contains(QStringLiteral("无限")) || s.contains(QStringLiteral("永久"))
+        || s.compare(QStringLiteral("infinite"), Qt::CaseInsensitive) == 0)
+        return -1;
+    bool ok = false;
+    const int n = s.toInt(&ok);
+    return ok ? n : def;
+}
+
+static int schedParseExecType(const QJsonValue &v)
+{
+    if (v.isDouble()) return v.toInt() == 1 ? 1 : 0;
+    const QString s = v.toVariant().toString().trimmed();
+    if (s == QLatin1String("1")) return 1;
+    if (s == QLatin1String("0")) return 0;
+    if (s.contains(QStringLiteral("每个群")) || s.contains(QStringLiteral("每群"))
+        || s.contains(QStringLiteral("群")))
+        return 0;
+    if (s.contains(QStringLiteral("只执行")) || s.contains(QStringLiteral("只一次"))
+        || s.contains(QStringLiteral("一次性")) || s.contains(QStringLiteral("once"), Qt::CaseInsensitive)
+        || s.contains(QStringLiteral("single"), Qt::CaseInsensitive))
+        return 1;
+    return 0;
+}
+
+static int schedParseRole(const QJsonValue &v)
+{
+    if (v.isDouble()) {
+        const int r = v.toInt();
+        return (r >= 0 && r <= 2) ? r : 2;
+    }
+    const QString s = v.toVariant().toString().trimmed();
+    if (s == QLatin1String("0")) return 0;
+    if (s == QLatin1String("1")) return 1;
+    if (s == QLatin1String("2")) return 2;
+    if (s.contains(QStringLiteral("开发")) || s.compare(QStringLiteral("dev"), Qt::CaseInsensitive) == 0
+        || s.compare(QStringLiteral("developer"), Qt::CaseInsensitive) == 0)
+        return 0;
+    if (s.contains(QStringLiteral("管理")) || s.compare(QStringLiteral("admin"), Qt::CaseInsensitive) == 0)
+        return 1;
+    return 2;
+}
+
+static bool schedParseBool(const QJsonValue &v, bool def)
+{
+    if (v.isBool()) return v.toBool();
+    if (v.isDouble()) return v.toInt() != 0;
+    const QString s = v.toVariant().toString().trimmed().toLower();
+    if (s.isEmpty()) return def;
+    if (s == QLatin1String("0") || s == QLatin1String("false") || s == QLatin1String("off")
+        || s == QLatin1String("no") || s.contains(QStringLiteral("停用")) || s.contains(QStringLiteral("禁用"))
+        || s.contains(QStringLiteral("关闭")) || s == QStringLiteral("否"))
+        return false;
+    if (s == QLatin1String("1") || s == QLatin1String("true") || s == QLatin1String("on")
+        || s == QLatin1String("yes") || s.contains(QStringLiteral("启用")) || s.contains(QStringLiteral("开启"))
+        || s == QStringLiteral("是"))
+        return true;
+    return def;
+}
+
+// 任务定位：先按 mark 精确匹配，再按 1 起的列表序号（#1 / 1 都认）
+static int schedIndexOfTask(const QList<ScheduleTask> &tasks, const QString &key)
+{
+    QString k = key.trimmed();
+    if (k.startsWith(QLatin1Char('#'))) k = k.mid(1).trimmed();
+    if (k.startsWith(QStringLiteral("mark="), Qt::CaseInsensitive)) k = k.mid(5).trimmed();
+    if (k.isEmpty()) return -1;
+    bool ok = false;
+    const qlonglong num = k.toLongLong(&ok);
+    if (!ok) return -1;
+    for (int i = 0; i < tasks.size(); ++i) {
+        if (tasks.at(i).mark == num) return i;
+    }
+    if (num >= 1 && num <= tasks.size()) return int(num - 1);
+    return -1;
+}
+
+static QString schedClipOneLine(const QString &s, int maxLen)
+{
+    QString t = s;
+    t.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+    t = t.simplified();
+    return t.size() > maxLen ? t.left(maxLen) + QStringLiteral("…") : t;
+}
+
+static int schedGenMark(const QList<ScheduleTask> &tasks)
+{
+    QSet<int> used;
+    for (const ScheduleTask &t : tasks) used.insert(t.mark);
+    for (int i = 0; i < 100; ++i) {
+        const quint64 now = quint64(QDateTime::currentMSecsSinceEpoch());
+        const quint64 cand = (now & 0x7FFFFFFFULL) + quint64(rand() % 10000);
+        if (cand > 0 && cand <= 0x7FFFFFFFULL && !used.contains(int(cand)))
+            return int(cand);
+        QThread::msleep(1);
+    }
+    const quint64 base = quint64(QDateTime::currentMSecsSinceEpoch());
+    for (int offset = 0; offset < 1000; ++offset) {
+        const quint64 cand = (base + quint64(offset)) & 0x7FFFFFFFULL;
+        if (cand > 0 && !used.contains(int(cand))) return int(cand);
+    }
+    return 0;
+}
+
+QString ScheduleConfigWidget::aiManageTasks(const QString &action, int appid, const QString &key, const QString &fieldsJson)
+{
+    // 工具可能在 AI 工作线程里调用：转到本控件所在（GUI）线程执行，动表格/UI 才安全
+    if (QThread::currentThread() != this->thread()) {
+        QString ret;
+        QMetaObject::invokeMethod(this, [&]() {
+            ret = aiManageTasks(action, appid, key, fieldsJson);
+        }, Qt::BlockingQueuedConnection);
+        return ret;
+    }
+
+    QString act = action.trimmed().toLower();
+    if (act.isEmpty()) act = QStringLiteral("list");
+    if (act == QStringLiteral("列出") || act == QStringLiteral("列表") || act == QStringLiteral("查看")
+        || act == QStringLiteral("读取") || act == QStringLiteral("read") || act == QStringLiteral("ls")
+        || act == QStringLiteral("show"))
+        act = QStringLiteral("list");
+    else if (act == QStringLiteral("详情") || act == QStringLiteral("查看详情") || act == QStringLiteral("查"))
+        act = QStringLiteral("get");
+    else if (act == QStringLiteral("添加") || act == QStringLiteral("新增") || act == QStringLiteral("新建")
+             || act == QStringLiteral("create") || act == QStringLiteral("new"))
+        act = QStringLiteral("add");
+    else if (act == QStringLiteral("修改") || act == QStringLiteral("更新") || act == QStringLiteral("编辑")
+             || act == QStringLiteral("edit") || act == QStringLiteral("modify") || act == QStringLiteral("set")
+             || act == QStringLiteral("update"))
+        act = QStringLiteral("update");
+    else if (act == QStringLiteral("启用") || act == QStringLiteral("开启") || act == QStringLiteral("打开")
+             || act == QStringLiteral("on") || act == QStringLiteral("enable"))
+        act = QStringLiteral("enable");
+    else if (act == QStringLiteral("停用") || act == QStringLiteral("禁用") || act == QStringLiteral("关闭")
+             || act == QStringLiteral("off") || act == QStringLiteral("disable"))
+        act = QStringLiteral("disable");
+    else if (act == QStringLiteral("删除") || act == QStringLiteral("移除") || act == QStringLiteral("删")
+             || act == QStringLiteral("del") || act == QStringLiteral("remove") || act == QStringLiteral("delete"))
+        act = QStringLiteral("delete");
+
+    if (act != QStringLiteral("list") && act != QStringLiteral("get") && act != QStringLiteral("add")
+        && act != QStringLiteral("update") && act != QStringLiteral("enable")
+        && act != QStringLiteral("disable") && act != QStringLiteral("delete"))
+        return QStringLiteral("错误：未知操作「%1」，可用 list / get / add / update / enable / disable / delete")
+            .arg(action);
+
+    if (appid <= 0)
+        return QStringLiteral("错误：需要在 p2 指定机器人 appid（正整数，如 10020001）");
+
+    if (act == QStringLiteral("list")) {
+        const QString kw = key.trimmed();
+        QStringList lines;
+        {
+            QMutexLocker locker(&scheduleMutex);
+            const QList<ScheduleTask> tasks = tasksMap.value(appid);
+            if (tasks.isEmpty()) {
+                return QStringLiteral("appid=%1 下没有定时/订阅任务。").arg(appid);
+            }
+            for (int i = 0; i < tasks.size(); ++i) {
+                const ScheduleTask &t = tasks.at(i);
+                if (!kw.isEmpty() && !t.remark.contains(kw, Qt::CaseInsensitive)
+                    && !t.replyContent.contains(kw, Qt::CaseInsensitive)
+                    && !QString::number(t.mark).contains(kw))
+                    continue;
+                QString line = QStringLiteral("%1. mark=%2 %3 备注「%4」 时间=%5 执行=%6/%7 类型=%8 触发=%9")
+                    .arg(i + 1)
+                    .arg(t.mark)
+                    .arg(t.enabled ? QStringLiteral("[启用]") : QStringLiteral("[停用]"))
+                    .arg(t.remark.isEmpty() ? QStringLiteral("(无)") : t.remark)
+                    .arg(t.TimetoString().isEmpty() ? QStringLiteral("(空)") : t.TimetoString())
+                    .arg(t.jis)
+                    .arg(t.executeCount < 0 ? QStringLiteral("无限") : QString::number(t.executeCount))
+                    .arg(t.executeType == 0 ? QStringLiteral("每个群执行一次") : QStringLiteral("只执行一次"))
+                    .arg(t.role == 0 ? QStringLiteral("开发者")
+                                     : (t.role == 1 ? QStringLiteral("管理员") : QStringLiteral("所有人")));
+                if (!t.addSubscribeCmd.isEmpty()) line += QStringLiteral(" 添加指令=%1").arg(t.addSubscribeCmd);
+                if (!t.cancelSubscribeCmd.isEmpty()) line += QStringLiteral(" 取消指令=%1").arg(t.cancelSubscribeCmd);
+                line += QStringLiteral(" 内容=%1").arg(schedClipOneLine(t.replyContent, 80));
+                lines << line;
+            }
+        }
+        if (lines.isEmpty())
+            return QStringLiteral("appid=%1 下没有匹配「%2」的定时任务。").arg(appid).arg(kw);
+        return QStringLiteral("appid=%1 共 %2 条定时/订阅任务（p3 可传序号或 mark；p1=get 看完整内容）：\n%3")
+            .arg(appid).arg(lines.size()).arg(lines.join(QLatin1Char('\n')));
+    }
+
+    if (act == QStringLiteral("get")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：get 需要在 p3 指定任务 mark 或列表序号（可先 p1=list 查看）");
+        QJsonObject o;
+        int idx = -1;
+        {
+            QMutexLocker locker(&scheduleMutex);
+            const QList<ScheduleTask> tasks = tasksMap.value(appid);
+            idx = schedIndexOfTask(tasks, key);
+            if (idx < 0)
+                return QStringLiteral("错误：appid=%1 下找不到任务「%2」（共 %3 条，可先 p1=list 查看）")
+                    .arg(appid).arg(key.trimmed()).arg(tasks.size());
+            o = tasks.at(idx).toJson();
+        }
+        o[QStringLiteral("appid")] = appid;
+        o[QStringLiteral("index")] = idx + 1;
+        return QStringLiteral("appid=%1 第 %2 条任务完整数据：\n%3").arg(appid).arg(idx + 1)
+            .arg(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Indented)));
+    }
+
+    if (!dsdb)
+        return QStringLiteral("错误：数据库还没就绪，无法保存定时任务");
+
+    // 字段别名（中英文都认）
+    const QStringList kRemark  = QStringList() << QStringLiteral("remark") << QStringLiteral("name")
+                                               << QStringLiteral("title") << QStringLiteral("备注");
+    const QStringList kTime    = QStringList() << QStringLiteral("time") << QStringLiteral("scheduleTime")
+                                               << QStringLiteral("timeRule") << QStringLiteral("rule")
+                                               << QStringLiteral("定时时间") << QStringLiteral("时间");
+    const QStringList kReply   = QStringList() << QStringLiteral("reply") << QStringLiteral("replyContent")
+                                               << QStringLiteral("content") << QStringLiteral("code")
+                                               << QStringLiteral("python") << QStringLiteral("text")
+                                               << QStringLiteral("回复内容") << QStringLiteral("内容");
+    const QStringList kCnt     = QStringList() << QStringLiteral("executeCount") << QStringLiteral("count")
+                                               << QStringLiteral("执行次数") << QStringLiteral("次数");
+    const QStringList kExecT   = QStringList() << QStringLiteral("executeType") << QStringLiteral("execType")
+                                               << QStringLiteral("执行类型");
+    const QStringList kRole    = QStringList() << QStringLiteral("role") << QStringLiteral("trigger")
+                                               << QStringLiteral("触发类型") << QStringLiteral("权限");
+    const QStringList kEnabled = QStringList() << QStringLiteral("enabled") << QStringLiteral("启用");
+    const QStringList kAddCmd  = QStringList() << QStringLiteral("addCmd") << QStringLiteral("addSubscribeCmd")
+                                               << QStringLiteral("add_cmd") << QStringLiteral("text0")
+                                               << QStringLiteral("添加订阅指令");
+    const QStringList kCanCmd  = QStringList() << QStringLiteral("cancelCmd") << QStringLiteral("cancelSubscribeCmd")
+                                               << QStringLiteral("cancel_cmd") << QStringLiteral("text1")
+                                               << QStringLiteral("取消订阅指令");
+    const QStringList kAddRep  = QStringList() << QStringLiteral("addReply") << QStringLiteral("addSubscribe_text")
+                                               << QStringLiteral("add_reply") << QStringLiteral("text2")
+                                               << QStringLiteral("添加订阅回复");
+    const QStringList kCanRep  = QStringList() << QStringLiteral("cancelReply") << QStringLiteral("cancelSubscribe_text")
+                                               << QStringLiteral("cancel_reply") << QStringLiteral("text3")
+                                               << QStringLiteral("取消订阅回复");
+
+    QJsonObject f;
+    if (act == QStringLiteral("add") || act == QStringLiteral("update")) {
+        QJsonParseError pe;
+        const QJsonDocument fd = QJsonDocument::fromJson(fieldsJson.trimmed().toUtf8(), &pe);
+        if (fieldsJson.trimmed().isEmpty() || pe.error != QJsonParseError::NoError || !fd.isObject())
+            return QStringLiteral("错误：p4 需要是 JSON 对象，例如 {\"remark\":\"测试\",\"time\":\"8,10\",\"reply\":\"内容\"}");
+        f = fd.object();
+    }
+    const auto hasField = [&f](const QStringList &ks) {
+        for (const QString &k : ks) if (f.contains(k)) return true;
+        return false;
+    };
+    const auto fieldVal = [&f](const QStringList &ks) -> QJsonValue {
+        for (const QString &k : ks) if (f.contains(k)) return f.value(k);
+        return QJsonValue();
+    };
+
+    if (act == QStringLiteral("add")) {
+        ScheduleTask t;
+        t.enabled = true;
+        t.remark = schedFieldsStr(f, kRemark).trimmed();
+        if (t.remark.isEmpty()) t.remark = QStringLiteral("定时任务");
+        const QString timeStr = schedFieldsStr(f, kTime).trimmed();
+        if (timeStr.isEmpty())
+            return QStringLiteral("错误：缺少 time 定时时间（如 \"8,10\"=每天8:10；多条用 | 分隔；格式 年,月,日,时,分，-3=每隔3小时）");
+        t.StringToTime(timeStr);
+        if (t.scheduleTime.isEmpty())
+            return QStringLiteral("错误：定时时间解析失败：%1（格式 年,月,日,时,分，可省略高位，如 \"8,10\"；多条用 | 分隔）")
+                .arg(timeStr);
+        t.replyContent = schedFieldsStr(f, kReply);
+        if (t.replyContent.trimmed().isEmpty())
+            return QStringLiteral("错误：缺少 reply 回复内容（普通文本，或以 #python 开头的 Python 代码）");
+        t.executeCount = hasField(kCnt) ? schedParseCount(fieldVal(kCnt), -1) : -1;
+        if (t.executeCount < 0) t.executeCount = -1;
+        else if (t.executeCount == 0) t.executeCount = 1;
+        t.executeType = hasField(kExecT) ? schedParseExecType(fieldVal(kExecT)) : 0;
+        t.role = hasField(kRole) ? schedParseRole(fieldVal(kRole)) : 2;
+        if (hasField(kEnabled)) t.enabled = schedParseBool(fieldVal(kEnabled), true);
+        t.addSubscribeCmd = schedFieldsStr(f, kAddCmd);
+        t.cancelSubscribeCmd = schedFieldsStr(f, kCanCmd);
+        t.addSubscribe_text = schedFieldsStr(f, kAddRep);
+        t.cancelSubscribe_text = schedFieldsStr(f, kCanRep);
+        // 配了订阅指令但没写回复脚本时，给一份能用的默认脚本（和界面「添加」的模板一致），否则订阅成功没回执
+        if (!t.addSubscribeCmd.isEmpty() && t.addSubscribe_text.trimmed().isEmpty())
+            t.addSubscribe_text = QStringLiteral("__result__=\"添加订阅成功 在特定时间将会推送 订阅内容 记得打开主动功能\"\n"
+                                                 "__ok__=\"1\"\n"
+                                                 "#__data__=\"要添加到数据库内容\" #使用|||分割添加多个\n");
+        if (!t.cancelSubscribeCmd.isEmpty() && t.cancelSubscribe_text.trimmed().isEmpty())
+            t.cancelSubscribe_text = QStringLiteral("__result__=\"取消订阅成功\"\n"
+                                                    "__ok__=\"1\"\n"
+                                                    "#__data__=\"要从数据库删除的内容\" #使用|||分割删除多个\n"
+                                                    "#__ok__ 为1时 __data__=\"\" 返回空将清空所有数据\n");
+
+        int mark = 0;
+        {
+            QMutexLocker locker(&scheduleMutex);
+            QList<ScheduleTask> &tasks = tasksMap[appid];
+            mark = schedGenMark(tasks);
+            if (mark <= 0)
+                return QStringLiteral("错误：生成唯一 mark 失败，请重试");
+            t.mark = mark;
+            t.zdsc = true;   // 和插件 add_byAi 一致：到期/次数用完自动清理
+            tasks.append(t);
+            const QString dbKey = QStringLiteral("task_%1_%2").arg(appid).arg(mark);
+            const QByteArray jsonData = QJsonDocument(t.toJson()).toJson(QJsonDocument::Indented);
+            if (!dsdb->put(dbKey, jsonData)) {
+                tasks.removeLast();
+                return QStringLiteral("错误：写入数据库失败，任务未添加");
+            }
+        }
+        if (appid == g_appid) loadTasksForRobot(appid);
+        return QStringLiteral("添加成功：appid=%1 mark=%2 备注「%3」 时间=%4 执行=%5")
+            .arg(appid).arg(mark).arg(t.remark, t.TimetoString())
+            .arg(t.executeCount < 0 ? QStringLiteral("无限") : QString::number(t.executeCount));
+    }
+
+    if (act == QStringLiteral("update")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：update 需要在 p3 指定任务 mark 或列表序号（可先 p1=list 查看）");
+        int idx = -1;
+        int mark = 0;
+        {
+            QMutexLocker locker(&scheduleMutex);
+            QList<ScheduleTask> &tasks = tasksMap[appid];
+            idx = schedIndexOfTask(tasks, key);
+            if (idx < 0)
+                return QStringLiteral("错误：appid=%1 下找不到任务「%2」（可先 p1=list 查看）")
+                    .arg(appid).arg(key.trimmed());
+            ScheduleTask &t = tasks[idx];
+            const ScheduleTask old = t;
+            if (hasField(kRemark)) {
+                const QString r = schedFieldsStr(f, kRemark).trimmed();
+                if (!r.isEmpty()) t.remark = r;
+            }
+            if (hasField(kTime)) {
+                const QString ts = schedFieldsStr(f, kTime).trimmed();
+                if (!ts.isEmpty()) {
+                    ScheduleTask probe;
+                    probe.StringToTime(ts);
+                    if (probe.scheduleTime.isEmpty()) {
+                        t = old;
+                        return QStringLiteral("错误：定时时间解析失败：%1（格式 年,月,日,时,分，可省略高位，如 \"8,10\"；多条用 | 分隔）")
+                            .arg(ts);
+                    }
+                    t.scheduleTime = probe.scheduleTime;
+                }
+            }
+            if (hasField(kReply)) {
+                const QString rp = schedFieldsStr(f, kReply);
+                if (rp.trimmed().isEmpty()) {
+                    t = old;
+                    return QStringLiteral("错误：reply 回复内容不能改成空");
+                }
+                t.replyContent = rp;
+            }
+            if (hasField(kCnt)) {
+                t.executeCount = schedParseCount(fieldVal(kCnt), t.executeCount);
+                if (t.executeCount < 0) t.executeCount = -1;
+                else if (t.executeCount == 0) t.executeCount = 1;
+            }
+            if (hasField(kExecT)) t.executeType = schedParseExecType(fieldVal(kExecT));
+            if (hasField(kRole)) t.role = schedParseRole(fieldVal(kRole));
+            if (hasField(kEnabled)) t.enabled = schedParseBool(fieldVal(kEnabled), t.enabled);
+            if (hasField(kAddCmd)) t.addSubscribeCmd = schedFieldsStr(f, kAddCmd);
+            if (hasField(kCanCmd)) t.cancelSubscribeCmd = schedFieldsStr(f, kCanCmd);
+            if (hasField(kAddRep)) t.addSubscribe_text = schedFieldsStr(f, kAddRep);
+            if (hasField(kCanRep)) t.cancelSubscribe_text = schedFieldsStr(f, kCanRep);
+            mark = t.mark;
+            const QString dbKey = QStringLiteral("task_%1_%2").arg(appid).arg(mark);
+            const QByteArray jsonData = QJsonDocument(t.toJson()).toJson(QJsonDocument::Indented);
+            if (!dsdb->put(dbKey, jsonData)) {
+                t = old;
+                return QStringLiteral("错误：写入数据库失败，任务未修改");
+            }
+        }
+        if (appid == g_appid) loadTasksForRobot(appid);
+        return QStringLiteral("更新成功：appid=%1 mark=%2（第 %3 条）").arg(appid).arg(mark).arg(idx + 1);
+    }
+
+    if (act == QStringLiteral("enable") || act == QStringLiteral("disable")) {
+        if (key.trimmed().isEmpty())
+            return QStringLiteral("错误：%1 需要在 p3 指定任务 mark 或列表序号（可先 p1=list 查看）").arg(act);
+        const bool on = (act == QStringLiteral("enable"));
+        int idx = -1;
+        int mark = 0;
+        {
+            QMutexLocker locker(&scheduleMutex);
+            QList<ScheduleTask> &tasks = tasksMap[appid];
+            idx = schedIndexOfTask(tasks, key);
+            if (idx < 0)
+                return QStringLiteral("错误：appid=%1 下找不到任务「%2」（可先 p1=list 查看）")
+                    .arg(appid).arg(key.trimmed());
+            ScheduleTask &t = tasks[idx];
+            const bool oldEnabled = t.enabled;
+            t.enabled = on;
+            mark = t.mark;
+            const QString dbKey = QStringLiteral("task_%1_%2").arg(appid).arg(mark);
+            const QByteArray jsonData = QJsonDocument(t.toJson()).toJson(QJsonDocument::Indented);
+            if (!dsdb->put(dbKey, jsonData)) {
+                t.enabled = oldEnabled;
+                return QStringLiteral("错误：写入数据库失败，状态未修改");
+            }
+        }
+        if (appid == g_appid) loadTasksForRobot(appid);
+        return QStringLiteral("%1成功：appid=%2 mark=%3（第 %4 条）")
+            .arg(on ? QStringLiteral("启用") : QStringLiteral("停用")).arg(appid).arg(mark).arg(idx + 1);
+    }
+
+    // delete
+    if (key.trimmed().isEmpty())
+        return QStringLiteral("错误：delete 需要在 p3 指定任务 mark 或列表序号（可先 p1=list 查看）");
+    int idx = -1;
+    int mark = 0;
+    {
+        QMutexLocker locker(&scheduleMutex);
+        QList<ScheduleTask> &tasks = tasksMap[appid];
+        idx = schedIndexOfTask(tasks, key);
+        if (idx < 0)
+            return QStringLiteral("错误：appid=%1 下找不到任务「%2」（可先 p1=list 查看）")
+                .arg(appid).arg(key.trimmed());
+        mark = tasks.at(idx).mark;
+        const QString dbKey = QStringLiteral("task_%1_%2").arg(appid).arg(mark);
+        if (!dsdb->remove(dbKey))
+            return QStringLiteral("错误：数据库删除失败，任务未删除");
+        tasks.removeAt(idx);
+        if (BotDB *db = g_botdb.value(appid, nullptr))
+            db->clearSubscriptionsByMark(QStringLiteral("t_%1_%2").arg(appid).arg(mark));
+    }
+    if (appid == g_appid) loadTasksForRobot(appid);
+    return QStringLiteral("删除成功：appid=%1 mark=%2（原第 %3 条）").arg(appid).arg(mark).arg(idx + 1);
 }
 
 QString python_code2(const QString &py_code,const MessageEvent &msg,QString &data,bool &ok)

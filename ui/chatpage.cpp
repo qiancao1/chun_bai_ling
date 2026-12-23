@@ -3131,7 +3131,7 @@ void ChatPage::onSendmsg(QString &text)
     chatPage->inputEdit->setText("正在发送...请勿输入内容会被清空");
 
 
-    QString resp = client->send_msgAsync(msgType,currentContactId,"[聊天室]", text, m_msgid,"false",true ,聊天发送模式,false,[this,client,msgType,text](const QString &resp,auto){
+    QString resp = client->send_msgAsync(msgType,currentContactId,"[聊天室]", text, m_msgid,0,true ,聊天发送模式,false,[this,client,msgType,text](const QString &resp,auto){
         if(resp.contains("\"id\""))
         {
             QMetaObject::invokeMethod(qApp, []() {
@@ -3140,7 +3140,7 @@ void ChatPage::onSendmsg(QString &text)
             return ;
         }
         QString t2=text;
-        client->send_msgAsync(msgType,currentContactId,"[聊天室]", t2, "","false",true ,聊天发送模式,false,[this,client,msgType,text](const QString &resp,auto){
+        client->send_msgAsync(msgType,currentContactId,"[聊天室]", t2, "",0,true ,聊天发送模式,false,[this,client,msgType,text](const QString &resp,auto){
             if(resp.contains("\"id\""))
             {
                 QMetaObject::invokeMethod(qApp, []() {
@@ -3150,7 +3150,7 @@ void ChatPage::onSendmsg(QString &text)
             }
             if(msgType==2){
                 QString t2=text;
-                client->send_msgAsync(msgType,currentContactId,"[聊天室]", t2, m_msgid,"true",true ,聊天发送模式,false,[](const QString &resp,auto){
+                client->send_msgAsync(msgType,currentContactId,"[聊天室]", t2, m_msgid,1,true ,聊天发送模式,false,[](const QString &resp,auto){
                     QMetaObject::invokeMethod(qApp, []() {
                         chatPage->inputEdit->clear();   // 假设 inputEdit 是公有成员
                     });

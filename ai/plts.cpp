@@ -496,7 +496,7 @@ public:
             //   直接传成员 ts_m_text 会把上一轮的改写结果带进下一轮。
             const QString gid = ts_m_groupStatus[i];
             QString text = ts_m_text;
-            bot->send_msgAsync(0, gid, pname, text, msgid, QString(), false, 0, false,
+            bot->send_msgAsync(0, gid, pname, text, msgid, 0, false, 0, false,
                                [](const QString &resp, QNetworkReply::NetworkError) {
                                    if (resp.contains("ROBOT"))
                                        成功数量g.fetch_add(1, std::memory_order_relaxed);

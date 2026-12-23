@@ -774,7 +774,7 @@ bool AiWidget::beginAiStep(const QJsonObject &obj, const MessageEvent &ev, QJson
                 if (i >= texts->size()) return;    // 全部发完
                 QString t = texts->at(i);
                 botSafe->send_msgAsync(ev.type, ev.groupId, "[AI系统]", t, ev.msgId,
-                                       "false", false, 0, false,
+                                       0, false, 0, false,
                     [self, i](const QString &, QNetworkReply::NetworkError) {
                         self->fn(self, i + 1, 0);  // 无论成败都继续下一条（与旧行为一致）
                     });
@@ -1893,7 +1893,7 @@ void AiWidget::flushPendingMessagesTail(const QString &openid, AccountInfo *info
                 QString t     = texts->at(i).trimmed();
 
                 QString msgid = (attempt == 0) ? ev.msgId : QString();
-                QString wake  = ((attempt == 2)?"true":"false");
+                int wake      = (attempt == 2) ? 1 : 0;
 
 
                 botSafe->send_msgAsync(ev.type, ev.groupId, "[Ai系统]", t, msgid, wake, false, 0, false,

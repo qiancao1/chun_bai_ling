@@ -1080,14 +1080,27 @@ int main(int argc, char *argv[]) {
             menu->addAction(hideAction);
             menu->addAction(quitAction);
             trayIcon->setContextMenu(menu);
-            QObject::connect(showAction, &QAction::triggered, w, &QMainWindow::show);
+            // 托盘唤出主窗口：最小化态直接 show() 既不会还原也不会抢前台 → 统一走这里
+            auto showMainWindow = [w]() {
+                if (w->isMinimized()) w->showNormal();
+                else w->show();
+                w->raise();
+                w->activateWindow();
+#ifdef _WIN32
+                if (HWND h = reinterpret_cast<HWND>(w->winId())) {
+                    ::ShowWindow(h, ::IsIconic(h) ? SW_RESTORE : SW_SHOW);
+                    ::SetForegroundWindow(h);
+                }
+#endif
+            };
+            QObject::connect(showAction, &QAction::triggered, w, showMainWindow);
             QObject::connect(hideAction, &QAction::triggered, w, &QMainWindow::hide);
             QObject::connect(quitAction, &QAction::triggered, &a, &QApplication::quit);
             QObject::connect(trayIcon, &QSystemTrayIcon::activated,
-                             [&w](QSystemTrayIcon::ActivationReason reason) {
+                             [&w, showMainWindow](QSystemTrayIcon::ActivationReason reason) {
                                  if (reason == QSystemTrayIcon::Trigger) { // 单击[reference:9]
                                      if (w->isHidden()) {
-                                         w->show();
+                                         showMainWindow();
                                      } else {
                                          w->hide();
                                      }
