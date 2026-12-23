@@ -2013,7 +2013,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     if(ev.msg=="广告积分")
     {
         QString text = "点击下发按钮查看广告 完成后可获得1000铃铛";
-        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,wakeupToInt(ev.user),false,0,false,[this,ev](const QString &resp,auto){
+        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,2,false,0,false,[this,ev](const QString &resp,auto){
             if(resp.contains("message")){
                 QString text = resp;
                 send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);

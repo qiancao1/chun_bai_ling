@@ -275,7 +275,7 @@ void PluginItemWidget::updateInfo(const PluginInfo &info) {
 // 格子尺寸：同时用于 item->setSizeHint、setGridSize 和滚动条单步，三处必须一致。
 // 62px 宽时 260px 的列表一行放 4 个（4×61=244，右侧几乎填满，剩十几像素给滚动条）；
 // 再宽到 66 就会掉回 3 列。
-static const int kPluginIconCellW = 61;
+static const int kPluginIconCellW = 59;
 static const int kPluginIconCellH = 70;
 
 // 和 PluginItemWidget 用同一份 PluginInfo，只是把「一行横排」压成「图标 + 名字」的方块。
