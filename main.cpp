@@ -70,6 +70,7 @@ LmdbKV *dsdb=nullptr;
 LmdbKV *accdb=nullptr;
 MessageEvent *g_cqev=nullptr;
 QString g_admin;
+extern bool e_img;   // 定义在 db/image-server.cpp；启动时从 g_config["e_img"] 恢复
 int g_appid;
 
 
@@ -112,6 +113,7 @@ void loadconfig()
     }
     if (!ok) g_config = QJsonObject();   // 文件打开失败或解析失败，都主动清空
     g_admin = g_config["admin"].toString();
+    e_img = g_config["e_img"].toBool();   // 设置页「启用图床」勾选后要重启恢复，否则永远回到默认 false
     QJsonObject obj = g_config["zdcq"].toObject();
     if (!obj.isEmpty()) {
 

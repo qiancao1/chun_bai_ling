@@ -1061,7 +1061,7 @@ void set::setupUI()
 
     });
     connect(loadimg, &QCheckBox::clicked, [this](){
-        远程服务器= Eimg->isChecked();
+        远程服务器= loadimg->isChecked();
         g_config["y_img"]=远程服务器;
         saveConfig();
 

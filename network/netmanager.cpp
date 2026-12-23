@@ -982,6 +982,54 @@ void NetManager::putAsync(const QString& url, const QByteArray& data,
         });
     }, Qt::QueuedConnection);
 }
+
+// 与 putAsync 同一套请求构造，只是 finished 里把 HTTP 状态码 / errorString 一起带回来。
+// 用途：COS 上传失败时旧回调只有错误枚举，分不清「403 签名/权限」「400 参数/大小」「超时 abort」。
+void NetManager::putAsyncEx(const QString& url, const QByteArray& data,
+                            const QHash<QString, QString>& headers, int timeoutMs,
+                            CallbackEx callback, CallbackThread where)
+{
+    NetManager *self = this;
+    QNetworkAccessManager *mgr = pickManager(url);
+    if (!mgr) {
+        NetReplyInfo info;
+        info.error = QNetworkReply::UnknownNetworkError;
+        info.errorString = QStringLiteral("连接池不可用");
+        dispatchCallbackEx(where, info, callback);
+        return;
+    }
+
+    QMetaObject::invokeMethod(mgr, [=]() {
+        QNetworkRequest request;
+        const bool internalEp = buildCosPutRequest(url, headers, request);
+        applyHeaders(request, headers, true, /*skipHost=*/true);   // 业务头 + UA/Accept 兜底
+
+        request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,QNetworkRequest::NoLessSafeRedirectPolicy);
+        request.setAttribute(QNetworkRequest::Http2AllowedAttribute, s_http2Enabled && !internalEp);
+
+        QNetworkReply* reply = mgr->put(request, data);
+        QTimer* timer = new QTimer(reply);
+        timer->setSingleShot(true);
+        QObject::connect(timer, &QTimer::timeout, reply, [reply]() { reply->abort(); });
+        timer->start(timeoutMs);
+
+        // SSL 错误忽略（内网可能证书问题）
+        QObject::connect(reply, &QNetworkReply::sslErrors, reply, [reply](const QList<QSslError>&) {
+            reply->ignoreSslErrors();
+        });
+
+        QObject::connect(reply, &QNetworkReply::finished, [self, url, callback, where, reply]() {
+            self->notifyFinished(url);
+            NetReplyInfo info;
+            info.body        = QString::fromUtf8(reply->readAll());
+            info.error       = reply->error();
+            info.httpStatus  = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            info.errorString = reply->errorString();
+            reply->deleteLater();
+            dispatchCallbackEx(where, info, callback);
+        });
+    }, Qt::QueuedConnection);
+}
 // NetManager.cpp
 std::future<QByteArray> NetManager::Delete(const QString &url,
                                         const QByteArray &data,

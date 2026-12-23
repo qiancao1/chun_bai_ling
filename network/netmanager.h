@@ -157,6 +157,12 @@ public:
                               const QHash<QString, QString>& headers, int timeoutMs,
                               Callback callback,
                               CallbackThread where = CallbackOnPoolThread);
+    // 同 putAsync，但回调带 HTTP 状态码 / errorString（见 NetReplyInfo）。
+    // 给「PUT 到 COS 失败要能说清原因」的调用方用（403 签名/权限、400 参数、超时 abort 以前全是同一个错误枚举）。
+    void putAsyncEx(const QString& url, const QByteArray& data,
+                    const QHash<QString, QString>& headers, int timeoutMs,
+                    CallbackEx callback,
+                    CallbackThread where = CallbackOnPoolThread);
     std::future<QByteArray> Delete(const QString &url,
                                 const QByteArray &data,
                                 const QHash<QString, QString> &headers = {},

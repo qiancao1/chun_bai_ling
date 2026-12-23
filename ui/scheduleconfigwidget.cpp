@@ -785,6 +785,32 @@ void processAppidTasks(int appid) {
                 groupList.append(item);
         }
 
+        // 执行类型（UI「执行类型」下拉）：
+        //   0 = 每个群执行一次：每个订阅会话各跑一次 python，ev.msg 带该群/好友的订阅数据；
+        //   1 = 只执行一次：本次触发只跑一次 python（ev 只有 appid），结果发给所有订阅会话。
+        // 之前这里判断是反的：1（只执行一次）反而在每个订阅里各跑一次 → 重复执行；
+        // 0 还会先全局跑一次，再拿结果当 python 代码二次执行。
+        QString onceData;
+        if (t.executeType == 1) {
+            onceData = t.replyContent;
+            if (onceData.startsWith("#python")) {
+                MessageEvent onceEv{};
+                onceEv.appid = appid;
+                onceData = python_code(onceData, onceEv);
+            }
+        }
+        auto buildTaskData = [&](int type, const QString &openid) -> QString {
+            if (t.executeType == 1) return onceData;
+            QString data = t.replyContent;
+            if (!data.startsWith("#python")) return data;
+            MessageEvent ev{};
+            ev.appid = appid;
+            ev.type = type;
+            ev.groupId = openid;
+            ev.msg = db->getSubscriptions(QString("t_%1_%2").arg(appid).arg(t.mark), type, openid);
+            return python_code(data, ev);
+        };
+
         // ---- 发送私聊（好友无分钟限制，只做秒级限速；被动回复不计） ----
         int start = t.privateOffset;
         if (start >= privateList.size()) {
@@ -798,24 +824,11 @@ void processAppidTasks(int appid) {
             int type = li[0].toInt();
             QString openid = li[1];
 
-            // ---- 构建消息（复用原逻辑） ----
+            // ---- 构建消息 ----
             QString text = "[订阅推送:" + t.remark + "]";
-            QString data = t.replyContent;
-            bool ok = data.startsWith("#python");
-            MessageEvent ev{};
-            ev.appid = appid;
-            if (ok && t.executeType == 0)
-                data = python_code(data, ev);
-            else
-                ok = t.executeType == 1 && ok;
-
+            QString data = buildTaskData(type, openid);
             QQBotClient *client = m_botClients[appid];
-            if (ok) {
-                ev.type = type;
-                ev.groupId = openid;
-                ev.msg = db->getSubscriptions(QString("t_%1_%2").arg(appid).arg(t.mark), type, openid);
-                data = python_code(data, ev);
-            }
+
             bool is_wakeup = true;
 
             // 混合发送：优先用「对方最近发来的消息 msgid」走被动回复（好友窗口 1 小时）；
@@ -869,22 +882,8 @@ void processAppidTasks(int appid) {
 
             // ---- 构建消息 ----
             QString text = "[订阅推送:" + t.remark + "]";
-            QString data = t.replyContent;
-            bool ok = data.startsWith("#python");
-            MessageEvent ev{};
-            ev.appid = appid;
-            if (ok && t.executeType == 0)
-                data = python_code(data, ev);
-            else
-                ok = t.executeType == 1 && ok;
-
+            QString data = buildTaskData(type, openid);
             QQBotClient *client = m_botClients[appid];
-            if (ok) {
-                ev.type = type;
-                ev.groupId = openid;
-                ev.msg = db->getSubscriptions(QString("t_%1_%2").arg(appid).arg(t.mark), type, openid);
-                data = python_code(data, ev);
-            }
 
 
             // 混合发送：优先用「该群最近 1 小时内收到的消息 msgid」走被动回复；取不到就传空走主动发送
