@@ -2209,6 +2209,9 @@ bool QQBotClient::neizev(const QJsonObject &d,MessageEvent &ev)
 
     mes.Color_0 = Color_1;
     mes.name = QString("%1(%2)").arg(ev.nickname).arg(ev.user_int);
+    // 入库副本脱敏：收到的消息里若带内嵌 base64 图片，压成短占位再写日志库（ev.msg 原样留着给指令解析用）
+    mes.msg = redactInlineBase64ForLog(mes.msg);
+    if (!mes.ref_msg.isEmpty()) mes.ref_msg = redactInlineBase64ForLog(mes.ref_msg);
     ev.log = g_logdb[tabIndex] ->appendLog(m_info->appid,ev.groupId,mes);
 
     if (ev.subType == 0 && !ev.groupId.isEmpty() && !ev.msgId.isEmpty()

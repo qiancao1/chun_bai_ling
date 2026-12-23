@@ -774,11 +774,71 @@ void cancelTimer(const QString &openid)
     }, Qt::QueuedConnection);
 }
 
+// 写日志前的脱敏副本：把内嵌 base64 图片负载压成短占位。
+//   ![img](data:image/png;base64,iVBORw0...AAAA) → ![img](data:image/png;base64,<base64 已省略 123456 字符>)
+//   ![](xxx,b64AAAA...)                         → ![](xxx,b64<base64 已省略 123456 字符>)
+// 关键字（base64 / b64）后面跟 ≥64 个 base64 字符（允许折行/空白）才认作负载；否则原样保留。
+// 前面只做一次 contains 粗筛，普通消息（不含 b64）直接返回原串，零开销。
+QString redactInlineBase64ForLog(const QString &text)
+{
+    if (text.size() < 80) return text;
+    // 粗筛：base64 / b64 都没提到就不可能含内嵌图（注意 "base64" 不含子串 "b64"，两个都要查）
+    if (!text.contains(QLatin1String("base64"), Qt::CaseInsensitive)
+        && !text.contains(QLatin1String("b64"), Qt::CaseInsensitive))
+        return text;
+
+    auto isB64Char = [](QChar c) -> bool {
+        const ushort u = c.unicode();
+        return (u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z') || (u >= '0' && u <= '9')
+            || u == '+' || u == '/' || u == '=';
+    };
+    auto isB64Space = [](QChar c) -> bool {
+        return c == '\r' || c == '\n' || c == ' ' || c == '\t';
+    };
+
+    QString out;
+    out.reserve(qMin(text.size() + 32, 8192));
+    const int n = text.size();
+    int i = 0;
+    while (i < n) {
+        const int p1 = text.indexOf(QLatin1String("base64"), i, Qt::CaseInsensitive);
+        const int p2 = text.indexOf(QLatin1String("b64"), i, Qt::CaseInsensitive);
+        int p;
+        int kwLen;
+        if (p1 >= 0 && (p2 < 0 || p1 <= p2)) { p = p1; kwLen = 6; }
+        else if (p2 >= 0)                    { p = p2; kwLen = 3; }
+        else { out += text.mid(i); break; }
+
+        const int kwEnd = p + kwLen;
+        int j = kwEnd;
+        while (j < n && (text.at(j) == ',' || text.at(j) == ';' || text.at(j) == ':' || isB64Space(text.at(j))))
+            ++j;
+        int k = j;
+        int payload = 0;
+        int lastNonSpace = j;
+        while (k < n) {
+            const QChar c = text.at(k);
+            if (isB64Char(c)) { ++payload; lastNonSpace = ++k; }
+            else if (isB64Space(c)) { ++k; }
+            else break;
+        }
+        if (payload < 64) {
+            out += text.mid(i, kwEnd - i);      // 不是内嵌图负载：原样保留这几个字符，继续往后找
+            i = kwEnd;
+            continue;
+        }
+        out += text.mid(i, j - i);              // 保留关键字与分隔符（如 "data:image/png;base64,"）
+        out += QStringLiteral("<base64 已省略 %1 字符>").arg(payload);
+        i = lastNonSpace;                       // 跳过整段负载（尾部空白留到下一轮原样输出）
+    }
+    return out;
+}
+
 void AppendEventLog(const QString &msg,int color)
 {
     if(框架退出) return;
     Message m;
-    m.msg= msg;
+    m.msg= redactInlineBase64ForLog(msg);   // 事件日志同样不存整段 base64 原文
     m.Color_0=color;
     m.timestamp = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
     g_logdb[0]->appendLog("0","0",m);

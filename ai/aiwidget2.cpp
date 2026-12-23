@@ -1117,7 +1117,7 @@ void AiWidget::Ai_postAsync(const QString &model, const QString &msg, int timeou
     migrateImagesToKgCdn(obj);                                          //转存图床
     convertContextImagesToBase64(obj);
 
-    if (timeoutMs <= 0) timeoutMs = 30000;
+    if (timeoutMs <= 0) timeoutMs = 180000;
     if (timeoutMs <= 5000) timeoutMs = 5000;
     Ai_postsAsync(MessageEvent(), index, obj, timeoutMs, std::move(cb));
 }

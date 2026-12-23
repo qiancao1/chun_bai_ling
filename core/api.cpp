@@ -1989,6 +1989,123 @@ void get_ref(QString &text,QString &message_reference)
 // 图片上传渠道链（定义在 core/cnbuploader.cpp，声明在 cnbuploader.h）。
 // 渠道 3 = QQ 富媒体（uploadRichMediaPoolAsync + put 链接池），需要 ImgUploadCtx 才生效。
 
+// 内嵌 base64 图片（data URI 或上游省略 data: 前缀的简写）：
+//   · data:image/png;base64,iVBORw0...（标准写法）
+//   · image/png;base64,xxx / image/jpeg;b64,xxx / base64,xxx / b64,xxx
+//   · 前缀写法不规范的 xxx,b64...（逗号前的前缀含 b64，或逗号后紧跟 b64 且后面全是 base64 字符）
+// **不落盘**：在内存里解码出字节/宽高/md5，上传时直接把字节交给渠道链（COS/富媒体/CDN 都吃 QByteArray）；
+// 正文里保留原始 b64（上传失败时回退原文，不露临时路径）。
+static bool isInlineBase64ImageUrl(const QString &url)
+{
+    const QString u = url.trimmed();
+    if (u.startsWith(QLatin1String("data:"), Qt::CaseInsensitive)) return true;
+    const int comma = u.indexOf(QLatin1Char(','));
+    if (comma <= 0 || comma > 64) return false;
+    const QString head = u.left(comma).toLower();
+    const bool headB64 = head.contains(QLatin1String("base64"))
+                      || head.contains(QLatin1String("b64"));
+    const bool tailB64 = u.mid(comma + 1, 3).compare(QLatin1String("b64"), Qt::CaseInsensitive) == 0;
+    if (!headB64 && !tailB64) return false;
+    // 逗号后面必须像 base64 负载（至少 64 个 base64 字符），避免把带逗号的本地路径（如 xxx,b64.png）误判
+    int cnt = 0;
+    for (int i = comma + 1; i < u.size(); ++i) {
+        const QChar c = u.at(i);
+        if (c.isSpace()) continue;
+        if (!((c >= QLatin1Char('A') && c <= QLatin1Char('Z'))
+              || (c >= QLatin1Char('a') && c <= QLatin1Char('z'))
+              || (c >= QLatin1Char('0') && c <= QLatin1Char('9'))
+              || c == QLatin1Char('+') || c == QLatin1Char('/') || c == QLatin1Char('=')))
+            return false;
+        if (++cnt >= 64) return true;
+    }
+    return false;
+}
+
+// 按文件头猜图片扩展名（b64 前缀里没写 mime 时用）
+static QString sniffImageExtByMagic(const QByteArray &b)
+{
+    if (b.startsWith("\x89PNG\r\n\x1a\n")) return QStringLiteral("png");
+    if (b.startsWith("\xFF\xD8\xFF")) return QStringLiteral("jpg");
+    if (b.startsWith("GIF87a") || b.startsWith("GIF89a")) return QStringLiteral("gif");
+    if (b.size() >= 12 && b.startsWith("RIFF") && b.mid(8, 4) == "WEBP") return QStringLiteral("webp");
+    if (b.startsWith("BM")) return QStringLiteral("bmp");
+    return QStringLiteral("png");
+}
+
+// 内嵌 b64 图在内存里的解码结果（不落盘）
+struct InlineB64Image {
+    QByteArray data;
+    QString ext;
+    QString md5;
+    int width = 0;
+    int height = 0;
+};
+
+// 解码内嵌 base64 图片；不写任何文件。宽高用 QImageReader 读内存 QBuffer 头部。
+// 解码失败返回 false（调用方保持原文不动）。
+static bool decodeInlineBase64Image(const QString &url, InlineB64Image *out)
+{
+    if (!out) return false;
+    out->data.clear(); out->ext.clear(); out->md5.clear();
+    out->width = 0; out->height = 0;
+
+    const QString u = url.trimmed();
+    const int comma = u.indexOf(QLatin1Char(','));
+    if (comma <= 0) return false;
+    const QString head = u.left(comma).toLower();
+    QString payload = u.mid(comma + 1);
+
+    // 简化写法：base64,<payload> / xxx,b64,<payload> / xxx,b64<payload>
+    if (payload.startsWith(QLatin1String("base64,"), Qt::CaseInsensitive))
+        payload = payload.mid(7);
+    else if (payload.startsWith(QLatin1String("b64,"), Qt::CaseInsensitive))
+        payload = payload.mid(4);
+    else if (!head.contains(QLatin1String("base64")) && !head.contains(QLatin1String("b64"))
+             && payload.startsWith(QLatin1String("b64"), Qt::CaseInsensitive))
+        payload = payload.mid(3);
+
+    // 去掉换行/空白（有的模型会折行）
+    QString clean;
+    clean.reserve(payload.size());
+    for (int i = 0; i < payload.size(); ++i) {
+        const QChar c = payload.at(i);
+        if (!c.isSpace()) clean.append(c);
+    }
+    QByteArray img = QByteArray::fromBase64(clean.toLatin1());
+    if (img.isEmpty()) return false;
+
+    // 扩展名：优先取 data:image/<subtype> / image/<subtype> 前缀，取不到按魔数猜
+    QString ext;
+    const int imgPos = head.indexOf(QLatin1String("image/"));
+    if (imgPos >= 0) {
+        ext = head.mid(imgPos + 6);
+        ext = ext.section(QLatin1Char(';'), 0, 0).section(QLatin1Char(' '), 0, 0).trimmed();
+    }
+    if (ext == QLatin1String("jpeg")) ext = QStringLiteral("jpg");
+    bool extOk = !ext.isEmpty() && ext.size() <= 5;
+    for (int i = 0; extOk && i < ext.size(); ++i) {
+        const ushort c = ext.at(i).unicode();
+        extOk = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    }
+    if (!extOk) ext = sniffImageExtByMagic(img);
+
+    out->md5 = QString::fromLatin1(QCryptographicHash::hash(img, QCryptographicHash::Md5).toHex());
+    out->ext = ext;
+    out->data = img;
+
+    // 宽高：从内存读图片头（读不到留 0，后面按「无尺寸」补 #1000px #0px）
+    QBuffer buf(&img);
+    if (buf.open(QIODevice::ReadOnly)) {
+        QImageReader reader(&buf);
+        if (reader.canRead()) {
+            const QSize sz = reader.size();
+            if (!sz.isEmpty()) { out->width = sz.width(); out->height = sz.height(); }
+        }
+        buf.close();
+    }
+    return true;
+}
+
 // 原样放行、**不做任何上传**的图片地址：
 //   · http(s) 外链 —— 平台自己去取；
 //   · qqbot-media://image/v1/<token> —— 「素材」页上传后拿到的引用链接，平台发送时自动转存，
@@ -2033,6 +2150,7 @@ static QString pluginKeysJson(const QStringList &keys)
 //   · mdMedia = 纯文本 / ark（type 0/2）用：图片要被抠出来当媒体发（info = url），
 //               所以 http 仍要匹配，**只排 qqbot-media** —— 它不是能下载的地址，
 //               塞进 info 只会上传失败，留着原文反而无害。
+//   · 内嵌 base64 两种正则都要匹配：解析后先落盘成临时本地文件，再走正常上传链进图床。
 static const QRegularExpression& mdImageRegexPassThrough()
 {
     static const QRegularExpression re(R"(!\[([^\]]*)\]\(((?!\s*(?:https?:|qqbot-media:))[^)]*)\))");
@@ -2161,7 +2279,10 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
         int userHeight = 0;            // 用户指定的高度（若有）
         bool hasUserSize = false;      // 用户是否指定了至少一个尺寸
 
-        QString url;                   // 图片路径或 URL
+        QString url;                   // 图片路径或 URL（b64 图保留原始 b64 串，不落盘）
+        QByteArray memData;            // 非空 = 内嵌 b64 解码后的图片字节（内存上传，不落盘）
+        QString memMd5;                // 内容 md5（缓存 key 用）
+        QString memExt;                // 图片扩展名
     };
     QList<ImgTag> allTags;
 
@@ -2216,6 +2337,13 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                       : url.startsWith(QLatin1String("qqbot-media:"), Qt::CaseInsensitive))
             continue;
 
+        // 内嵌 base64 图片：只在内存解码（不落盘）；正文里 url 保留原始 b64，上传失败回退原文。
+        // 解不出来就原样保留（跳过该标签）。
+        InlineB64Image b64;
+        if (isInlineBase64ImageUrl(url)) {
+            if (!decodeInlineBase64Image(url, &b64)) continue;
+        }
+
         // 提取所有尺寸标记 #数字px
 
         QRegularExpressionMatchIterator sizeIt = sizeRe.globalMatch(alt);
@@ -2260,6 +2388,9 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
         tag.start = match.capturedStart();
         tag.length = match.capturedLength();
         tag.url = url;
+        tag.memData = b64.data;
+        tag.memMd5 = b64.md5;
+        tag.memExt = b64.ext;
         tag.isMdImg = true;
         tag.alt = modifiedAlt;
         tag.coreText = coreText;
@@ -2270,6 +2401,11 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
         // 当前宽高先设为用户指定值（后续可能被文件读取覆盖，但会恢复）
         tag.width = userWidth;
         tag.height = userHeight;
+        // b64 图：宽高已在内存解析出来（不走文件读取），没指定尺寸时直接用它
+        if (!b64.data.isEmpty() && !hasUserSize) {
+            tag.width = b64.width;
+            tag.height = b64.height;
+        }
 
         allTags.append(tag);
     }
@@ -2396,13 +2532,18 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
 
             if (!isPassThrough && !newUrl.isEmpty()) {
                 QString fileFp;
-                // 本地文件不存在（或不是文件）→ 用运行目录下的默认图「图片不存在.webp」顶上，
-                // 否则下面的 calculateFileMD5AndSize 会失败、这个标签就原样残留在正文里
-                // ⚠ 别再「先 QFileInfo(newUrl).isFile() 再调指纹函数」——那是每条消息每张图
-                //   **两次 stat**。本机实测一次 stat ≈ 85μs（过滤器驱动，连 kernel32.dll 都要 96μs），
-                //   一张图 170μs、两张图 340μs，全部压在「图片耗时」这一列上。
-                //   这里合并成一次：指纹函数自己就 stat，失败（不存在/空/目录）才换默认图重试。
-                if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
+                const bool isMem = !tag.memData.isEmpty();   // 内嵌 b64 内存图：不读盘、不 stat
+                if (isMem) {
+                    // 内容 md5 当缓存 key（同一张 b64 图重复发直接命中缓存，不重复上传）；
+                    // 用 b64| 前缀与真实文件指纹（含 |size|mtime）区分开
+                    fileFp = QStringLiteral("b64|") + tag.memMd5;
+                } else if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
+                    // 本地文件不存在（或不是文件）→ 用运行目录下的默认图「图片不存在.webp」顶上，
+                    // 否则下面的 calculateFileMD5AndSize 会失败、这个标签就原样残留在正文里
+                    // ⚠ 别再「先 QFileInfo(newUrl).isFile() 再调指纹函数」——那是每条消息每张图
+                    //   **两次 stat**。本机实测一次 stat ≈ 85μs（过滤器驱动，连 kernel32.dll 都要 96μs），
+                    //   一张图 170μs、两张图 340μs，全部压在「图片耗时」这一列上。
+                    //   这里合并成一次：指纹函数自己就 stat，失败（不存在/空/目录）才换默认图重试。
                     const QString placeholder = missingImagePlaceholderPath();
                     if (placeholder.isEmpty())
                         continue;                       // 连默认图都没有 → 保持原行为
@@ -2442,10 +2583,14 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                 // 读取文件数据（用于备用上传）
                 QByteArray fileData;
                 if (!cacheValid) {
-                    QFile file(newUrl);
-                    if (file.open(QIODevice::ReadOnly)) {
-                        fileData = file.readAll();
-                        file.close();
+                    if (isMem) {
+                        fileData = tag.memData;     // b64 内存图：直接用解码字节，不落盘
+                    } else {
+                        QFile file(newUrl);
+                        if (file.open(QIODevice::ReadOnly)) {
+                            fileData = file.readAll();
+                            file.close();
+                        }
                     }
                 }
 
@@ -2461,7 +2606,7 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                     tag.height,
                     tag.needPadding,
                     fileFp,
-                    newUrl,
+                    newUrl,   // b64 图上传失败时回退成原始 b64 正文，不露临时路径
                     fileData, // 保存数据
                     pluginCacheKey
                 });
@@ -2619,11 +2764,14 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
             // 写法②：换成插件给的本地路径（后面照常走「读文件 → 上传」）
             if (!pluginKey.isEmpty() && !pluginLocal.isEmpty())
                 newUrl = pluginLocal;
+            const bool isMem = !tag.memData.isEmpty();   // 内嵌 b64 内存图：不读盘、不 stat
             // 本地文件不存在（或不是文件）→ 用运行目录下的默认图「图片不存在.webp」顶上，
             // 否则下面的 calculateFileMD5AndSize 会失败、这个标签就原样残留在正文里
             // 一次 stat 搞定：指纹函数自己 stat，失败（不存在/空/目录）才换默认图重试
             // （以前是先 isFile() 再调它 = 每张图两次 stat，本机一次 85μs）
-            if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
+            if (isMem) {
+                fileFp = QStringLiteral("b64|") + tag.memMd5;
+            } else if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
                 const QString placeholder = missingImagePlaceholderPath();
                 if (placeholder.isEmpty())
                     continue;                           // 连默认图都没有 → 保持原行为
@@ -2680,7 +2828,16 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
                         // type==0 用 file_info 发送 → 不复用 COS 链接池
                         // （usePool=false → 直接走原始分片上传，不受池子那套占位/复写逻辑影响）
                         qint64 imgExpire = 0; QString imgMd5;
-                        QString fileInfo = uploadRichMediaPoolA(targetType, openid, 1, newUrl, imgExpire, imgMd5, ok, /*usePool=*/false);
+                        QString fileInfo;
+                        if (isMem) {
+                            // 内嵌 b64：内存字节直接上传（不落盘）
+                            QString outurlMem;
+                            fileInfo = uploadRichMediaPool(targetType, openid, 1, tag.memData,
+                                                           QStringLiteral("image.") + tag.memExt,
+                                                           imgExpire, imgMd5, ok, outurlMem, /*usePool=*/false);
+                        } else {
+                            fileInfo = uploadRichMediaPoolA(targetType, openid, 1, newUrl, imgExpire, imgMd5, ok, /*usePool=*/false);
+                        }
 
                         // 返回的就是裸 file_info，直接拿去发/缓存（以前要先从 "[image,path=…]" 里抠出来）
                         if (ok && !fileInfo.isEmpty()) {
@@ -3088,6 +3245,9 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         int userHeight = 0;
         bool hasUserSize = false;
         QString url;
+        QByteArray memData;            // 非空 = 内嵌 b64 解码后的图片字节（内存上传，不落盘）
+        QString memMd5;                // 内容 md5（缓存 key 用）
+        QString memExt;                // 图片扩展名
     };
     QList<ImgTag> allTags;
 
@@ -3138,6 +3298,12 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         // 正则已排过；再兜一层大小写变体（HTTP:// 之类）——md 消息里这两类都原样发出去
         if (isPassThroughImageUrl(url)) continue;
 
+        // 内嵌 base64 图片：只在内存解码（不落盘）；正文保留原始 b64，上传失败回退原文
+        InlineB64Image b64;
+        if (isInlineBase64ImageUrl(url)) {
+            if (!decodeInlineBase64Image(url, &b64)) continue;
+        }
+
         QRegularExpressionMatchIterator sizeIt = sizeRe.globalMatch(alt);
         QList<int> sizes;
         while (sizeIt.hasNext()) {
@@ -3174,6 +3340,9 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         tag.start = match.capturedStart();
         tag.length = match.capturedLength();
         tag.url = url;
+        tag.memData = b64.data;
+        tag.memMd5 = b64.md5;
+        tag.memExt = b64.ext;
         tag.isMdImg = true;
         tag.alt = modifiedAlt;
         tag.coreText = coreText;
@@ -3183,6 +3352,11 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         tag.hasUserSize = hasUserSize;
         tag.width = userWidth;
         tag.height = userHeight;
+        // b64 图：宽高已在内存解析出来（不走文件读取），没指定尺寸时直接用它
+        if (!b64.data.isEmpty() && !hasUserSize) {
+            tag.width = b64.width;
+            tag.height = b64.height;
+        }
 
         allTags.append(tag);
     }
@@ -3266,8 +3440,11 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
 
         if (!isPassThrough && !newUrl.isEmpty()) {
             QString fileFp;
+            const bool isMem = !tag.memData.isEmpty();   // 内嵌 b64 内存图：不读盘、不 stat
             // 一次 stat 搞定（以前 isFile() + 指纹函数 = 每张图两次）
-            if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
+            if (isMem) {
+                fileFp = QStringLiteral("b64|") + tag.memMd5;   // 内容 md5 当缓存 key
+            } else if (!calculateFileMD5AndSize(newUrl, fileFp, tag.width, tag.height)) {
                 // 与堵塞版一致：本地文件不存在 → 换成运行目录下的默认图「图片不存在.webp」
                 const QString placeholder = missingImagePlaceholderPath();
                 if (placeholder.isEmpty())
@@ -3308,10 +3485,14 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             // 读取文件数据（用于备用上传）
             QByteArray fileData;
             if (!cacheValid) {
-                QFile file(newUrl);
-                if (file.open(QIODevice::ReadOnly)) {
-                    fileData = file.readAll();
-                    file.close();
+                if (isMem) {
+                    fileData = tag.memData;     // b64 内存图：直接用解码字节，不落盘
+                } else {
+                    QFile file(newUrl);
+                    if (file.open(QIODevice::ReadOnly)) {
+                        fileData = file.readAll();
+                        file.close();
+                    }
                 }
             }
 
@@ -3327,7 +3508,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
                 tag.height,
                 tag.needPadding,
                 fileFp,
-                newUrl,
+                newUrl,   // b64 图上传失败时回退成原始 b64 正文，不露临时路径
                 fileData,
                 pluginCacheKey
             });

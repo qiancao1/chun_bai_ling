@@ -24,6 +24,9 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     const QString resp = response.trimmed().isEmpty()
         ? QStringLiteral(R"({"message":"发送失败：平台无响应（网络错误或超时）"})")
         : response;
+    // 日志副本：内嵌 base64 图片负载压成短占位，别把几 MB 的 b64 原文写进日志数据库/界面/WebUI
+    // （只影响日志文案，不改真正发出去的内容；文本里没有 b64 时原样返回，零开销）
+    const QString logText = redactInlineBase64ForLog(text);
 
     QString label = pname;
     if (!label.startsWith(QLatin1Char('['))) {
@@ -144,7 +147,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     {
         QMetaObject::invokeMethod(this, [=]() {
             Message m("","",true, QDateTime::currentDateTime().toString("hh:mm:ss"),"","[ref,msg_idx="+ref+"]","");
-            m.direction = prefix + text;
+            m.direction = prefix + logText;
             if (deleteid.isEmpty() && message != "消息提交安全审核成功")
             {
                 m.direction+="\n\n--------------------------\n\n"+resp;
@@ -161,7 +164,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
         g_logdb[tabIndex]->readLog(m_info->appid,openid,index,msg);
         msg.plugin_ch = deleteid;
 
-        msg.direction = prefix + text;
+        msg.direction = prefix + logText;
 
         msg.Color_0 = Color_0;
         if (deleteid.isEmpty() && message != "消息提交安全审核成功")
@@ -188,7 +191,7 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
     else
         msg.hf.clear();
 
-    msg.direction = prefix + text;
+    msg.direction = prefix + logText;
 
     if (deleteid.isEmpty() && message != "消息提交安全审核成功")
     {

@@ -3948,7 +3948,7 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
             // 改为异步请求：不再阻塞当前线程干等 60s，回复在回调里直接发出去。
             // ev 值拷贝进 lambda（异步链路跨线程，不能引用栈上内容）。
             const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
-            Ai_postAsync(mode, role+ev.msg, 60000,
+            Ai_postAsync(mode, role+ev.msg, 180000,
                 [this, ev, appid = info->appid_int, t0](const QString &reply) {
                     if (m_shuttingDown) return;   // 正在析构
                     if (reply.isEmpty()) return;
@@ -4352,7 +4352,7 @@ QString AiWidget::Ai_post(const QString &model,const QString &msg,int timeoutMs)
     migrateImagesToKgCdn(obj);                                          //转存图床
     convertContextImagesToBase64(obj);
 
-    if(timeoutMs<=0) timeoutMs=30000;
+    if(timeoutMs<=0) timeoutMs=180000;
     if(timeoutMs<=5000) timeoutMs=5000;
     //qDebug() << obj;
     return Ai_posts(MessageEvent(),index,obj,timeoutMs);

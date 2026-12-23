@@ -494,10 +494,16 @@ void imgChainStep(const ImgChainPtr &c)
         break;
     case 1: // 本地图床 —— 只是拼一个指向本机 HTTP 图床的 URL（由平台来拉），不做网络 IO。
         // 未启用（!e_img / g_server 未起 / g_ip 空）时 upload() 直接返回空串，零耗时跳过。
-        stepDone(upload(c->filePath));
+        // 内嵌 b64 图（路径不是真实文件、但 fileData 就是解码后的图片字节）：不能拿 b64 串当
+        // 文件路径拼 URL（那会拼出几 MB 的坏链接）→ 走字节版 upload(data)，由本地图床自己存
+        // 进 uploads/ 对外提供（未启用同样立刻返回空）。
+        if (!QFileInfo::exists(c->filePath) && !c->fileData.isEmpty())
+            stepDone(upload(c->fileData));
+        else
+            stepDone(upload(c->filePath));
         break;
     case 2: // 远程服务器（本机另一个图床服务，127.0.0.1）
-        if (!setA || !setA->远程服务器) {
+        if (!setA || !setA->远程服务器 || !QFileInfo::exists(c->filePath)) {
             stepDone(QString());
             break;
         }

@@ -310,6 +310,10 @@ QString replaceFileTag(const QString &content, const QString &format = "[文件]
 QString joinIntListFast(const QList<int>& list, const QString& sep);//整数到文本数组
 QString subTextReplace(const QString &source,const QString &find,const QString &replace,int replaceCount = -1,int startPos = 1); //子文本替换
 QString normalizeNewlinesToCR(const QString &input);//处理换行符
+// 写日志库/界面/WebUI 之前的脱敏副本：把文本里的内嵌 base64 图片负载压成
+// "<base64 已省略 N 字符>"，避免几 MB 的 b64 正文塞进日志数据库（含发送错误库）把库撑爆、界面卡死。
+// 只作用于日志副本，不改真正发送 / 解析用的文本。文本里没有 b64/base64 时原样返回（零成本）。
+QString redactInlineBase64ForLog(const QString &text);
 // 未命中兜底：累计到第 3 次仍没人处理这条消息 → 按 fallbackReply 回一句。
 // 文案里可以写占位符 **[匹配指令]**，发送时替换成「跟用户输入最接近的几条指令」
 // （框架自带指令 + 插件注册的生效命令词，模糊匹配取前 kHintMaxCount = 9，见 global.cpp 的 hint* 那组函数）。

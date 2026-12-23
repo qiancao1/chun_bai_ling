@@ -145,12 +145,12 @@ private:
 #endif
 
 
-#define APP_VERSION_STR "v1.7.4.291"
-#define APP_BUILD_NUMBER 291
+#define APP_VERSION_STR "v1.7.4.292"
+#define APP_BUILD_NUMBER 292
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.4.291  (2026-12-23)
+## v1.7.4.292  (2026-12-23)
 - 修复 启用本地图床重启后没打勾
 - 修复 有时候图片会上传失败 疑似链接过期
 - 修复 图片有时候会上传失败问题
@@ -159,6 +159,7 @@ QString Homev=R"(
 - 优化 滑块宽度增加
 - 增加 对新版Ark的支持
 - 优化 agent对网页功能的扩展 转发手机支持 屏蔽思考 工具调用了
+- 增加 图片对b64的支持
 
 
 ## v1.7.2.281  (2026-12-20)
