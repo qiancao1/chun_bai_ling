@@ -88,12 +88,12 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.5.295"
-#define APP_BUILD_NUMBER 295
+#define APP_VERSION_STR "v1.7.5.296"
+#define APP_BUILD_NUMBER 296
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.5.295  (2026-12-25)
+## v1.7.5.296  (2026-12-25)
 - 调整 将戳一戳归类为 其他事件
 - 优化 聊天室界面 事件
 - 一些已知问题

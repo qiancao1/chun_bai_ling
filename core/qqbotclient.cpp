@@ -1936,7 +1936,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
             QJsonObject o3 = arr.at(0).toObject();
             ev.extra ="问题："+ o3["question"].toString()+"\n答案："+o3["answer"].toString();
         }
-        ev.msg ="【有人申请加群】 群：%1(%2) 用户:%3(%4)\n%5";
+        ev.msg ="【申请加群】"+ev.extra;
     }
     else if (ev.msgType == "REWARDED_AD_COMPLETE") {
         ev.type = (d.value("chat_type").toString()=="c2c")?2:0;
@@ -2126,11 +2126,7 @@ bool QQBotClient::neizev(const QJsonObject &d,MessageEvent &ev)
     if (ev.msg.startsWith("/")) {
         ev.msg.remove(0, 1); // 从索引0开始，删除1个字符
     }
-    // 每个事件对应的 msg（原 logMessageEvent，已内联到此处）
-    if(ev.type == 18)
-    {
-        ev.msg = ev.msg.arg(ev.groupname,ev.groupId,ev.nickname).arg(ev.user_int).arg(ev.extra);
-    }
+
     if(ev.type ==0)
     {
         if(ev.subType==5 || ev.subType==4){

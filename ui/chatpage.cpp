@@ -821,8 +821,7 @@ static bool isEventContent(const QString &raw)
     if (s.isEmpty()) return false;
 
     // 申请加群：正文可能带群名/用户/问题答案（超过 80 字），只认开头
-    if (s.startsWith(QStringLiteral("【有人申请加群】"))) return true;
-
+    if (s.startsWith(QStringLiteral("【申请加群】"))) return true;
     if (s.size() > 80) return false;   // 正常长消息里偶然出现关键词不算事件
 
     static const QStringList keys = {
@@ -841,7 +840,7 @@ static bool isEventContent(const QString &raw)
         QStringLiteral("群主动消息被同意"),
         QStringLiteral("私聊主动消息被拒绝"),
         QStringLiteral("私聊主动消息被同意"),
-        QStringLiteral("广告完成通知"),   // 含「用户广告完成通知」（REWARDED_AD_COMPLETE）
+        QStringLiteral("广告完成通知"),
         QStringLiteral("戳了戳你"),
     };
     for (const QString &k : keys) {
