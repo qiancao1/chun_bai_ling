@@ -125,8 +125,10 @@ public:
         QString displayText;       // 纯文本（去除标签后）
         int bubbleHeight = 30;     // 气泡框高度
         int totalHeight = 42;      // item 总高度（气泡高 + self 的底部留白）
+        bool isEvent = false;      // 系统事件行（加群/退群/戳一戳…）：画成居中的细胶囊，不走普通气泡
     };
-    CachedData prepareMessageData(const QString &rawContent, bool isSelf, const QString &timestamp) const;
+    CachedData prepareMessageData(const QString &rawContent, bool isSelf, const QString &timestamp,
+                                  const QString &senderName = QString()) const;
 
     // 预取一条消息里的图片：只在模型填充时调用，paint 里绝不再发请求/读盘
     void prefetchImages(const QString &rawContent);
@@ -156,7 +158,11 @@ private:
     void startImageDownload(const QString &url);            // 发请求，完成后 emit imageLoaded
     QPixmap imagePixmapFor(const QString &url, const QString &localFile) const; // 取图（key = URL）
     // 气泡矩形：paint 与双击命中必须走同一份几何
-    QRect bubbleRectFor(const QRect &itemRect, bool isSelf, int bubbleWidth, int bubbleHeight) const;
+    // isEvent=true 时是居中的事件胶囊（不贴头像列）
+    QRect bubbleRectFor(const QRect &itemRect, bool isSelf, int bubbleWidth, int bubbleHeight,
+                        bool isEvent = false) const;
+    // 取 40px 圆角方块头像（缓存 key = 头像文件路径）；没有返回空
+    QPixmap loadAvatarPixmap(const QString &sender, bool isSelf) const;
     // 辅助：绘制占位头像
     void drawDefaultAvatar(QPainter* painter, const QRect& rect, const QString& text, bool isSelf) const;
 };

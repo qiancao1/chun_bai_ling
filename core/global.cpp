@@ -116,7 +116,12 @@ int mapTypeToTabIndex(int type)
         return 1;
     case 19: //管理员更变 日志添加到 群里面
         return 1;
-
+    case 20: //机器人群管权限调整
+        return 1;
+    case 4: //群主动修改
+        return 1;
+    case 5: //私聊主动修改
+        return 3;
     default:
         return 0;
     }

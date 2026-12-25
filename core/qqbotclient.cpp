@@ -1596,7 +1596,8 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
         ev.msg = d.value("content").toString();
 
         ev.member_role = 3;
-        ev.at_you=true;
+
+        if(d.value("message_type").toInt()!=104) ev.at_you=true;
     }
     else if (ev.msgType == "AT_MESSAGE_CREATE" || ev.msgType == "MESSAGE_CREATE") {
         ev.type = 1;   // 频道
@@ -1948,7 +1949,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     }
     else if (ev.msgType == "GROUP_BOT_PERMISSION_CHANGE") {
         ev.user = payload.value("op_member_openid").toString();
-        ev.msg = "机器人 群管权限调整";
+        ev.msg = "机器人群管权限调整";
         ev.type=20;
     }
     else if (ev.msgType == "GROUP_MEMBER_ROLE_CHANGE") {

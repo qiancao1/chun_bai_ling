@@ -811,7 +811,89 @@ void BubbleDelegate::drawDefaultAvatar(QPainter* painter, const QRect& rect, con
 // 相邻消息之间的垂直间距（px）——sizeHint 用它撑开，paint 不画它
 static const int kItemGap = 12;
 
-BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &rawContent, bool isSelf, const QString &timestamp) const
+// ---------- 系统事件识别（纯文本判断，日志里没有单独的事件类型字段） ----------
+// 这些是机器人/群管理回调写进日志的「事件」文本（见 core/qqbotclient.cpp）：
+//   入群/退群、机器人被踢/被删好友/被邀请/被加好友、权限变更、戳一戳、主动消息被拒/同意 等。
+// 事件行在聊天室里画成居中的细胶囊（头像 + 昵称 + 正文 + 时间），不占普通气泡的大块头。
+static bool isEventContent(const QString &raw)
+{
+    const QString s = raw.trimmed();
+    if (s.isEmpty()) return false;
+
+    // 申请加群：正文可能带群名/用户/问题答案（超过 80 字），只认开头
+    if (s.startsWith(QStringLiteral("【有人申请加群】"))) return true;
+
+    if (s.size() > 80) return false;   // 正常长消息里偶然出现关键词不算事件
+
+    static const QStringList keys = {
+        QStringLiteral("该成员加入本群"),
+        QStringLiteral("群成员退群"),
+        QStringLiteral("机器人被删除好友"),
+        QStringLiteral("机器人被移除出群聊"),
+        QStringLiteral("机器人被添加好友"),
+        QStringLiteral("机器人被邀请加群"),
+        QStringLiteral("机器人被设置为管理"),
+        QStringLiteral("机器人被取消管理"),
+        QStringLiteral("该用户被设置为管理员"),
+        QStringLiteral("该用户被取消管理"),
+        QStringLiteral("权限调整"),       // 含「机器人 群管权限调整」「机器人权限调整」
+        QStringLiteral("群主动消息被拒绝"),
+        QStringLiteral("群主动消息被同意"),
+        QStringLiteral("私聊主动消息被拒绝"),
+        QStringLiteral("私聊主动消息被同意"),
+        QStringLiteral("广告完成通知"),   // 含「用户广告完成通知」（REWARDED_AD_COMPLETE）
+        QStringLiteral("戳了戳你"),
+    };
+    for (const QString &k : keys) {
+        if (s.contains(k)) return true;
+    }
+    return false;
+}
+
+// 单条消息排版缓存的 key。事件胶囊的宽度跟「昵称 + 时间」也有关，
+// 所以事件多带 name/timestamp，普通消息保持原来的 key（不扩大缓存占用）。
+static QString bubbleCacheKey(const QString &content, const QString &name,
+                              const QString &timestamp, bool isSelf)
+{
+    if (!isSelf && isEventContent(content))
+        return content + QLatin1Char('|') + name + QLatin1Char('|') + timestamp + QStringLiteral("_ev");
+    return content + (isSelf ? QStringLiteral("_self") : QStringLiteral("_other"));
+}
+
+// 按 QFontMetrics 折行 —— 必须量「整段前缀」的宽度，不能逐字符 horizontalAdvance 相加：
+// 单个字符的 advance 各自取整（还有 kerning / 字距调整），几十个纯 ASCII 字符累加起来
+// 会比整串实际绘制宽度小一大截 → 气泡按算出来的宽度画、文字却按整串画，纯字母数字就会溢出气泡。
+// 用二分找「能放下的最长前缀」，与 drawText 的整串测量口径一致。
+static QStringList wrapTextByMetrics(const QFontMetrics &fm, const QString &text, int maxWidth)
+{
+    QStringList out;
+    const QStringList paragraphs = text.split(QLatin1Char('\n'));
+    for (const QString &para : paragraphs) {
+        if (para.isEmpty()) continue;
+        QString remaining = para;
+        while (!remaining.isEmpty()) {
+            if (remaining.size() <= 1 || fm.horizontalAdvance(remaining) <= maxWidth) {
+                out.append(remaining);
+                break;
+            }
+            int lo = 1, hi = remaining.size() - 1, best = 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) / 2;
+                if (fm.horizontalAdvance(remaining.left(mid)) <= maxWidth) {
+                    best = mid;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            out.append(remaining.left(best));
+            remaining = remaining.mid(best);
+        }
+    }
+    return out;
+}
+
+BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &rawContent, bool isSelf, const QString &timestamp, const QString &senderName) const
 {
     CachedData data;
     QString content = rawContent;
@@ -870,25 +952,46 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
         const_cast<BubbleDelegate*>(this)->m_timeFm = new QFontMetrics(m_timeFont);
     }
 
+    // ===== 系统事件：居中的细胶囊（头像 + 昵称 + 正文 + 时间），不走普通气泡 =====
     const int maxBubbleWidth = 460;
-    QStringList lines;
-    const QStringList paragraphs = content.split('\n');
-    for (const QString &para : paragraphs) {
-        QString remaining = para;
-        while (!remaining.isEmpty()) {
-            int lastGood = 0;
-            int totalWidth = 0;
-            for (int i = 0; i < remaining.length(); ++i) {
-                int charWidth = m_textFm->horizontalAdvance(remaining.at(i));
-                if (totalWidth + charWidth > maxBubbleWidth) break;
-                totalWidth += charWidth;
-                lastGood = i + 1;
-            }
-            if (lastGood == 0) lastGood = 1;
-            lines.append(remaining.left(lastGood));
-            remaining = remaining.mid(lastGood);
-        }
+    if (!isSelf && isEventContent(rawContent)) {
+        data.isEvent = true;
+        const QString evText = content.simplified();   // 事件正文压成单行
+        QString evName = senderName.trimmed();
+        if (evName.isEmpty()) evName = QStringLiteral("系统");
+
+        const int avatarSize = 22;
+        const int padL = 8, padR = 10, padV = 5;
+        const int gapAvatar = 6, gapName = 6, gapTime = 8;
+        const int lineH = m_nameFm->height();
+        const int nameW = m_nameFm->horizontalAdvance(evName);
+        const int timeW = m_timeFm->horizontalAdvance(timestamp);
+        const int maxTextW = qMax(120, maxBubbleWidth - nameW - timeW - 70);
+
+        // 正文按事件字号换行（事件一般很短，多数一行就结束）
+        QStringList evLines;
+        if (evText.isEmpty())
+            evLines.append(QString());
+        else
+            evLines = wrapTextByMetrics(*m_nameFm, evText, maxTextW);
+        int textW = 0;
+        for (const QString &l : std::as_const(evLines))
+            textW = qMax(textW, m_nameFm->horizontalAdvance(l));
+        const int linesH = evLines.size() * lineH;
+        const int innerH = qMax(avatarSize, linesH);
+
+        data.displayText = evText;
+        data.wrappedLines = evLines;
+        data.textWidth = textW;
+        data.textHeight = linesH;
+        data.bubbleHeight = innerH + padV * 2;
+        data.bubbleWidth = padL + avatarSize + gapAvatar + nameW + gapName
+                         + textW + gapTime + timeW + padR;
+        data.totalHeight = data.bubbleHeight + kItemGap;
+        return data;
     }
+
+    QStringList lines = wrapTextByMetrics(*m_textFm, content, maxBubbleWidth);
     data.wrappedLines = lines;
 
     // 4. 计算文本宽度和高度
@@ -956,15 +1059,49 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
 
 // 气泡矩形 —— paint 与双击命中共用这一份几何，改一处两边同时生效
 QRect BubbleDelegate::bubbleRectFor(const QRect &itemRect, bool isSelf,
-                                    int bubbleWidth, int bubbleHeight) const
+                                    int bubbleWidth, int bubbleHeight, bool isEvent) const
 {
     const int avatarSize = 40;
     const int margin = 20;
+    if (isEvent)
+        return QRect(itemRect.left() + (itemRect.width() - bubbleWidth) / 2,
+                     itemRect.top(), bubbleWidth, bubbleHeight);
     if (isSelf)
         return QRect(itemRect.right() - bubbleWidth - avatarSize - margin * 2,
                      itemRect.top(), bubbleWidth, bubbleHeight);
     return QRect(itemRect.left() + avatarSize + margin * 2,
                  itemRect.top(), bubbleWidth, bubbleHeight);
+}
+
+// 取 40px 圆角方块头像（磁盘上是正方形原图；缓存 key = 头像文件路径）
+QPixmap BubbleDelegate::loadAvatarPixmap(const QString &sender, bool isSelf) const
+{
+    const int avatarSize = 40;
+    const int avatarRadius = 11;             // 40px 头像 → 圆角 11，约 28%
+    const QString avatarPath = avatarCachePath(isSelf ? QString::number(chatPage->m_appid) : sender);
+    if (m_avatarCache.contains(avatarPath))
+        return *m_avatarCache[avatarPath];
+    if (!QFile::exists(avatarPath))
+        return QPixmap();
+
+    QPixmap original(avatarPath);
+    if (original.isNull())
+        return QPixmap();
+    QPixmap scaled = original.scaled(avatarSize, avatarSize, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+    int x = (scaled.width() - avatarSize) / 2;
+    int y = (scaled.height() - avatarSize) / 2;
+    QPixmap cropped = scaled.copy(x, y, avatarSize, avatarSize);
+    QPixmap rounded(avatarSize, avatarSize);
+    rounded.fill(Qt::transparent);
+    QPainter p(&rounded);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    QPainterPath path;
+    path.addRoundedRect(QRectF(0, 0, avatarSize, avatarSize), avatarRadius, avatarRadius);
+    p.setClipPath(path);
+    p.drawPixmap(0, 0, cropped);
+    p.end();
+    m_avatarCache.insert(avatarPath, new QPixmap(rounded));
+    return rounded;
 }
 
 // 双击命中：pos 用视图坐标（不是 item 内坐标），itemRect = msgListView->visualRect(index)
@@ -974,18 +1111,24 @@ int BubbleDelegate::imageIndexAt(const QModelIndex &index, const QRect &itemRect
 
     const QString content = index.data(MessageListModel::ContentRole).toString();
     const bool isSelf = index.data(MessageListModel::IsSelfRole).toBool();
-    const QString cacheKey = content + (isSelf ? "_self" : "_other");
+    if (!isSelf && isEventContent(content)) return -1;   // 事件胶囊没有图片
+    const QString cacheKey = bubbleCacheKey(content,
+                                            index.data(MessageListModel::name).toString(),
+                                            index.data(MessageListModel::TimestampRole).toString(),
+                                            isSelf);
 
     CachedData *cached = m_cache[cacheKey];
     CachedData local;
     if (!cached) {
         local = prepareMessageData(content, isSelf,
-                                   index.data(MessageListModel::TimestampRole).toString());
+                                   index.data(MessageListModel::TimestampRole).toString(),
+                                   index.data(MessageListModel::name).toString());
         cached = &local;
     }
     if (cached->images.isEmpty()) return -1;
 
-    const QRect bubble = bubbleRectFor(itemRect, isSelf, cached->bubbleWidth, cached->bubbleHeight);
+    const QRect bubble = bubbleRectFor(itemRect, isSelf, cached->bubbleWidth, cached->bubbleHeight,
+                                       cached->isEvent);
     // 与 paint 里一致：内容区左上角 = 气泡左上角 + (12, 6)，图片区再往下 imagesTop
     const QPoint origin = bubble.topLeft() + QPoint(12, 6) + QPoint(0, cached->imagesTop);
 
@@ -1022,16 +1165,76 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
     QString timestamp = index.data(MessageListModel::TimestampRole).toString();
 
     // 3. 生成缓存 key，获取或创建缓存数据
-    QString cacheKey = content + (isSelf ? "_self" : "_other");
+    QString cacheKey = bubbleCacheKey(content, name, timestamp, isSelf);
     // 缓存命中就直接用；没命中算一份，插得进去就用缓存里的，插不进去就用这份局部的
     // （原来的写法在 insert 失败时会拿到指向块内临时对象的悬空指针）
     CachedData localData;
     CachedData *cached = m_cache[cacheKey];
     if (!cached) {
-        localData = prepareMessageData(content, isSelf, timestamp);
+        localData = prepareMessageData(content, isSelf, timestamp, name);
         if (m_cache.insert(cacheKey, new CachedData(localData)))
             cached = m_cache[cacheKey];
         if (!cached) cached = &localData;
+    }
+
+    QRect rect = option.rect;
+
+    // ---------- 系统事件：居中的细胶囊（头像 + 昵称 + 正文 + 时间） ----------
+    if (cached->isEvent) {
+        const QRect pill = bubbleRectFor(rect, false, cached->bubbleWidth, cached->bubbleHeight, true);
+        const int avatarSize = 22;
+        const int avatarRadius = 7;
+        const int padL = 8, gapAvatar = 6, gapName = 6;
+
+        painter->setRenderHint(QPainter::Antialiasing, true);
+        painter->setRenderHint(QPainter::TextAntialiasing, true);
+        painter->setPen(Qt::NoPen);
+        painter->setBrush(QColor(243, 238, 231));
+        painter->drawRoundedRect(pill, pill.height() / 2.0, pill.height() / 2.0);
+
+        // 头像（40px 缓存图，画到 22px）
+        const QRect avatarRect(pill.left() + padL,
+                               pill.center().y() - avatarSize / 2 + 1,
+                               avatarSize, avatarSize);
+        const QPixmap avatarPixmap = loadAvatarPixmap(sender, false);
+        if (!avatarPixmap.isNull()) {
+            painter->setRenderHint(QPainter::SmoothPixmapTransform, true);
+            painter->drawPixmap(avatarRect, avatarPixmap, QRect(0, 0, avatarPixmap.width(), avatarPixmap.height()));
+            painter->setRenderHint(QPainter::SmoothPixmapTransform, false);
+        } else {
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(QColor(214, 205, 192));
+            painter->drawRoundedRect(avatarRect, avatarRadius, avatarRadius);
+            painter->setFont(m_nameFont);
+            painter->setPen(Qt::white);
+            painter->drawText(avatarRect, Qt::AlignCenter, name.left(1));
+        }
+        painter->setRenderHint(QPainter::Antialiasing, false);
+
+        // 昵称 + 正文 + 时间：一行排开，垂直居中（正文多行时整体居中）
+        const int nameW = m_nameFm->horizontalAdvance(name);
+        const int timeW = m_timeFm->horizontalAdvance(timestamp);
+        const int textLeft = avatarRect.right() + 1 + gapAvatar;
+        const int linesH = cached->wrappedLines.size() * m_nameFm->height();
+        const int textTop = pill.center().y() - linesH / 2;
+
+        painter->setFont(m_nameFont);
+        painter->setPen(QColor(140, 129, 117));
+        const int nameBase = pill.center().y() + (m_nameFm->ascent() - m_nameFm->descent()) / 2;
+        painter->drawText(textLeft, nameBase, name);
+
+        painter->setPen(QColor(74, 66, 58));
+        int y = textTop;
+        for (const QString &line : cached->wrappedLines) {
+            painter->drawText(textLeft + nameW + gapName, y + m_nameFm->ascent(), line);
+            y += m_nameFm->height();
+        }
+
+        painter->setFont(m_timeFont);
+        painter->setPen(QColor(179, 169, 156));
+        const int timeBase = pill.center().y() + (m_timeFm->ascent() - m_timeFm->descent()) / 2;
+        painter->drawText(pill.right() - 10 - timeW, timeBase, timestamp);
+        return;
     }
 
     // 4. 从缓存数据中取出绘制所需字段
@@ -1046,7 +1249,6 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
     const int bubbleHeight = cached->bubbleHeight;
     const int bubbleWidth  = cached->bubbleWidth;
 
-    QRect rect = option.rect;
     QRect avatarRect;
     const int avatarTopMargin = 4;
     if (isSelf) {
@@ -1059,31 +1261,7 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
     // ---------- 绘制头像（使用缓存） ----------
     // 磁盘上存的是正方形原图，这里裁成圆角方块（老版本存的是圆形，见 avatarCachePath 注释）
     const int avatarRadius = 11;             // 40px 头像 → 圆角 11，约 28%
-    // m_appid 是 int，sender 是 QString —— 三元里先统一成 QString 再拼路径
-    const QString avatarPath = avatarCachePath(isSelf ? QString::number(chatPage->m_appid) : sender);
-    QPixmap avatarPixmap;
-    if (m_avatarCache.contains(avatarPath)) {
-        avatarPixmap = *m_avatarCache[avatarPath];
-    } else if (QFile::exists(avatarPath)) {
-        QPixmap original(avatarPath);
-        if (!original.isNull()) {
-            QPixmap scaled = original.scaled(avatarSize, avatarSize, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-            int x = (scaled.width() - avatarSize) / 2;
-            int y = (scaled.height() - avatarSize) / 2;
-            QPixmap cropped = scaled.copy(x, y, avatarSize, avatarSize);
-            QPixmap rounded(avatarSize, avatarSize);
-            rounded.fill(Qt::transparent);
-            QPainter p(&rounded);
-            p.setRenderHint(QPainter::Antialiasing, true);
-            QPainterPath path;
-            path.addRoundedRect(QRectF(0, 0, avatarSize, avatarSize), avatarRadius, avatarRadius);
-            p.setClipPath(path);
-            p.drawPixmap(0, 0, cropped);
-            p.end();
-            avatarPixmap = rounded;
-            m_avatarCache.insert(avatarPath, new QPixmap(avatarPixmap));
-        }
-    }
+    const QPixmap avatarPixmap = loadAvatarPixmap(sender, isSelf);
 
     if (!avatarPixmap.isNull()) {
         painter->setRenderHint(QPainter::Antialiasing, true);
@@ -1187,11 +1365,12 @@ QSize BubbleDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelI
     QString content = index.data(MessageListModel::ContentRole).toString();
     bool isSelf = index.data(MessageListModel::IsSelfRole).toBool();
     QString timestamp = index.data(MessageListModel::TimestampRole).toString();
+    QString name = index.data(MessageListModel::name).toString();
 
-    QString cacheKey = content + (isSelf ? "_self" : "_other");
+    QString cacheKey = bubbleCacheKey(content, name, timestamp, isSelf);
     CachedData *cached = m_cache[cacheKey];
     if (!cached) {
-        CachedData data = prepareMessageData(content, isSelf, timestamp);
+        CachedData data = prepareMessageData(content, isSelf, timestamp, name);
         m_cache.insert(cacheKey, new CachedData(data));
         cached = m_cache[cacheKey];
     }

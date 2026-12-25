@@ -36,7 +36,6 @@
 #include <memory>
 #include <qnetworkreply.h>
 #include <chrono>
-#include "cospool.h"
 #include "cnbuploader.h"   // ImgUploadCtx / ImgUploadResult（图片上传链的上下文与出参）
 using Callback = std::function<void(const QString&, QNetworkReply::NetworkError)>;
 
@@ -44,7 +43,7 @@ using Callback = std::function<void(const QString&, QNetworkReply::NetworkError)
 //   空 / "false" → 0（false）；"true" → 1（true）；其他（如 32 位目标用户 openid）→ 2
 inline int wakeupToInt(const QString &v)
 {
-    if (v.isEmpty() || v == QLatin1String("false")) return 0;
+    if (v.isEmpty() || v == QLatin1String("false") || v == QLatin1String("0")) return 0;
     if (v == QLatin1String("true")) return 1;
     return 2;
 }
