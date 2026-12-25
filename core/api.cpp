@@ -3581,7 +3581,7 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
         return uploadRichMedia(targetType, openid, fileType, data, filename, expireTime, md5, ok, outurl);
     }
 
-    // ---- md5/sha1/md5_10m 一律用原文件真实值（申请大小才固定 100K）----
+    // ---- md5/sha1/md5_10m 一律用原文件真实值（file_size 也按真实大小，见下）----
     qint64 fileSize = data.size();
     QCryptographicHash md5Hash(QCryptographicHash::Md5);
     md5Hash.addData(data);
@@ -3600,7 +3600,7 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
     // 兜底：复用链任何一步失败 → 退回普通富媒体上传（声明真实大小、按真实内容走完整分片），
     //   保证图能发出去；同时记一条事件日志，方便看清挂在哪一步。
     auto fallbackDirect = [&](const QString &why) -> QString {
-        AppendEventLog(QString("富媒体图片上传失败，改走普通上传：") + why.left(200));
+        AppendEventLog(QString("富媒体图片上传失败，改走普通上传：") + why.left(600));
         const QString nm = filename.isEmpty() ? QStringLiteral("text.png") : filename;
         return uploadRichMedia(targetType, openid, fileType, data, nm, expireTime, md5, ok, outurl);
     };
@@ -3609,13 +3609,14 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
     fromPool = takeCosPutEntry(entry);
     haveEntry = fromPool;
 
-    // ---- 2. 池空 → upload_prepare：file_size 固定 100K（只下发 1 个分片 + put 链接，
-    //      与 uploadSmallVideo 同一套路；cos presigned put 实际可传任意大小）----
+    // ---- 2. 池空 → upload_prepare：file_size 按真实大小（只下发 1 个分片 + put 链接）----
     // ⚠ 以前这里「先传占位 PNG → finish(占位) → files → 再把真实内容 put 覆盖」，
     //   实测最后那步 put 连续 3 次失败（同一链接 finish/files 完成后被平台锁住，不能再写）。
     //   现在恢复成小视频验证过的顺序：真实内容一次 put（放在 finish 之前）→ finish(真实) → files。
     if (!haveEntry) {
-        const qint64 APPLY_SIZE = 100 * 1024;
+        // ⚠ 不能用固定 100K：实测「申请 100K + put 真实图片(>100K)」被 COS 403（AccessDenied）——
+        //   平台按申请的 file_size 限定该链接可写大小；普通上传一直是按真实大小申请（成功路径），照它对齐。
+        const qint64 APPLY_SIZE = fileSize;
         QJsonObject prepJson;
         prepJson["file_type"] = 1;
         prepJson["file_name"] = filename.isEmpty() ? QStringLiteral("text.png") : filename;
@@ -3667,7 +3668,8 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
         }
     }
     if (!putOk) {
-        return fallbackDirect(QStringLiteral("put 文件到 cos 失败(重试3次)：") + lastPutErr.left(160));
+        const QString which = fromPool ? QStringLiteral("pool") : QStringLiteral("new");
+        return fallbackDirect(QStringLiteral("put 文件到 cos 失败(重试3次)：[") + which + "] " + lastPutErr.left(300));
     }
 
     // ---- 3.5 复用捷径（md 图片）：put 覆盖 cos 内容即完成 —— 省掉 finish + files 两个 API，
@@ -3960,6 +3962,32 @@ static void poolFreshFilesStep(int appid, const QQBotClient *self,
         }));
 }
 
+// COS 403/400 的错误响应是 XML（<?xml ...><Error><Code>..</Code><Message>..</Message>..）
+// 日志只截前 160 字符刚好停在 XML 声明处，关键原因全丢 → 这里把 Code/Message 抽出来拼短串。
+// 抽不到就压掉换行/多余空白后截 300 字符。
+static QString summarizeCosErrorBody(const QString &body)
+{
+    const QString raw = body.trimmed();
+    if (raw.isEmpty()) return QString();
+    auto pick = [&raw](const QString &tag) -> QString {
+        const QString open  = QStringLiteral("<") + tag + QStringLiteral(">");
+        const QString close = QStringLiteral("</") + tag + QStringLiteral(">");
+        const int a = raw.indexOf(open);
+        if (a < 0) return QString();
+        const int b = raw.indexOf(close, a + open.size());
+        if (b < 0) return QString();
+        return raw.mid(a + open.size(), b - a - open.size()).trimmed();
+    };
+    const QString code = pick(QStringLiteral("Code"));
+    const QString msg  = pick(QStringLiteral("Message"));
+    if (!code.isEmpty() || !msg.isEmpty())
+        return (code + (msg.isEmpty() ? QString() : QStringLiteral(" / ") + msg)).left(300);
+    QString one = raw;
+    one.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    one.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    return one.simplified().left(300);
+}
+
 // uploadRichMediaPool 的纯回调版：prepare → put → finish → files 全链路异步，零线程零阻塞。
 // 与阻塞版逻辑逐行对应（取池/复用捷径/暂存回池机制完全一致），仅把三个 PostSync 换成 PostAsync、
 // 阻塞 put 换成 put2（NetManager::putAsync，已具备 cos 内网直连）。
@@ -4033,7 +4061,7 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
     auto fallbackDirect = [stp, appid, onDone](const QString &why) {
         QQBotClient *c = m_botClients.value(appid);
         if (!c) return;
-        AppendEventLog(QString("富媒体图片上传失败，改走普通上传：") + why.left(200));
+        AppendEventLog(QString("富媒体图片上传失败，改走普通上传：") + why.left(600));
         c->uploadRichMediaAsync(stp->targetType, stp->openid, stp->fileType,
                                 stp->data, stp->filename, onDone);
     };
@@ -4103,12 +4131,13 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
                 [appid, stp, afterPut, fail, fallbackDirect, tryPut](const NetReplyInfo &ri) {
                     const bool httpOk = (ri.httpStatus == 0 || (ri.httpStatus >= 200 && ri.httpStatus < 300));
                     if (ri.error == QNetworkReply::NoError && httpOk) { afterPut(); return; }
-                    stp->lastPutErr = QStringLiteral("err=%1 http=%2 %3%4")
+                    stp->lastPutErr = QStringLiteral("[%1] err=%2 http=%3 %4%5")
+                        .arg(stp->fromPool ? QStringLiteral("pool") : QStringLiteral("new"))
                         .arg(static_cast<int>(ri.error))
                         .arg(ri.httpStatus)
                         .arg(ri.errorString.left(120))
                         .arg(ri.body.isEmpty() ? QString()
-                                               : QStringLiteral(" body=") + ri.body.left(160));
+                                               : QStringLiteral(" body=") + summarizeCosErrorBody(ri.body));
                     stp->retry++;
                     if (stp->retry < 3) {
                         stp->currentTimeout += 10000;
@@ -4119,14 +4148,15 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
                 });
     };
 
-    // ---- 2. 池子没有 → upload_prepare（file_size 固定 100K，md5 用真实值）----
+    // ---- 2. 池子没有 → upload_prepare（file_size 按真实大小，md5 用真实值）----
     if (stp->fromPool) {
         (*tryPut)();
         return;
     }
     QQBotClient *c = m_botClients.value(appid);
     if (!c) return;
-    const qint64 APPLY_SIZE = 100 * 1024;    // 申请 100K，cos 实际可传任意大小
+    // ⚠ 不能用固定 100K（同阻塞版：真实图片 > 100K 时 put 该链接被 COS 403）→ 按真实大小申请
+    const qint64 APPLY_SIZE = stp->fileSize;
 
     QJsonObject prepJson;
     prepJson["file_type"] = fileType;

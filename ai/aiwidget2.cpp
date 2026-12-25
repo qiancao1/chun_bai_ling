@@ -234,7 +234,8 @@ QString 内置函数处理(const MessageEvent &ev,const QString &tool_name,const
 代码通过 返回 '[通过]'，需要用户确认 返回 '[待确认]+说明可能的危害,因为用户可能也不懂',返回 '[拒绝]+理由\n\n下面是审核的python代码
 
 )";
-        res = ai_ui->Ai_post(model,设定+p1,ev.type);
+        // 第三参是超时毫秒（不是消息类型），传 0 走默认 180 秒（3 分钟）；以前误传 ev.type 被裁成 5 秒
+        res = ai_ui->Ai_post(model,设定+p1,0);
         if(res.contains("[通过]"))
         {
             res = python_code_print(p1, ev);   // print 出来的内容即返回值

@@ -38,10 +38,8 @@ class AccountPage;
 class LogPage;
 class PluginPage;
 class ChatPage;
-class QcSessionEventFilter;   // 前向声明必须跨平台：类的 friend 声明不能只在 Win 下可见
 #ifdef _WIN32
 class SharedMemoryBridge;
-class QAbstractNativeEventFilter;
 #endif
 
 
@@ -87,24 +85,7 @@ private:
     void beginResize(Qt::Edges edges, const QPoint &globalPos);
     void performResize(const QPoint &globalPos);
     void setWindowShadowMargin(int m);   // 最大化/全屏时把外圈阴影带收掉
-    // ── 远程桌面（RDP）重连后分层窗口“幽灵帧”兜底 ──
-    // ⚠ 声明不能裹 #ifdef _WIN32：定义在 .cpp 里是跨平台存在的（内部各自 #ifdef Q_OS_WIN），
-    //   Linux 下缺声明会报 "no declaration matches" 整批编译失败。
-    friend class QcSessionEventFilter;
-    void registerRemoteSessionWatch();                    // 注册 WTS 通知 + 原生事件过滤器 + 轮询
-    void handleRemoteSessionEvent(int wtsCode, const QString &src);
-    void pollWtsConnectState();                           // 轮询会话连接状态（兜底）
-    void scheduleWindowRecover(int delayMs);              // 排一次“最小化→还原”恢复
-    void performWindowRecover();
-#ifndef Q_OS_WIN
-    // 非 Windows 平台用空壳占位，避免引入 QAbstractNativeEventFilter 头
-    void *m_sessionEventFilter = nullptr;
-#else
-    QAbstractNativeEventFilter *m_sessionEventFilter = nullptr;
-#endif
-    int m_wtsConnectState = -1;
-    bool m_recoverInFlight = false;
-    qint64 m_lastRecoverMs = 0;
+    // 远程桌面重连自动恢复已撤销（会强制弹出最小化的窗口、正常重连时闪窗），见 2026-12-23 记录
     void updateCurrentBotInfo();
     void cycleCurrentBot();
     void showBotSelectorMenu();

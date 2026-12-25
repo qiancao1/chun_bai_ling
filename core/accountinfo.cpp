@@ -37,7 +37,7 @@ QString AccountInfo::toJson() const {
     obj["markdown_pd"]= markdown_pd;
     obj["markdown_pd"]= markdown_pd_mb;
     obj["botqq"] = botqq;
-
+    obj["id"] = unid;
     obj["nickname"] = nickname;
     obj["avatarPath"] = avatarPath;
 
@@ -216,7 +216,7 @@ void AccountInfo::fromJson(const QJsonObject &obj,AccountInfo &info) {
     info.markdown_pd = obj["markdown_pd"].toBool();
     info.markdown_pd_mb = obj["markdown_pd"].toBool();
     info.botqq = obj["botqq"].toString();
-
+    info.unid = obj["id"].toString();
     info.nickname = obj["nickname"].toString();
     info.avatarPath = obj["avatarPath"].toString();
 

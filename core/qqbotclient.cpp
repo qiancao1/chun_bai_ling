@@ -1534,7 +1534,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     if (ev.msgType == "GROUP_AT_MESSAGE_CREATE" || ev.msgType == "GROUP_MESSAGE_CREATE") {
         ev.type = 0;   // 群
         ev.fullType = (ev.msgType == "GROUP_MESSAGE_CREATE");
-
+        ev.at_you = !ev.fullType;
         QJsonObject author = d.value("author").toObject();
         ev.user = author.value("union_openid").toString();
         if (ev.user.isEmpty()) ev.user = author.value("id").toString();
@@ -1560,7 +1560,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
                     if(!arronj["is_you"].toBool()) continue;
                     ev.at_you = true;
                     ev.bot_admin = (arronj["member_role"].toString() == "admin");
-                    m_info->unid= arronj["id"].toString();
+                    m_info->unid = arronj["id"].toString();
                 }
                 break;
             }
@@ -1570,21 +1570,19 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
         {
             ev.at_you = true;
             ev.msg.remove("<@"+m_info->unid+">");
-
             for (const QJsonValue &a : array)//从这里获取机器人是不是管理员
             {
                 if(a.isObject())
                 {
                     QJsonObject arronj = a.toObject();
                     if(!arronj["is_you"].toBool()) continue;
-                    ev.at_you = true;
                     ev.bot_admin = (arronj["member_role"].toString() == "admin");
-                    m_info->unid= arronj["id"].toString();
+
                 }
                 break;
             }
         }
-
+        if(d.value("message_type").toInt()==104) ev.at_you=false;
     }
     else if (ev.msgType == "C2C_MESSAGE_CREATE") {
         ev.type = 2;   // 私聊
@@ -3045,7 +3043,7 @@ void QQBotClient::fetchSelfInfo()
             return;
         }
         m_info->pduid = uid;
-        m_info->unid = obj.value("union_openid").toString();
+        //m_info->unid = obj.value("union_openid").toString();
         m_info->nickname = nickname;
 
         if (!avatarUrl.isEmpty()) {

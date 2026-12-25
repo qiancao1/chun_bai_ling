@@ -192,11 +192,7 @@ struct AccountInfo {
     QString ldsd;//看完广告提示词
     QString gxrz;//更新日志
     QString qiandao;//签到（普通文本 = 回复模板，+1000/天；#python 开头 = 脚本，返回值决定加多少铃铛）
-    // 「默认按钮」：JSON 文本（群管 → 默认按钮，WebUI 同名字段 default_buttons）。
-    // 作用：机器人发消息时，如果这条消息**自己没带按钮**（既没有 #b:#{...}#b:#、也没命中
-    // 「md 按钮规则」），就用这里的按钮兜底。留空 = 不启用。
-    // 存的是原始文本（可能是 {"keyboard":{...}} / {"content":{...}} / {"rows":[...]} /
-    // 数组 / 整段 #b:#{...}#b:#），真正往消息里塞的是 defaultButtonKeyboard()。
+
     QString default_buttons;
     //=========AI
     QString Ai_nickname;           // 机器人名（显示在左侧列表）
@@ -250,10 +246,7 @@ struct AccountInfo {
     mutable QJsonValue btnCacheVal;
     mutable bool btnCacheReady = false;
 
-    // 跨天清零：「今日」相关计数器（今日收发 / 今日加群退群 / 今日好友 / 今日频道）
-    // 到新的一天就归零。用儒略日比较（完整日期，不是几号），跨月、跨年都准。
-    // 三处都会调：读取配置时、定时任务每分钟、首页刷新时 —— 程序连跑几天也能自己清零。
-    // 返回 true 表示这次真的清零了。
+
     bool checkDailyReset();
 
 };

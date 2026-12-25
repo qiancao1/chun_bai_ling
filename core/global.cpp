@@ -586,10 +586,7 @@ static QString hintFillFallback(const QString &tpl, const QString &userText, int
 {
     static const QString kPlaceholder = QStringLiteral("[匹配指令]");
     if (!tpl.contains(kPlaceholder)) return tpl;
-
     const QStringList best = hintClosestCommands(userText, appid, kHintMaxCount);
-    // 一行 3 个：9 条串成一行太长，按 3 个断一次行（'\n' 发送前会被 normalizeNewlinesToCR 转成 '\r'）。
-    // 不足 3 个的尾巴就是最后一行，不会多出空行。
     QString fill;
     const int n = best.size();
     for (int i = 0; i < n; ++i) {
@@ -600,9 +597,6 @@ static QString hintFillFallback(const QString &tpl, const QString &userText, int
     QString out = tpl;
     out.replace(kPlaceholder, fill);    // 一条都没匹配上 → 占位符清空（不瞎猜，也不留一串方括号）
 
-    // ⚠ 一条都没匹配上时（纯数字、一串符号、或者正文压根没从日志库读回来），占位符会被换成空串。
-    // 要是文案本身就只有这一个占位符，整条消息就成了空串 → 调用方的 `!reply.isEmpty()` 直接吞掉，
-    // 用户看到的现象就是「发数字完全没反应、发中文英文正常」（中英文总能匹配到几条，所以非空）。
     if (fill.isEmpty() && out.trimmed().isEmpty())
         out = QStringLiteral("没有找到相近的指令，发送 [菜单]() 看看都能做什么");
     return out;

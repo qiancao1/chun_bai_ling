@@ -14103,6 +14103,9 @@ void AppWindow::Ai_posts_stream(const QString &model,std::function<void (const Q
 
     m_stream = std::make_unique<StreamSession>();
     m_stream->model = model;
+    // m_err 是「本轮各接口的错误汇总」，只在 tryNextStreamEndpoint 收尾时拼进「所有接口均失败」。
+    // 以前从不清 → 上一轮（甚至上几轮）的报错全留在里面，每失败一次就在消息里多叠一行。
+    m_err.clear();
     m_stream->callback = callback;
     m_stream->toolHandlers = m_toolHandlers; // 复制全局工具处理器
     updateSendBtn();                        // 进入「中断 / 排队」状态
@@ -14454,8 +14457,9 @@ void AppWindow::onStreamReadyRead()
             QJsonObject errObj = obj["error"].toObject();
             QString errText = errObj["message"].toString();
             if (!errText.isEmpty()) {
-                errText += "\n" + errObj["metadata"].toObject()["raw"].toString();
-                m_err += "\n" + errText;
+                const QString raw = errObj["metadata"].toObject()["raw"].toString();
+                if (!raw.isEmpty() && raw != errText) errText += "\n" + raw;
+                m_err += (m_err.isEmpty() ? QString() : QStringLiteral("\n")) + errText;
             }
             return;
         }

@@ -52,7 +52,12 @@ void CardWidget::setupUI() {
     QHBoxLayout *nameLayout = new QHBoxLayout;
     nameLayout->setSpacing(5);
     m_nicknameLabel = new QLabel;
-    m_nicknameLabel->setStyleSheet("background: transparent; color: #17202A; font-weight: 800; font-size: 13px;");
+    // ⚠ 样式表必须带选择器（限定到自身 objectName）：Qt 里不带选择器的声明块等价于
+    // `* { ... }`，会级联到该控件弹出的 QToolTip（Qt 把被悬停控件当作 tooltip 的
+    // 样式表父节点，且「越近的样式表优先级越高」压过 MainWindow/qApp 的 QToolTip 规则），
+    // 把 tooltip 的 background 也变成 transparent → 露出原生窗口的黑底（昵称悬停黑框）。
+    m_nicknameLabel->setObjectName("cardNicknameLabel");
+    m_nicknameLabel->setStyleSheet("QLabel#cardNicknameLabel { background: transparent; color: #17202A; font-weight: 800; font-size: 13px; }");
     // ⚠ 必须给一个显式最小宽度：QLabel 没有 wordWrap 时 minimumSizeHint 就是整段文本宽度，
     // 昵称一长就把卡片的最小宽度顶到超过滚动区可视宽 → 右侧「登录/删除」被裁到框外、
     // 下面那行「+ 添加账号」跟着一起溢出。
