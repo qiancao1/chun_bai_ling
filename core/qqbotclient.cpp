@@ -1561,15 +1561,16 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
                     ev.at_you = true;
                     ev.bot_admin = (arronj["member_role"].toString() == "admin");
                     m_info->unid = arronj["id"].toString();
+                    m_info->atid ="<@"+m_info->unid+">";
                 }
                 break;
             }
         }
 
-        if(!m_info->unid.isEmpty() && ev.msg.contains(m_info->unid))
+        if(!m_info->unid.isEmpty() && ev.msg.contains(m_info->atid))
         {
             ev.at_you = true;
-            ev.msg.remove("<@"+m_info->unid+">");
+            ev.msg.remove(m_info->atid);
             for (const QJsonValue &a : array)//从这里获取机器人是不是管理员
             {
                 if(a.isObject())

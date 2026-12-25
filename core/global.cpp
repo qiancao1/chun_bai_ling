@@ -2604,40 +2604,24 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
     // 先归一化（只 trim + 把 <@!id> 折成 <@id>，不切 at —— 见 normalizeCmdMsg 的注释）。
     ev.msg = normalizeCmdMsg(ev.msg);
 
-    // 收消息时框架已经删掉了「@机器人」那个标签，剩下的 at 都是别人 = 指令目标，绝不能动。
-    // 这里只兜一种漏网写法：<@!机器人id>（qqbotclient 里只删了 <@id>，带 ! 的会漏）。
-    // 万一漏了，尾部多一个 at 会让「踢 <@目标>」这类整句正则的 $ 匹配不上。
     if (QQBotClient *bc = m_botClients.value(info->appid_int, nullptr)) {
         const QString buid = bc->m_info->unid;
         if (!buid.isEmpty()) {
-            ev.msg.remove(QLatin1String("<@!") + buid + QLatin1Char('>'));
+            //ev.msg.remove(QLatin1String("<@!") + buid + QLatin1Char('>'));//这个是频道 频道并不是 unid 所以这个代码是有问题的
             ev.msg.remove(QLatin1String("<@")  + buid + QLatin1Char('>'));
             ev.msg = ev.msg.trimmed();
         }
     }
 
-    // ── AI 工作台「QQ 对话模式」 ──
-    // 绑定的那个人私聊说话时，整条消息交给工作台（AI 对话 / 新建插件 / 新对话 / 指定文件夹），
-    // **内置指令、黑名单、违禁词、关键词、插件分发一个都不走** —— 用户要求「不进指令处理」。
-    // 没配、没进对话模式、换了个号或换了个人 → 回调自己 return false，这里零影响。
-    // 只在「内置指令」之前拦：一旦进去了，「新建插件」这类词可能先被别的内置指令吃掉。
-    // msgId 可能是包装过的（"|S<token>|<真实msgid>"，签到聚合用）—— 工作台要靠它做**被动回复**，
-    // 传下去的一律是真实 msgid，带 | 的拼进 URL 只会换来一个 400。
+
     const QPair<int, QString> wrMsg = splitWrappedMsgId(ev.msgId, ev.type);
-    // ⚠ 群里必须**真的 @了机器人**才转工作台：GROUP_MESSAGE_CREATE 是**全量群消息**
-    // （机器人在群里有管理员/接全量权限时，谁说话都推一份，不 @ 也推），
-    // 不判 ev.at_you 就会把整个群的闲聊都吃进工作台 —— 你随便说句话它就开始回。
-    // GROUP_AT_MESSAGE_CREATE 本身就是「@机器人」事件（QQ 只在 @ 时才推），直接放行，
-    // 不依赖 at_you 解析成不成功（m_info->unid 没拿到时 at_you 可能漏判）。
+
     const bool groupNoAt = (ev.type == 0 && !ev.at_you
                             && ev.msgType != QLatin1String("GROUP_AT_MESSAGE_CREATE"));
     if (!groupNoAt && g_aiQqRouter
         && g_aiQqRouter(info->appid_int, ev.type, ev.user, ev.groupId, ev.msg, wrMsg.second))
     {
-        // 这条已经被工作台吃掉了，得把「未命中兜底」两条路都掐掉，
-        // 否则 QQ 上会紧跟着冒出模板里那句（常见写法「无指令回应」）：
-        //   ① 之前没被处理的消息还挂着按 openid 的 5 秒延迟定时器 → 先撤掉；
-        //   ② 本条状态位记成「已处理」（250）→ botnomsg 判 n>=250 就直接 return。
+
         cancelTimer(ev.groupId);
         if (wrMsg.first >= 0 && ev.type >= 0
             && ev.type + 1 < static_cast<int>(g_logdb.size()) && g_logdb[ev.type + 1])

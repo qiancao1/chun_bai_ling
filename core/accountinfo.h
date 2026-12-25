@@ -92,6 +92,7 @@ struct AccountInfo {
     QString StatT;
     QString pduid;
     QString unid;
+    QString atid;
     QString secret;
     QString botqq;  //可空 用于配置全量
 
