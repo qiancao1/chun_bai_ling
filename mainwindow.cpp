@@ -93,6 +93,14 @@
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
+## v1.7.5.297  (2026-12-25)
+- 修复 32位注册式 崩溃后重启没同步函数地址问题
+- 优化 批量推送
+- 优化 聊天室 ui内容 显示艾特名 文件 视频卡片
+- 优化 webui 会被搜索引擎扫的问题
+- 优化 agent工具浏览网页时处理文件的方式
+
+
 ## v1.7.5.296  (2026-12-25)
 - 调整 将戳一戳归类为 其他事件
 - 优化 聊天室界面 事件
@@ -602,19 +610,24 @@ MainWindow::MainWindow(QWidget *parent): QMainWindow(parent), resizing(false), e
         if(ss==homePage) homePage->refreshRuntimeStats();
         #ifdef _WIN32
         if (!bridge) return;
+        // 32 位插件正在自动重载（宿主刚重启）：加载 / 启用的同步等待会占住 32 位窗口线程，
+        // 心跳没回执 ≠ 它挂了 —— 别误判「无回执」再重启一次（会把正在跑的加载打断）。
+        if (pluginPage && pluginPage->isReloadingDll32()) {
+            miaomiao32 = 0;
+            return;
+        }
         if (miaomiao32 >= 2)
             AppendEventLog("与加载器通讯失败了.." + QString::number(miaomiao32));
         bridge->writeResponseToBlock(0, "{\"type\":7}");
         miaomiao32++;
-        miaomiao++;
         if (miaomiao32 >= 4) {
             if (bridge->restartYiProcess()) {
                 miaomiao32 = 0;
-                miaomiao = 7;
+                // 重启后不再「同步插件」（新进程里函数地址全变了，旧 fun 投递一调就崩）→
+                // 自动重新加载 32 位插件，拿回新地址并恢复原启用态。
+                if (pluginPage) pluginPage->reloadDll32Plugins();
             }
         }
-        if ((miaomiao & 7) == 0)
-            pluginPage->syncPluginsTo32();
         #endif
     });
     m_heartbeatTimer->start();

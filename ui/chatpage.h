@@ -105,6 +105,12 @@ struct BubbleImage {
     QRect relRect;       // 相对「图片区」左上角的矩形：排版时算好，paint 与双击命中共用同一份
 };
 
+// 文件/视频/语音消息（[file/video/audio,…] 标签）画成的卡片内容
+struct BubbleFileCard {
+    QString name;        // 文件名
+    QString sizeText;    // 已格式化的大小（如 11.5MB）
+};
+
 // 气泡绘制委托
 class BubbleDelegate : public QStyledItemDelegate
 {
@@ -115,12 +121,16 @@ public:
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override;
     struct CachedData {
         QStringList wrappedLines;  // 换行后的文本行
+        QList<bool> quotedLines;   // 与 wrappedLines 对齐：true = Markdown 引用行（> 开头）
         int textWidth = 0;         // 文本最大宽度
         int textHeight = 0;        // 文本总高度（不含名字和时间）
         QList<BubbleImage> images; // 这条消息的所有图片（可能多张，空=无图）
         bool hasImage = false;     // = !images.isEmpty()，保留这个字段给旧调用点
         int imagesHeight = 0;      // 图片区总高度（含行距与尾部间距，0=无图）
         int imagesTop = 0;         // 图片区相对气泡内容区顶点的 y 偏移（名字高 + 文本高 + 4）
+        QList<BubbleFileCard> files; // 文件卡片（[file,…] 标签显示成卡片）
+        int filesWidth = 0;        // 卡片统一宽度
+        int filesHeight = 0;       // 卡片区总高度（含间距与尾部间距，0=无卡片）
         int bubbleWidth = 130;     // 气泡宽度（paint 与双击命中共用同一份公式）
         QString displayText;       // 纯文本（去除标签后）
         int bubbleHeight = 30;     // 气泡框高度
@@ -149,9 +159,11 @@ private:
     mutable QCache<QString, QPixmap> m_avatarCache;  // 头像缓存
     mutable QCache<QString, QPixmap> m_imageCache;   // 图片缓存（key = 图片 URL）
     mutable QFont m_textFont;
+    mutable QFont m_quoteFont;   // Markdown 引用行：比正文小一号、灰色
     mutable QFont m_nameFont;
     mutable QFont m_timeFont;
     mutable QFontMetrics* m_textFm = nullptr;
+    mutable QFontMetrics* m_quoteFm = nullptr;
     mutable QFontMetrics* m_nameFm = nullptr;
     mutable QFontMetrics* m_timeFm = nullptr;
     QString resolveImageFile(const QString &url) const;     // 只查内存/磁盘，绝不发请求

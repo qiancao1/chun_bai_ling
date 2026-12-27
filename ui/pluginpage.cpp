@@ -2580,6 +2580,8 @@ bool PluginPage::handleShopCommand(const QString &frame, MessageEvent &msg)
                 offers.append(o);
             }
         } else if (p.type == 2) {                       // 32 位易语言：上架，可购买（走共享内存投递 + reqid）
+            // 32 位宿主重启后插件正在自动重载：旧 fun 地址不能上架/投递（一调就崩）
+            if (m_dll32Reloading.load(std::memory_order_relaxed)) continue;
             for (const ShopItem_Dll &g : std::as_const(p.DLL.shop)) {
                 if (g.fun <= 0) continue;               // 没有函数值 → 宿主调不了，别上架
                 ShopOffer o;
@@ -3120,6 +3122,9 @@ int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
         }
         else if(p.type == 2) //收集命中的 32 位插件，遍历结束后随帧一起投递
         {
+            // 32 位宿主重启后插件正在自动重载：此刻 m_pluginList 里缓存的 rule.fun 还是
+            // **旧进程的地址**，投给新进程一调就访问冲突（崩溃循环）。加载完之前直接跳过。
+            if (m_dll32Reloading.load(std::memory_order_relaxed)) continue;
             const QString &cfgKey = p.id.isEmpty() ? p.name : p.id;
             if(p.DLL.rules.size()>0){
                 for (const Rule_Dll &rule : std::as_const(p.DLL.rules)) {
@@ -3493,6 +3498,10 @@ int PluginPage::invokeToolCommand(const QString &pluginId, const QString &plugin
 
         // 32 位：和 dispatch_message 一样，把「命中项」并进帧顶层 plugins[] 投过去
 #ifdef _WIN32
+        if (m_dll32Reloading.load(std::memory_order_relaxed)) {
+            err = "32 位宿主刚重启，插件正在重新加载，请稍后再试";
+            return -1;
+        }
         if (!bridge) { err = "32 位模块未启动（miaomiao32 不在运行）"; return -1; }
         QJsonObject doc = QJsonDocument::fromJson(frameUtf8.constData()).object();
         if (doc.isEmpty()) { err = "构造 32 位消息帧失败"; return -1; }
@@ -4072,6 +4081,10 @@ void PluginPage::runPluginTest(int index, const QString &onlyKey, int onlyType, 
     // 32 位（易语言）：和 dispatch_message 一样把命中项并进帧顶层 plugins[] 投过去，
     // ⚠ 它那边是**异步**的（走共享内存 + 线程池），回复可能晚到，也可能串到下一条，仅供参考。
     auto invoke32 = [&](const Rule_Dll &rule, MessageEvent &one, const QString &, Row &row) {
+        if (m_dll32Reloading.load(std::memory_order_relaxed)) {
+            row.note = QStringLiteral("32 位宿主刚重启，插件正在重新加载，请稍后再试");
+            return;
+        }
         if (!bridge) { row.note = QStringLiteral("32 位模块没在运行"); return; }
         QJsonObject doc = QJsonDocument::fromJson(buildPluginTestFrame(one).toUtf8()).object();
         if (doc.isEmpty()) { row.note = QStringLiteral("构造 32 位消息帧失败"); return; }
@@ -6885,7 +6898,8 @@ QString PluginPage::LoadPlugin_DLL32(PluginInfo &info)
         return QString("DLL 文件不存在: %1").arg(info.path);
 
     QString baseName = originalFile.completeBaseName();
-    QString timestamp = QString::number(QDateTime::currentSecsSinceEpoch());
+    // 毫秒时间戳：秒级的时间戳在「同一秒内重载 / 32 位宿主重启后自动重载」时会撞名 → copy 失败
+    QString timestamp = QString::number(QDateTime::currentMSecsSinceEpoch());
     #ifdef Q_OS_WIN
         QString ext = ".dll";
     #elif Q_OS_MAC
@@ -6896,6 +6910,11 @@ QString PluginPage::LoadPlugin_DLL32(PluginInfo &info)
     QString newFileName = baseName + "_" + timestamp + ext;
     info.loadedDllPath = tmpDir.filePath(newFileName);
 
+    // 目标已存在（极端同毫秒撞名 / 上次残留）先删掉再复制；别删到源文件本身
+    if (QFile::exists(info.loadedDllPath)
+        && QFileInfo(info.loadedDllPath).absoluteFilePath() != QFileInfo(info.path).absoluteFilePath()) {
+        QFile::remove(info.loadedDllPath);
+    }
     if (!QFile::copy(info.path, info.loadedDllPath))
         return QString("复制 DLL 到临时目录失败: %1 -> %2")
             .arg(info.path, info.loadedDllPath);
@@ -6995,34 +7014,114 @@ QString PluginPage::LoadPlugin_DLL32(PluginInfo &info)
     return QString();   // 成功
 }
 
-void PluginPage::syncPluginsTo32()
+// ==================== 32 位宿主重启后的自动重载 ====================
+// 2026-12 用户拍板改的：32 位宿主崩了被拉起后**不再「同步插件」（type 10）**。
+// 原因：type 10 只把 64 位侧记着的插件列表发给 32 位新进程，新进程里插件重新加载后的
+// 函数地址与旧进程不同；而 64 位侧 m_pluginList 的 rule.fun / shop.fun 还是旧地址，
+// 下一次消息派发把旧 fun 塞进 plugins[] 投过去，32 位宿主按旧地址一调 = 访问冲突崩溃，
+// 又触发重启 → 无限循环。现在改成：重启后自动把每个 32 位插件重新走一遍 type 1 加载
+// （拿回新 fun），并恢复原启用态；重载期间 isReloadingDll32() 让所有 32 位投递先跳过。
+static constexpr int kDll32ReloadDelayMs    = 3000;   // 等新进程把共享内存/窗口线程准备好
+static constexpr int kDll32ReloadRetryMs    = 3000;   // 加载失败后的重试间隔
+static constexpr int kDll32ReloadMaxAttempt = 4;      // 第一遍 + 最多 3 次重试
+
+void PluginPage::reloadDll32Plugins()
 {
-    #ifdef _WIN32
+#ifdef _WIN32
     if (!bridge) return;
-    QJsonObject cmd;
-    cmd["type"] = 10;
 
-    QJsonArray pluginArray;
-    for (const auto& p : std::as_const(m_pluginList)) {
-        if(p.type!=2) continue;
-        QJsonObject plug;
-
-        plug["path"]    = p.loadedDllPath;
-        plug["Enable"]  = p.enabled;   // 注意键名首字母大写
-        plug["uuid"]    = p.uuid;
-        plug["appid"] =joinIntListFast(p.appid,",");
-        pluginArray.append(plug);
+    bool has32 = false;
+    for (const PluginInfo &p : std::as_const(m_pluginList)) {
+        if (p.type == 2) { has32 = true; break; }
     }
-    cmd["plugin"] = pluginArray;
+    if (!has32) return;                 // 没装 32 位插件：不用锁投递
 
-    // 返回值只是一句「结果说明」，丢进事件日志就行 —— 原来是阻塞等最多 5 秒，
-    // 而这个函数是**心跳里每 8 拍就调一次**（mainwindow 的心跳 lambda），
-    // 32 位模块没在跑的时候 GUI 线程会周期性卡住。改成异步：发出去，回来了再补日志。
-    sendData32Async(cmd, kData32TimeoutMs, [this](const QString &ret) {
-        if (ret.isEmpty()) return;
-        AppendEventLog(ret);
-    });
-    #endif
+    // 立刻锁住 32 位投递：从现在到重新加载完成，缓存的 fun 都是旧进程的地址，不许外投
+    m_dll32Reloading.store(true);
+    m_dll32ReloadAttempt = 0;
+    m_dll32PendingRetry.clear();
+    m_dll32WasEnabled.clear();
+    for (const PluginInfo &p : std::as_const(m_pluginList)) {
+        if (p.type == 2) m_dll32WasEnabled.insert(p.uuid, p.enabled);
+    }
+
+    // restartYiProcess 只负责拉起进程，不等就绪 → 延后几秒再发 type 1
+    QTimer::singleShot(kDll32ReloadDelayMs, this, [this]() { doReloadDll32Plugins(); });
+#endif
+}
+
+void PluginPage::doReloadDll32Plugins()
+{
+#ifdef _WIN32
+    if (!bridge) {
+        m_dll32Reloading.store(false);
+        return;
+    }
+
+    QSet<QString> failed;
+    int okCount = 0;
+
+    for (int i = 0; i < m_pluginList.size(); ++i) {
+        PluginInfo &info = m_pluginList[i];
+        if (info.type != 2) continue;
+        // 重试轮只补上一轮失败的，已经加载成功的别重复加载
+        if (m_dll32ReloadAttempt > 0 && !m_dll32PendingRetry.contains(info.uuid)) continue;
+
+        const bool wasEnabled = m_dll32WasEnabled.value(info.uuid, info.enabled);
+        const QString oldLoaded = info.loadedDllPath;
+
+        info.enabled = false;           // 加载阶段按「未启用」走，成功后再按原状态发 type 2
+        const QString err = LoadPlugin_DLL32(info);
+        if (!err.isEmpty()) {
+            // 失败：旧进程的地址一个都别留（清空规则 / 商品），等下一轮重试；
+            // 期间 m_dll32Reloading 仍为 true → 派发会跳过这个插件，不会拿旧地址去调。
+            info.enabled = false;
+            info.DLL.rules.clear();
+            info.DLL.shop.clear();
+            if (!info.loadedDllPath.isEmpty() && info.loadedDllPath != oldLoaded)
+                removeLoadedPluginFiles(info.loadedDllPath);
+            failed.insert(info.uuid);
+            AppendEventLog(QStringLiteral("[32位] 重新加载 %1 失败：%2")
+                               .arg(info.name.isEmpty() ? info.uuid : info.name, err), 0xff);
+            updatePluginItemInUI(i);
+            continue;
+        }
+
+        if (info.id.isEmpty()) info.id = info.name;
+        if (!oldLoaded.isEmpty() && oldLoaded != info.loadedDllPath)
+            removeLoadedPluginFiles(oldLoaded);      // 清旧进程的临时副本
+        if (wasEnabled && !Enabled_Plugin(info))
+            AppendEventLog(QStringLiteral("[32位] %1 重新加载成功，但恢复启用失败").arg(info.name), 0xff);
+        ++okCount;
+        updatePluginItemInUI(i);
+    }
+
+    if (failed.isEmpty()) {
+        m_dll32PendingRetry.clear();
+        m_dll32WasEnabled.clear();
+        m_dll32Reloading.store(false);
+        miaomiao32 = 0;              // 能成功加载 = 32 位宿主已正常应答
+        AppendEventLog(QStringLiteral("[32位] 宿主重启后已自动重新加载 %1 个 32 位插件").arg(okCount),
+                       0x35E496);
+        return;
+    }
+
+    // 还有没加载成功的：保持锁定（旧地址绝不投递），过几秒只重试失败的那几个
+    m_dll32PendingRetry = failed;
+    ++m_dll32ReloadAttempt;
+    if (m_dll32ReloadAttempt < kDll32ReloadMaxAttempt) {
+        AppendEventLog(QStringLiteral("[32位] 还有 %1 个插件未加载成功，%2 秒后重试（第 %3 次）")
+                           .arg(failed.size()).arg(kDll32ReloadRetryMs / 1000).arg(m_dll32ReloadAttempt),
+                       0xffff);
+        QTimer::singleShot(kDll32ReloadRetryMs, this, [this]() { doReloadDll32Plugins(); });
+        return;
+    }
+
+    // 重试耗尽：保持锁定（不拿旧地址去赌），直到重启程序重新加载
+    AppendEventLog(QStringLiteral("[32位] 插件自动重新加载失败（重试 %1 次后放弃），"
+                                  "32 位插件已暂停投递，请检查 32 位加载器或重启程序")
+                       .arg(m_dll32ReloadAttempt), 0xff);
+#endif
 }
 
 // ================= AI 工作台：插件运行时日志 / 规则异常捕获 =================

@@ -7108,6 +7108,7 @@ struct WebCacheEntry {
     QString rawHtml;      // 解码后的原文（HTML / JSON）
     QString markdown;     // 转好的 markdown（JSON 时是原文）
     QByteArray rawMd5;    // 原文指纹：没 ETag 也能判「这次内容和上次一样」
+    QByteArray head;      // 原始响应体前 512 字节（魔数兜底判定用，304 时沿用）
     qint64 savedAtMs = 0;
     int status = 0;
     qint64 bytes = 0;
@@ -7140,6 +7141,7 @@ struct WebPage {
     bool hasPrev = false;
     qint64 cachedAtMs = 0;      // 「内容未变」时上次缓存的时间（提示里告诉用户上次什么时候读的）
     QString prevMarkdown;
+    QByteArray head;            // 原始响应体前 512 字节（Content-Type 撒谎时按魔数识别）
     QString error;
 };
 
@@ -7247,6 +7249,7 @@ static WebPage fetchWebPage(const QString &urlIn, bool force, bool useCache = tr
     p.lastModified = r.lastModified;
     p.finalUrl = r.finalUrl.isEmpty() ? url : r.finalUrl;
     p.bytes = r.body.size();
+    p.head = r.body.left(512);
 
     if (r.body.isEmpty()) {
         if (hasOld && r.httpStatus == 304) {
@@ -7259,6 +7262,7 @@ static WebPage fetchWebPage(const QString &urlIn, bool force, bool useCache = tr
             p.mime = oldCopy.contentType.isEmpty() ? p.mime : webMimeOf(oldCopy.contentType);
             p.finalUrl = oldCopy.finalUrl.isEmpty() ? p.finalUrl : oldCopy.finalUrl;
             p.bytes = oldCopy.bytes;
+            p.head = oldCopy.head;
             return p;
         }
         p.error = err.isEmpty() ? QStringLiteral("响应为空") : err;
@@ -7298,6 +7302,7 @@ static WebPage fetchWebPage(const QString &urlIn, bool force, bool useCache = tr
         e.rawHtml = p.html;
         e.markdown = p.markdown;
         e.rawMd5 = md5;
+        e.head = p.head;
         e.savedAtMs = QDateTime::currentMSecsSinceEpoch();
         e.status = p.status;
         e.bytes = p.bytes;
@@ -8314,17 +8319,30 @@ static QString runLlwyeTool(const QString &urlArg, const QString &promptIn,
     const bool isHtml = p.mime.contains(QStringLiteral("html"))
                         || p.html.left(600).contains(QStringLiteral("<html"), Qt::CaseInsensitive)
                         || p.html.left(600).contains(QStringLiteral("<body"), Qt::CaseInsensitive);
-    const bool isBinaryType = p.mime.startsWith(QStringLiteral("image/"))
-                              || p.mime.startsWith(QStringLiteral("audio/"))
-                              || p.mime.startsWith(QStringLiteral("video/"))
-                              || p.mime.startsWith(QStringLiteral("font/"))
-                              || p.mime.contains(QStringLiteral("pdf"))
-                              || p.mime.contains(QStringLiteral("octet-stream"))
-                              || p.mime.contains(QStringLiteral("zip"));
-    if (isBinaryType)
+    bool isBinaryType = p.mime.startsWith(QStringLiteral("image/"))
+                        || p.mime.startsWith(QStringLiteral("audio/"))
+                        || p.mime.startsWith(QStringLiteral("video/"))
+                        || p.mime.startsWith(QStringLiteral("font/"))
+                        || p.mime.contains(QStringLiteral("pdf"))
+                        || p.mime.contains(QStringLiteral("octet-stream"))
+                        || p.mime.contains(QStringLiteral("zip"));
+    // Content-Type 会撒谎（text/html / text/plain / 空的 却回 PNG、zip、PDF…）→ 再按响应体头 512 字节
+    // 的魔数兜底（sniffHeadFormat 与 read_file 的 hex 模式共用）；「文本」类或 #! 脚本才放行
+    QString sniff;
+    if (!p.head.isEmpty()) {
+        sniff = sniffHeadFormat(p.head);
+        const bool sniffText = sniff.contains(QStringLiteral("文本"))
+                               || sniff.startsWith(QStringLiteral("脚本"));
+        if (!sniffText) isBinaryType = true;
+    }
+    if (isBinaryType) {
+        const QString mimeShown = p.mime.isEmpty() ? QStringLiteral("（无）") : p.mime;
+        const QString sniffShown = sniff.isEmpty() ? QString()
+                                                   : QStringLiteral("，实际内容识别为 %1").arg(sniff);
         return head.join(QLatin1Char('\n'))
-               + QStringLiteral("\n（这不是网页/文本：Content-Type 是 %1，%2 字节。要看内容请用下载/read_file 一类工具）")
-                     .arg(p.mime).arg(p.bytes);
+               + QStringLiteral("\n（这不是网页/文本：Content-Type 是 %1%2，%3 字节。要看内容请用下载/read_file 一类工具）")
+                     .arg(mimeShown, sniffShown).arg(p.bytes);
+    }
 
     const int headWarnFrom = head.size();   // 这之后追加的是 SPA/软404/列表结构提示，内容未变时不必重复刷
     if (isHtml) {

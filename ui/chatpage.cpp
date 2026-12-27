@@ -15,6 +15,7 @@
 #include <QMenu>
 #include <QAction>
 #include <QClipboard>
+#include <QMimeData>
 #include <QApplication>
 #include <QToolTip>
 #include <QGroupBox>
@@ -49,6 +50,10 @@
 #include <QMutex>
 #include <memory>
 #include <QSignalBlocker>
+#include <QScrollArea>
+#include <QImageReader>
+#include <QBuffer>
+#include <algorithm>
 #include "groupannouncedialog.h"   // 「查看群公告」独立窗口
 
 // ---------- 会话列表左侧那排模式按钮的图标（纯代码画，不依赖图片资源） ----------
@@ -148,6 +153,104 @@ static inline int pixCostKB(const QPixmap &pix)
 int 聊天发送模式=0;
 
 
+// ---------- 正文里的艾特标签：<@openid> → @昵称 ----------
+// QQ 群消息里的艾特写成 `<@32位hex openid>`（个别还有 `<@!openid>` 写法）。
+// 显示时换成 `@昵称` 更好读；昵称按下面顺序找：
+//   ① 上下文：同一条消息/同一会话里该 openid 发过言，Message.name 里就带昵称（"昵称(序号)"）；
+//   ② BotDB：openid→昵称的持久缓存（名字同样是收消息时回填的），只读查一次；
+//   ③ 都查不到 → 保持 `<@openid>` 原文显示，绝不瞎猜。
+// ⚠ 只在 GUI 线程动这些表（模型填充 / prepareMessageData 都是 UI 线程）。
+// ⚠ key 带 appid：同一个用户在不同机器人下 openid 不同，不能混用。
+static QHash<QString, QString> s_atNickCache;    // "appid|openid(小写)" → 昵称
+static QSet<QString>           s_atNickMissed;   // 查过但没昵称的 key（挡住重复查库）
+static int                     s_atNickRev = 0;  // 昵称表有新增/变更就 +1 → 排版缓存 key 跟着失效
+
+static inline QString atNickKey(int appid, const QString &openid)
+{
+    return QString::number(appid) + QLatin1Char('|') + openid.toLower();
+}
+
+// 聊天室的发送人显示名是 "昵称(序号)"（core/qqbotclient.cpp: mes.name 就是这么拼的）。
+// 艾特只要昵称本身：剥掉末尾的 "(数字)"；剥完为空（入群事件昵称本来就空，只剩 "(1759)"）＝没昵称。
+static QString nickFromDisplayName(const QString &displayName)
+{
+    QString n = displayName.trimmed();
+    if (n.isEmpty()) return QString();
+    const int lp = n.lastIndexOf(QLatin1Char('('));
+    if (lp >= 0 && n.endsWith(QLatin1Char(')'))) {
+        const QString mid = n.mid(lp + 1, n.size() - lp - 2);
+        bool allDigits = !mid.isEmpty();
+        for (const QChar &c : mid) {
+            if (!c.isDigit()) { allDigits = false; break; }
+        }
+        if (allDigits) n = n.left(lp).trimmed();   // "(1759)" → 空串 = 没昵称
+    }
+    return n;
+}
+
+static void rememberAtNick(int appid, const QString &openid, const QString &nick)
+{
+    if (openid.size() != 32 || nick.isEmpty()) return;
+    const QString key = atNickKey(appid, openid);
+    s_atNickMissed.remove(key);
+    if (s_atNickCache.value(key) != nick) {
+        s_atNickCache.insert(key, nick);
+        ++s_atNickRev;
+    }
+}
+
+// 把上下文里见过的「openid → 发送人显示名」记下来（正文里出现的 <@openid> 也带去库里补查一次）
+static void noteMessageNicks(const Message &msg, int appid)
+{
+    if (msg.user.size() == 32) {
+        const QString nick = nickFromDisplayName(msg.name);
+        // "未命名" 是 sanitizeText 对空 name 的兜底，不是真昵称
+        if (!nick.isEmpty() && nick != QStringLiteral("未命名"))
+            rememberAtNick(appid, msg.user, nick);
+    }
+
+    const QString &text = msg.isSelf ? msg.direction : msg.msg;
+    if (text.isEmpty() || !text.contains(QLatin1String("<@"))) return;
+    static const QRegularExpression reAt(QStringLiteral("<@!?([0-9A-Fa-f]{32})>"));
+    auto it = reAt.globalMatch(text);
+    BotDB *db = nullptr;
+    while (it.hasNext()) {
+        const QString openid = it.next().captured(1);
+        const QString key = atNickKey(appid, openid);
+        if (s_atNickCache.contains(key) || s_atNickMissed.contains(key)) continue;
+        if (!db) db = g_botdb.value(appid, nullptr);
+        if (!db) return;
+        // name 传空串 = 纯读：只从缓存/库里回填昵称，不改库、不发请求
+        QString nick, review;
+        db->getOrUpdateUser(openid, nick, review);
+        if (nick.isEmpty()) nick = review;
+        if (nick.isEmpty()) { s_atNickMissed.insert(key); continue; }
+        s_atNickCache.insert(key, nick);
+        ++s_atNickRev;
+    }
+}
+
+// 显示用：把 <@openid> 换成 @昵称；查不到昵称的原样留着
+static QString simplifyAtTags(const QString &content, int appid)
+{
+    if (content.isEmpty() || !content.contains(QLatin1String("<@"))) return content;
+    static const QRegularExpression reAt(QStringLiteral("<@!?([0-9A-Fa-f]{32})>"));
+    auto it = reAt.globalMatch(content);
+    QString out;
+    int last = 0;
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString nick = s_atNickCache.value(atNickKey(appid, m.captured(1)));
+        if (nick.isEmpty()) continue;          // 查不到 → 保留原文
+        out += content.mid(last, m.capturedStart() - last);
+        out += QLatin1Char('@');
+        out += nick;
+        last = m.capturedEnd();
+    }
+    if (last == 0) return content;
+    out += content.mid(last);
+    return out;
+}
 
 static QNetworkAccessManager *getNetworkManager() {
     static QNetworkAccessManager *nam = new QNetworkAccessManager();
@@ -198,6 +301,26 @@ static QList<MdImageSpan> findMarkdownImages(const QString &s)
         }
         from = lb + 1;
     }
+    return out;
+}
+
+// 不能显示的 Markdown 图片（非 http(s) 地址，如 QQ 的 qqbot-media://image/v1/…）：
+// 聊天室拉不到这种链接 → 整段 ![alt](url) 替换成 [图片]（只影响显示层，原始消息不变）
+static QString replaceUnsupportedMdImages(const QString &content)
+{
+    if (!content.contains(QLatin1String("!["))) return content;
+    static const QRegularExpression re(QStringLiteral("!\\[([^\\]]*)\\]\\(([^)]*)\\)"));
+    QString out;
+    int last = 0;
+    auto it = re.globalMatch(content);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += content.mid(last, m.capturedStart() - last);
+        out += QStringLiteral("[图片]");
+        last = m.capturedEnd();
+    }
+    if (last == 0) return content;
+    out += content.mid(last);
     return out;
 }
 
@@ -361,6 +484,25 @@ static bool extractImageInfo(const QString &content, bool &isLocalPath, QString 
 
 }
 
+// url → 图片文件名（标签里的 name= 字段）。
+// QQ 图床的 name 默认是大写，实际就是图片内容的 MD5（同一个文件换 fileid 名字不变）；
+// 所以缓存身份优先用 name（统一转小写比较），只有没有 name 时才回退到 fileid。
+static QMutex s_imgNameLock;
+static QHash<QString, QString> s_imgNameByUrl;
+
+static void recordImageName(const QString &url, const QString &name)
+{
+    if (url.isEmpty() || name.isEmpty()) return;
+    QMutexLocker locker(&s_imgNameLock);
+    s_imgNameByUrl.insert(url, name.trimmed());
+}
+
+static QString imageNameForUrl(const QString &url)
+{
+    QMutexLocker locker(&s_imgNameLock);
+    return s_imgNameByUrl.value(url);
+}
+
 // 一条消息可能带多张图：QQ 把多图拆成多个 attachments，每个都写成
 //   [image,height=…,width=…,name=…,type=…,text=…,size=…,url=…]
 // 所以这里要「全部」取出来，而不是像 extractImageInfo 那样只认第一张。
@@ -389,7 +531,10 @@ static QList<QPair<bool, QString>> extractImageInfos(const QString &content)
         QString v = fieldOf(body, "path=");     // 本机文件优先
         const bool local = !v.isEmpty();
         if (v.isEmpty()) v = fieldOf(body, "url=");
-        if (!v.isEmpty()) out.append(qMakePair(local, v));
+        if (!v.isEmpty()) {
+            recordImageName(v, fieldOf(body, "name="));
+            out.append(qMakePair(local, v));
+        }
     }
 
     // Markdown 图片（![alt](url) / [Img #Wpx #Hpx](url)）可能有多张
@@ -486,6 +631,106 @@ static QSet<QString> &downloadingSet() {
     return set;
 }
 
+// ---------- QQ 图床链接的 rkey（签名，实测约 30~60 分钟过期）----------
+// `https://multimedia.nt.qq.com.cn/download?appid=…&fileid=…&rkey=…&spec=0`
+// 里的 rkey 是签名，过期后原链接 400 → 聊天室永远停在「图片加载中…」。
+// rkey 全机器人通用：哪条消息里的 rkey 新，就拿它给所有指向图床的旧链接换上。
+// ⚠ 有效期：用户 2026-12-27 实测至少 30 分钟、通常 1 小时左右才过期；
+//   这里按 1 小时作为保守上限 —— 超过 1 小时的缓存签名当已失效，不再拿去替换链接，
+//   免得拿过期签名把本来还能用的原链接盖死。
+// ⚠ 只认「消息时间最新」的那条：某个不活跃会话的最新消息可能是几天前的（rkey 早废了），
+//   不能拿到就用，否则会把新 rkey 反向盖成过期的。
+static QString   s_qqRkey;          // 当前缓存的最新 rkey
+static QDateTime s_qqRkeyStamp;     // 它来自的那条消息的时间（越新越可靠）
+static QMutex    s_qqRkeyLock;      // addContact 可能在收消息线程调用，读写都加锁
+static const qint64 kQqRkeyMaxAgeSec = 60 * 60;   // 保守上限：1 小时后不再使用缓存的签名
+
+static bool isQqMultimediaUrl(const QString &url)
+{
+    return url.contains(QLatin1String("//multimedia.nt.qq.com.cn/"), Qt::CaseInsensitive);
+}
+
+// 一条消息正文里所有 QQ 图床链接的 rkey（正文里可能有多张图）
+static QStringList rkeysInContent(const QString &content)
+{
+    QStringList out;
+    if (content.isEmpty() || !content.contains(QLatin1String("rkey="))
+        || !content.contains(QLatin1String("multimedia.nt.qq.com.cn")))
+        return out;
+    static const QRegularExpression re(
+        QStringLiteral("multimedia\\.nt\\.qq\\.com\\.cn/[^\\s\\[\\]\"']*?[?&]rkey=([^&\\s\\[\\]\"'\\),]+)"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto it = re.globalMatch(content);
+    while (it.hasNext()) out.append(it.next().captured(1));
+    return out;
+}
+
+static void rememberQqRkey(const QString &rkey, const QDateTime &msgTime)
+{
+    if (rkey.isEmpty()) return;
+    QMutexLocker locker(&s_qqRkeyLock);
+    const bool newer = !msgTime.isValid() || !s_qqRkeyStamp.isValid() || msgTime >= s_qqRkeyStamp;
+    if (s_qqRkey == rkey) {
+        if (newer) s_qqRkeyStamp = msgTime;
+        return;
+    }
+    if (s_qqRkey.isEmpty() || newer) {
+        s_qqRkey = rkey;
+        s_qqRkeyStamp = msgTime;
+    }
+}
+
+// 扫一条消息缓存 rkey。时间取消息自己的时间戳；时间不明的（老格式/机器人自己发的）不参与比较
+static void rememberQqRkeyFromMessage(const Message &msg)
+{
+    if (msg.msg.isEmpty() || !msg.msg.contains(QLatin1String("rkey="))) return;
+    const QStringList keys = rkeysInContent(msg.msg);
+    if (keys.isEmpty()) return;
+    const QDateTime t = QDateTime::fromString(msg.timestamp, QStringLiteral("yyyy-MM-dd hh:mm:ss"));
+    if (!t.isValid()) return;
+    for (const QString &k : keys) rememberQqRkey(k, t);
+}
+
+// 取当前可用的缓存 rkey：没有或超过 1 小时（保守上限）都返回空
+static QString currentQqRkey()
+{
+    QMutexLocker locker(&s_qqRkeyLock);
+    if (s_qqRkey.isEmpty() || !s_qqRkeyStamp.isValid()) return QString();
+    if (s_qqRkeyStamp.secsTo(QDateTime::currentDateTime()) > kQqRkeyMaxAgeSec)
+        return QString();
+    return s_qqRkey;
+}
+
+// 给 QQ 图床链接换上缓存里的新 rkey（其余参数原样不动）；没缓存或链接自带没 rkey 就原样返回
+static QString freshQqMediaUrl(const QString &url)
+{
+    if (!isQqMultimediaUrl(url) || !url.contains(QLatin1String("rkey=")))
+        return url;
+    const QString rkey = currentQqRkey();
+    if (rkey.isEmpty()) return url;
+    static const QRegularExpression re(QStringLiteral("([?&]rkey=)([^&#]*)"));
+    const QRegularExpressionMatch m = re.match(url);
+    if (!m.hasMatch()) return url;
+    QString out = url;
+    out.replace(m.capturedStart(2), m.capturedLength(2), rkey);
+    return out;
+}
+
+// 图片缓存的稳定身份：QQ 图床链接优先用 name（同一张图换个 fileid/rkey 名字不变 →
+// 不会重复下载）；没 name 再退回 fileid；其它链接（本地路径 / 普通 URL）仍用原串。
+static QString imageStableKey(const QString &url)
+{
+    if (!isQqMultimediaUrl(url)) return url;
+    const QString name = imageNameForUrl(url);
+    if (!name.isEmpty())
+        return QStringLiteral("qqname:") + name.toLower();
+    static const QRegularExpression re(QStringLiteral("[?&]fileid=([^&#]*)"));
+    const QRegularExpressionMatch m = re.match(url);
+    if (m.hasMatch() && !m.captured(1).isEmpty())
+        return QStringLiteral("qqfileid:") + m.captured(1);
+    return url;
+}
+
 // 头像缓存文件：磁盘上存的是「正方形原图」，不预裁 —— 圆形 / 圆角 / 大小全部交给绘制处。
 // 后缀 _sq（square）用来和旧缓存区分：老版本存的是裁好的圆形 PNG（avatars/<id>.png），
 // 只改裁剪方式不换文件名的话，旧图永远不会刷新。想清理可以直接删 avatars 下不带 _sq 的 png。
@@ -558,15 +803,17 @@ BubbleDelegate::BubbleDelegate(QObject *parent)
 QString BubbleDelegate::resolveImageFile(const QString &url) const
 {
     if (url.isEmpty()) return QString();
-    QString md5 = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Md5).toHex();
+    const QString key = imageStableKey(url);
+    QString md5 = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex();
     QString filePath = QString("tmp/聊天图片/%1.png").arg(md5);
     return QFileInfo::exists(filePath) ? filePath : QString();
 }
 
-// 取像素：内存缓存优先（key 统一用 URL），其次磁盘文件
+// 取像素：内存缓存优先（key 统一用稳定 identity），其次磁盘文件
 QPixmap BubbleDelegate::imagePixmapFor(const QString &url, const QString &localFile) const
 {
-    if (QPixmap *p = m_imageCache[url]) {
+    const QString key = imageStableKey(url);
+    if (QPixmap *p = m_imageCache[key]) {
         if (!p->isNull()) return *p;
     }
     if (localFile.isEmpty() || !QFile::exists(localFile)) return QPixmap();
@@ -575,7 +822,7 @@ QPixmap BubbleDelegate::imagePixmapFor(const QString &url, const QString &localF
     if (pix.isNull()) return QPixmap();
     if (pix.width() > 128 || pix.height() > 128)
         pix = pix.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    m_imageCache.insert(url, new QPixmap(pix), pixCostKB(pix));
+    m_imageCache.insert(key, new QPixmap(pix), pixCostKB(pix));
     return pix;
 }
 
@@ -583,35 +830,46 @@ QPixmap BubbleDelegate::imagePixmapFor(const QString &url, const QString &localF
 void BubbleDelegate::startImageDownload(const QString &url)
 {
     if (url.isEmpty()) return;
-    if (m_imageCache.contains(url)) return;
-    if (downloadingSet().contains(url)) return;
+    const QString key = imageStableKey(url);   // QQ 图床按 fileid 认图，换 rkey 不算新图
+    if (m_imageCache.contains(key)) return;
+    if (downloadingSet().contains(key)) return;
 
-    QString md5 = QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Md5).toHex();
+    QString md5 = QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex();
     QString filePath = QString("tmp/聊天图片/%1.png").arg(md5);
     if (QFileInfo::exists(filePath)) return;   // 已落盘，交给 imagePixmapFor 去读
 
     QDir dir(QFileInfo(filePath).absolutePath());
     if (!dir.exists()) dir.mkpath(".");
 
-    downloadingSet().insert(url);
+    downloadingSet().insert(key);
+    // 下载的是「换上新 rkey」的链接（缓存/落盘仍按 fileid）
+    const QString fetchUrl = freshQqMediaUrl(url);
     // 腾讯的图床（multimedia.nt.qq.com.cn / qqbot.ugcimg.cn）对裸请求会拒，
     // 表现就是永远停在「图片加载中…」——带个浏览器 UA 更稳
-    QNetworkRequest imgReq((QUrl(url)));
+    QNetworkRequest imgReq((QUrl(fetchUrl)));
     imgReq.setHeader(QNetworkRequest::UserAgentHeader,
                      QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"));
     QNetworkReply *reply = getNetworkManager()->get(imgReq);
-    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, url, filePath]() {
+    QObject::connect(reply, &QNetworkReply::finished, this, [this, reply, key, filePath]() {
         if (reply->error() == QNetworkReply::NoError) {
             QByteArray data = reply->readAll();
             QPixmap pix;
             if (pix.loadFromData(data)) {
-                if (pix.width() > 128 || pix.height() > 128)
-                    pix = pix.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-                m_imageCache.insert(url, new QPixmap(pix), pixCostKB(pix));
-                pix.save(filePath, "PNG");
+                // 内存只留 128px 缩略图（列表绘制够用）；磁盘存原图字节，
+                // 这样双击查看器能看全尺寸（以前存缩放后的图，查看器只能看到糊图）
+                const QByteArray rawData = data;
+                QPixmap thumb = pix;
+                if (thumb.width() > 128 || thumb.height() > 128)
+                    thumb = thumb.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+                m_imageCache.insert(key, new QPixmap(thumb), pixCostKB(thumb));
+                QFile f(filePath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                    f.write(rawData);
+                    f.close();
+                }
             }
         }
-        downloadingSet().remove(url);
+        downloadingSet().remove(key);
         reply->deleteLater();
 
         // 图片真实高度到手 → 旧的排版高度作废，通知视图重排
@@ -629,7 +887,9 @@ void BubbleDelegate::prefetchImages(const QString &rawContent)
     for (const auto &p : srcs) {
         const bool isLocal = p.first;
         const QString src = p.second;
-        if (src.isEmpty() || m_imageCache.contains(src)) continue;
+        if (src.isEmpty()) continue;
+        const QString key = imageStableKey(src);
+        if (m_imageCache.contains(key)) continue;
 
         if (isLocal) {
             if (!QFile::exists(src)) continue;
@@ -637,7 +897,7 @@ void BubbleDelegate::prefetchImages(const QString &rawContent)
             if (pix.isNull()) continue;
             if (pix.width() > 128 || pix.height() > 128)
                 pix = pix.scaled(128, 128, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-            m_imageCache.insert(src, new QPixmap(pix), pixCostKB(pix));
+            m_imageCache.insert(key, new QPixmap(pix), pixCostKB(pix));
             loadedLocal = true;
         } else {
             startImageDownload(src);   // 下载完成时自己会清缓存 + emit
@@ -689,6 +949,14 @@ void MessageListModel::setMessages(QList<Message> &&msgs)
 
     endResetModel();
 
+    // 艾特标签的昵称表：先把这批消息里的「发送人」和正文 <@openid> 记下来
+    {
+        const int appid = chatPage ? chatPage->m_appid : 0;
+        s_atNickMissed.clear();   // 新开一次会话：没查到的 openid 允许再问一次库
+        for (const Message &msg : std::as_const(m_messages))
+            noteMessageNicks(msg, appid);
+    }
+
     for (const Message &msg : std::as_const(m_messages)) {
         if(msg.user.length()!=32) continue;
         if (!msg.isSelf && !msg.user.isEmpty()) {
@@ -701,6 +969,8 @@ void MessageListModel::addMessage(const Message &msg)
 {
     Message cleaned = msg;
     cleaned.name = sanitizeText(cleaned.name, "未命名");
+    noteMessageNicks(cleaned, chatPage ? chatPage->m_appid : 0);
+    rememberQqRkeyFromMessage(cleaned);   // 新消息带的 rkey 最新
     // 上限放到 1000：往上翻加载的历史不能被一条新消息立刻顶掉（原来 200）
     if (m_messages.size() >= 1000) {
         beginRemoveRows(QModelIndex(), 0, 0);
@@ -722,8 +992,10 @@ void MessageListModel::prependMessages(const QList<Message> &msgs)
 
     QList<Message> cleaned;
     cleaned.reserve(msgs.size());
+    const int appid = chatPage ? chatPage->m_appid : 0;
     for (Message m : msgs) {
         m.name = sanitizeText(m.name, "未命名");
+        noteMessageNicks(m, appid);
         cleaned.append(m);
     }
 
@@ -854,9 +1126,11 @@ static bool isEventContent(const QString &raw)
 static QString bubbleCacheKey(const QString &content, const QString &name,
                               const QString &timestamp, bool isSelf)
 {
+    // 艾特昵称表变了（s_atNickRev）→ 换 key，旧排版自然作废
+    const QString rev = QLatin1Char('|') + QString::number(s_atNickRev);
     if (!isSelf && isEventContent(content))
-        return content + QLatin1Char('|') + name + QLatin1Char('|') + timestamp + QStringLiteral("_ev");
-    return content + (isSelf ? QStringLiteral("_self") : QStringLiteral("_other"));
+        return content + QLatin1Char('|') + name + QLatin1Char('|') + timestamp + QStringLiteral("_ev") + rev;
+    return content + (isSelf ? QStringLiteral("_self") : QStringLiteral("_other")) + rev;
 }
 
 // 按 QFontMetrics 折行 —— 必须量「整段前缀」的宽度，不能逐字符 horizontalAdvance 相加：
@@ -892,6 +1166,71 @@ static QStringList wrapTextByMetrics(const QFontMetrics &fm, const QString &text
     return out;
 }
 
+// 文件大小显示（1024 进制），与 core/global.cpp 的 formatFileSize 同口径
+static QString fileCardSizeText(qint64 bytes)
+{
+    if (bytes < 1024) return QStringLiteral("%1B").arg(bytes);
+    if (bytes < 1024 * 1024) return QStringLiteral("%1KB").arg(bytes / 1024.0, 0, 'f', 1);
+    if (bytes < 1024 * 1024 * 1024) return QStringLiteral("%1MB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+    return QStringLiteral("%1GB").arg(bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1);
+}
+
+// QQ 文件类标签 [file/video/audio,name=…,type=…,size=…,url=…]（字段顺序不固定）
+// → 提取成卡片数据，并从「显示文本」里删掉标签本体。只在 prepareMessageData 里用：
+// 模型里的原始消息不动，所以右键复制 / 双击等仍然拿到原始内容。
+static QString stripFileCardTags(const QString &content, QList<BubbleFileCard> &filesOut)
+{
+    if (!content.contains(QLatin1String("[file,"), Qt::CaseInsensitive)
+        && !content.contains(QLatin1String("[video,"), Qt::CaseInsensitive)
+        && !content.contains(QLatin1String("[audio,"), Qt::CaseInsensitive))
+        return content;
+    static const QRegularExpression tagRe(QStringLiteral("\\[(?:file|video|audio),([^\\]]*)\\]"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression nameRe(QStringLiteral("(?:^|,)\\s*name=([^,]*)"));
+    static const QRegularExpression sizeRe(QStringLiteral("(?:^|,)\\s*size=(\\d+)"));
+    static const QRegularExpression pathRe(QStringLiteral("(?:^|,)\\s*path=([^,]*)"));
+    static const QRegularExpression urlRe(QStringLiteral("(?:^|,)\\s*url=([^,]*)"));
+    QString out;
+    int last = 0;
+    auto it = tagRe.globalMatch(content);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        out += content.mid(last, m.capturedStart() - last);
+        last = m.capturedEnd();
+
+        const QString body = m.captured(1);
+        BubbleFileCard card;
+        const auto nm = nameRe.match(body);
+        if (nm.hasMatch()) card.name = nm.captured(1).trimmed();
+        QString localPath;
+        const auto pm = pathRe.match(body);
+        if (pm.hasMatch()) localPath = pm.captured(1).trimmed();
+        QString url;
+        const auto um = urlRe.match(body);
+        if (um.hasMatch()) url = um.captured(1).trimmed();
+
+        if (card.name.isEmpty() && !localPath.isEmpty())
+            card.name = QFileInfo(localPath).fileName();
+        if (card.name.isEmpty() && !url.isEmpty())
+            card.name = QUrl(url).fileName();
+        if (card.name.isEmpty()) card.name = QStringLiteral("文件");
+        card.name.replace(QLatin1String("%5D"), QLatin1String("]"), Qt::CaseInsensitive);
+
+        bool sizeOk = false;
+        qint64 sizeBytes = 0;
+        const auto sm = sizeRe.match(body);
+        if (sm.hasMatch()) sizeBytes = sm.captured(1).toLongLong(&sizeOk);
+        if (!sizeOk && !localPath.isEmpty() && QFileInfo::exists(localPath))
+            sizeBytes = QFileInfo(localPath).size();
+        if (sizeOk || sizeBytes > 0)
+            card.sizeText = fileCardSizeText(sizeBytes);
+        filesOut.append(card);
+    }
+    if (last == 0) return content;
+    out += content.mid(last);
+    return out;
+}
+
 BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &rawContent, bool isSelf, const QString &timestamp, const QString &senderName) const
 {
     CachedData data;
@@ -924,6 +1263,13 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
             content.remove(imgs.at(i).start, imgs.at(i).end - imgs.at(i).start + 1);
     }
 
+    // 剩下的 Markdown 图片就是拉不到的（qqbot-media:// 等）→ 显示成 [图片]
+    content = replaceUnsupportedMdImages(content);
+
+    // QQ 文件/视频/语音消息 [file|video|audio,name=…,type=…,size=…,url=…]：
+    // 显示成卡片，正文里删掉标签本体（只影响显示层；模型/右键复制/双击仍用原始内容）
+    content = stripFileCardTags(content, data.files);
+
     // 内联指令按钮 [官网](mqqapi://…)：URL 又长又乱，换成按钮文字本身 [官网](官网)
     content = simplifyCommandLinks(content);
 
@@ -933,6 +1279,9 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     // 剩下文本里的百分号编码转回可读文字（%E5%AE%98%E7%BD%91 → 官网）
     content = QUrl::fromPercentEncoding(content.toUtf8());
 
+    // <@openid> 艾特标签 → @昵称（上下文/库里查不到昵称就保留 <@openid> 原文）
+    content = simplifyAtTags(content, chatPage ? chatPage->m_appid : 0);
+
     data.displayText = content;
 
     // 3. 文本换行计算（与原 paint 完全一致）
@@ -940,13 +1289,16 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
 
 
         m_textFont = QFont();
+        m_quoteFont = QFont();
         m_nameFont = QFont();
         m_timeFont = QFont();
         m_textFont.setPointSize(11); // 约等于 14px
+        m_quoteFont.setPointSize(10); // 引用行比正文小一号
         m_nameFont.setPointSize(9); // 约等于 14px
         m_timeFont.setPointSize(8); // 约等于 14px
 
         const_cast<BubbleDelegate*>(this)->m_textFm = new QFontMetrics(m_textFont);
+        const_cast<BubbleDelegate*>(this)->m_quoteFm = new QFontMetrics(m_quoteFont);
         const_cast<BubbleDelegate*>(this)->m_nameFm = new QFontMetrics(m_nameFont);
         const_cast<BubbleDelegate*>(this)->m_timeFm = new QFontMetrics(m_timeFont);
     }
@@ -990,22 +1342,42 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
         return data;
     }
 
-    QStringList lines = wrapTextByMetrics(*m_textFm, content, maxBubbleWidth);
-    data.wrappedLines = lines;
-
-    // 4. 计算文本宽度和高度
+    // 简单 Markdown 适配：按行拆开，行首 `>` 的引用行去掉 `>`，换成灰色 + 小一号字体；
+    // 其余行原样。quotedLines 与 wrappedLines 对齐，paint 按行取字体/颜色。
+    QStringList lines;
+    QList<bool> quoted;
     int textWidth = 0;
-    for (const QString &line : std::as_const(lines)) {
-        int w = m_textFm->horizontalAdvance(line);
-        if (w > textWidth) textWidth = w;
+    int textHeightSum = 0;
+    {
+        const QStringList paras = content.split(QLatin1Char('\n'));
+        for (QString para : paras) {
+            const QString trimmedPara = para.trimmed();
+            const bool isQuote = trimmedPara.startsWith(QLatin1Char('>'));
+            if (isQuote) {
+                para = trimmedPara.mid(1);          // 去掉行首 '>'
+                if (para.startsWith(QLatin1Char(' '))) para.remove(0, 1);
+                para = para.trimmed();
+            }
+            const QFontMetrics &fm = isQuote ? *m_quoteFm : *m_textFm;
+            const QStringList wrapped = wrapTextByMetrics(fm, para, maxBubbleWidth);
+            for (const QString &l : wrapped) {
+                lines.append(l);
+                quoted.append(isQuote);
+                textWidth = qMax(textWidth, fm.horizontalAdvance(l));
+                textHeightSum += fm.height();
+            }
+        }
     }
+    data.wrappedLines = lines;
+    data.quotedLines = quoted;
     data.textWidth = qMin(qMax(textWidth, 48), maxBubbleWidth);
-    data.textHeight = lines.size() * m_textFm->height() + 4;
+    data.textHeight = textHeightSum + 4;
 
     // 只有媒体、没有正文的消息：别让空文本再占一行高度（否则图片上方会多出一条空白带）
     if (content.trimmed().isEmpty()) {
         data.displayText.clear();
         data.wrappedLines.clear();
+        data.quotedLines.clear();
         data.textWidth = 0;
         data.textHeight = 0;
     }
@@ -1035,15 +1407,30 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     }
     data.imagesHeight = imagesH;
 
+    // 5b. 文件卡片排版：每张固定高 56、间距 6；末尾 +8 与时间戳留空（和图片区一致）
+    const int fileCardH = 56, fileCardGap = 6;
+    int filesW = 0;
+    if (!data.files.isEmpty()) {
+        int maxNameW = 0;
+        for (const BubbleFileCard &f : std::as_const(data.files))
+            maxNameW = qMax(maxNameW, m_textFm->horizontalAdvance(f.name));
+        // 左侧 12 + 方框 34 + 间距 12 + 右侧 12 = 70；宽度自适应，限制在 [220, 360]
+        filesW = qBound(220, maxNameW + 70, 360);
+        data.filesWidth = filesW;
+        data.filesHeight = data.files.size() * fileCardH
+                         + (data.files.size() - 1) * fileCardGap + 8;
+    }
+
     // 6. 计算高度 —— sizeHint 与 paint 共用这一份，保证两者永远一致
     int nameHeight = isSelf ? 0 : m_nameFm->height() + 4;
     int timeHeight = m_timeFm->height();
 
     // 图片区相对气泡内容区顶点的偏移 = 名字高 + 文本行高 + 4，与 paint 里的 yOffset 完全对齐
-    const int linesHeight = data.wrappedLines.size() * m_textFm->height();
+    // 每行可能是正文/引用两种字号，行高总和 = data.textHeight - 4（末尾多的 4 是文本与图片的间距）
+    const int linesHeight = qMax(0, data.textHeight - 4);
     data.imagesTop = nameHeight + linesHeight + 4;
 
-    data.bubbleHeight = qMax(nameHeight + data.textHeight + data.imagesHeight + timeHeight + 8, 30);
+    data.bubbleHeight = qMax(nameHeight + data.textHeight + data.imagesHeight + data.filesHeight + timeHeight + 8, 30);
     // 每条消息在气泡下方统一留出间距，否则相邻气泡会紧贴在一起
     // （sizeHint 与 paint 共用这一份：item 高 = 气泡高 + 间隙，paint 只画气泡高）
     data.totalHeight = data.bubbleHeight + kItemGap;
@@ -1051,6 +1438,7 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     // 7. 气泡宽度 —— 原来是 paint 里现算的，挪进来让 paint 与双击命中共用同一份
     int bubbleWidth = qMin(data.textWidth + 28, maxBubbleWidth);
     if (imagesW > 0) bubbleWidth = qMax(bubbleWidth, imagesW + 24);
+    if (filesW > 0) bubbleWidth = qMax(bubbleWidth, filesW + 24);
     data.bubbleWidth = qMax(bubbleWidth, 130) + 24;
 
     return data;
@@ -1145,12 +1533,15 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
     // 1. 确保字体度量已初始化
     if (!m_textFm) {
         m_textFont = QFont();
+        m_quoteFont = QFont();
         m_nameFont = QFont();
         m_timeFont = QFont();
         m_textFont.setPointSize(11); // 约等于 14px
+        m_quoteFont.setPointSize(10); // 引用行比正文小一号
         m_nameFont.setPointSize(9); // 约等于 14px
         m_timeFont.setPointSize(8); // 约等于 14px
         m_textFm = new QFontMetrics(m_textFont);
+        m_quoteFm = new QFontMetrics(m_quoteFont);
         m_nameFm = new QFontMetrics(m_nameFont);
         m_timeFm = new QFontMetrics(m_timeFont);
     }
@@ -1303,14 +1694,18 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
         yOffset += nameHeight;
     }
 
-    // 绘制文本
+    // 绘制文本（引用行用灰色 + 小一号字体，其余正常）
+    for (int i = 0; i < lines.size(); ++i) {
+        const bool isQuote = i < cached->quotedLines.size() && cached->quotedLines.at(i);
+        const QFont &lineFont = isQuote ? m_quoteFont : m_textFont;
+        const QFontMetrics &lineFm = isQuote ? *m_quoteFm : *m_textFm;
+        painter->setFont(lineFont);
+        painter->setPen(isQuote ? QColor(140, 140, 140) : QColor(Qt::black));
+        painter->drawText(0, yOffset + lineFm.ascent(), lines.at(i));
+        yOffset += lineFm.height();
+    }
     painter->setFont(m_textFont);
     painter->setPen(Qt::black);
-    int lineHeight = m_textFm->height();
-    for (const QString &line : lines) {
-        painter->drawText(0, yOffset + m_textFm->ascent(), line);
-        yOffset += lineHeight;
-    }
     yOffset += 4;
 
     // 绘制图片（可能多张：按排版时算好的相对矩形逐张画）
@@ -1334,6 +1729,48 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
         yOffset += cached->imagesHeight;   // 与预留高度一致，时间戳不会错位
     }
 
+    // 绘制文件卡片（[file,…] 消息）：方形线框 + 问号当图标，右侧文件名 + 大小
+    if (!cached->files.isEmpty()) {
+        const int cardH = 56, cardGap = 6, iconSize = 34;
+        for (int i = 0; i < cached->files.size(); ++i) {
+            const BubbleFileCard &f = cached->files.at(i);
+            const QRect cardRect(0, yOffset, cached->filesWidth, cardH);
+            painter->setRenderHint(QPainter::Antialiasing, true);
+            painter->setPen(QPen(isSelf ? QColor(185, 214, 166) : QColor(214, 204, 191), 1));
+            painter->setBrush(isSelf ? QColor(248, 254, 242) : QColor(255, 252, 247));
+            painter->drawRoundedRect(cardRect, 8, 8);
+
+            // 图标：正方形线条 + 问号
+            const QRect iconRect(cardRect.left() + 12,
+                                 cardRect.center().y() - iconSize / 2,
+                                 iconSize, iconSize);
+            painter->setPen(QPen(QColor(128, 122, 114), 1.5));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawRect(iconRect);
+            QFont qMarkFont = m_textFont;
+            qMarkFont.setBold(true);
+            qMarkFont.setPointSize(14);
+            painter->setFont(qMarkFont);
+            painter->setPen(QColor(128, 122, 114));
+            painter->drawText(iconRect, Qt::AlignCenter, QStringLiteral("?"));
+
+            // 文件名（过长中间省略）+ 大小
+            const int textX = iconRect.right() + 12;
+            const int textW = qMax(40, cardRect.right() - 12 - textX);
+            const QString shownName = m_textFm->elidedText(f.name, Qt::ElideMiddle, textW);
+            painter->setFont(m_textFont);
+            painter->setPen(QColor(50, 46, 42));
+            painter->drawText(QPoint(textX, cardRect.top() + 24), shownName);
+            painter->setFont(m_nameFont);
+            painter->setPen(QColor(140, 132, 122));
+            painter->drawText(QPoint(textX, cardRect.top() + 44), f.sizeText);
+            painter->setRenderHint(QPainter::Antialiasing, false);
+
+            yOffset += cardH + (i + 1 < cached->files.size() ? cardGap : 0);
+        }
+        yOffset += 8;   // 与 cached->filesHeight 里的末尾 +8 对齐
+    }
+
     // 时间
     painter->setFont(m_timeFont);
     painter->setPen(QColor(170,170,170));
@@ -1351,12 +1788,15 @@ QSize BubbleDelegate::sizeHint(const QStyleOptionViewItem &option, const QModelI
     // 确保字体度量初始化
     if (!m_textFm) {
         m_textFont = QFont();
+        m_quoteFont = QFont();
         m_nameFont = QFont();
         m_timeFont = QFont();
         m_textFont.setPointSize(11); // 约等于 14px
+        m_quoteFont.setPointSize(10); // 引用行比正文小一号
         m_nameFont.setPointSize(9); // 约等于 14px
         m_timeFont.setPointSize(8); // 约等于 14px
         m_textFm = new QFontMetrics(m_textFont);
+        m_quoteFm = new QFontMetrics(m_quoteFont);
         m_nameFm = new QFontMetrics(m_nameFont);
         m_timeFm = new QFontMetrics(m_timeFont);
     }
@@ -1910,6 +2350,305 @@ void ChatPage::openDownloadedMedia(const QString &filePath) {
     }
 }
 
+// ---------- 聊天图片查看器（双击图片弹出）----------
+// 不用 Q_OBJECT（全部 lambda 连接，省一次 moc）。支持：同条消息多图切换、
+// 适应窗口/原始大小、浏览器打开原链接、另存为。本地文件直接读盘，网络图按需下载。
+class ChatImageViewer : public QDialog
+{
+public:
+    ChatImageViewer(const QList<QPair<bool, QString>> &items, int pos, QWidget *parent)
+        : QDialog(parent), m_items(items), m_pos(qBound(0, pos, qMax(0, items.size() - 1)))
+    {
+        setWindowTitle(QStringLiteral("查看图片"));
+        resize(880, 680);
+        setMinimumSize(420, 320);
+        setAttribute(Qt::WA_DeleteOnClose, true);
+
+        QVBoxLayout *root = new QVBoxLayout(this);
+        root->setContentsMargins(12, 10, 12, 10);
+        root->setSpacing(8);
+
+        m_scroll = new QScrollArea(this);
+        m_scroll->setWidgetResizable(true);
+        m_scroll->setAlignment(Qt::AlignCenter);
+        m_canvas = new QLabel(this);
+        m_canvas->setAlignment(Qt::AlignCenter);
+        m_canvas->setText(QStringLiteral("加载中…"));
+        m_scroll->setWidget(m_canvas);
+        root->addWidget(m_scroll, 1);
+
+        QHBoxLayout *bar = new QHBoxLayout;
+        m_prevBtn = new QPushButton(QStringLiteral("上一张"), this);
+        m_nextBtn = new QPushButton(QStringLiteral("下一张"), this);
+        m_fitBtn  = new QPushButton(QStringLiteral("原始大小"), this);
+        m_origBtn = new QPushButton(QStringLiteral("查看原图"), this);
+        QPushButton *openBtn = new QPushButton(QStringLiteral("浏览器打开"), this);
+        QPushButton *saveBtn = new QPushButton(QStringLiteral("另存为…"), this);
+        QPushButton *closeBtn = new QPushButton(QStringLiteral("关闭"), this);
+        bar->addWidget(m_prevBtn);
+        bar->addWidget(m_nextBtn);
+        bar->addWidget(m_fitBtn);
+        bar->addWidget(m_origBtn);
+        bar->addStretch(1);
+        bar->addWidget(openBtn);
+        bar->addWidget(saveBtn);
+        bar->addWidget(closeBtn);
+        root->addLayout(bar);
+
+        connect(m_prevBtn, &QPushButton::clicked, this, [this]() { step(-1); });
+        connect(m_nextBtn, &QPushButton::clicked, this, [this]() { step(1); });
+        connect(m_fitBtn, &QPushButton::clicked, this, [this]() {
+            m_fit = !m_fit;
+            applyPixmap();
+        });
+        connect(m_origBtn, &QPushButton::clicked, this, [this]() { loadOriginal(); });
+        connect(openBtn, &QPushButton::clicked, this, [this]() { openExternal(); });
+        connect(saveBtn, &QPushButton::clicked, this, [this]() { saveCurrent(); });
+        connect(closeBtn, &QPushButton::clicked, this, [this]() { close(); });
+
+        updateChrome();
+        loadCurrent();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *e) override
+    {
+        QDialog::resizeEvent(e);
+        if (m_fit) applyPixmap();
+    }
+
+private:
+    static QString cachePathFor(const QString &source)
+    {
+        const QString key = imageStableKey(source);
+        return QStringLiteral("tmp/聊天图片/%1.png").arg(
+                    QString::fromLatin1(QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex()));
+    }
+
+    void updateChrome()
+    {
+        m_prevBtn->setEnabled(m_pos > 0);
+        m_nextBtn->setEnabled(m_pos + 1 < m_items.size());
+        m_fitBtn->setText(m_fit ? QStringLiteral("原始大小") : QStringLiteral("适应窗口"));
+        const bool remote = (m_pos >= 0 && m_pos < m_items.size() && !m_items.at(m_pos).first);
+        m_origBtn->setEnabled(remote && !m_loadingOrig && !m_showingOrig);
+        m_origBtn->setText(m_loadingOrig ? QStringLiteral("加载原图…") : QStringLiteral("查看原图"));
+    }
+
+    void step(int delta)
+    {
+        const int np = m_pos + delta;
+        if (np < 0 || np >= m_items.size()) return;
+        m_pos = np;
+        loadCurrent();
+    }
+
+    void loadCurrent()
+    {
+        ++m_seq;
+        m_raw.clear();
+        m_pm = QPixmap();
+        m_showingOrig = false;
+        m_loadingOrig = false;
+        m_canvas->setPixmap(QPixmap());
+        m_canvas->setText(QStringLiteral("加载中…"));
+        updateChrome();
+        if (m_pos < 0 || m_pos >= m_items.size()) return;
+
+        const bool isLocal = m_items.at(m_pos).first;
+        const QString source = m_items.at(m_pos).second;
+        if (source.isEmpty()) { m_canvas->setText(QStringLiteral("没有图片地址")); return; }
+
+        const int seq = m_seq;
+        if (isLocal) {
+            QFile f(source);
+            if (!f.open(QIODevice::ReadOnly)) {
+                m_canvas->setText(QStringLiteral("本地文件不存在或无法读取"));
+                return;
+            }
+            if (f.size() > kMaxBytes) {
+                m_canvas->setText(QStringLiteral("图片太大（超过 32MB），未加载"));
+                return;
+            }
+            onData(seq, f.readAll(), false);
+            return;
+        }
+
+        // 远端：先看列表已落盘的缓存（按 fileid 认图），有就直接显示 ——
+        // 原链接可能早已过期（rkey 失效），缓存还能看，不该报「链接已过期」；
+        // 缓存常是旧版 128px 缩略图，想看清就点「查看原图」拼新 rkey 重新下。
+        {
+            QFile cf(cachePathFor(source));
+            if (cf.exists() && cf.open(QIODevice::ReadOnly)) {
+                const QByteArray cached = cf.readAll();
+                cf.close();
+                if (!cached.isEmpty()) {
+                    onData(seq, cached, false);
+                    updateChrome();
+                    return;
+                }
+            }
+        }
+
+        // 没有缓存 → 直接按新 rkey 下原图
+        loadOriginal();
+    }
+
+    // 用缓存里最新的 rkey 拼链接重新下全尺寸原图；失败时保留当前画面并提示
+    void loadOriginal()
+    {
+        if (m_pos < 0 || m_pos >= m_items.size()) return;
+        if (m_items.at(m_pos).first) return;          // 本地文件本身就是原图
+        if (m_loadingOrig || m_showingOrig) return;
+        const QString source = m_items.at(m_pos).second;
+        if (source.isEmpty()) return;
+
+        const int seq = m_seq;
+        m_loadingOrig = true;
+        updateChrome();
+
+        QNetworkRequest req((QUrl(freshQqMediaUrl(source))));
+        req.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"));
+        req.setAttribute(QNetworkRequest::FollowRedirectsAttribute, true);
+        QNetworkReply *reply = getNetworkManager()->get(req);
+        connect(reply, &QNetworkReply::finished, this, [this, reply, seq, source]() {
+            const bool ok = (reply->error() == QNetworkReply::NoError);
+            QByteArray data;
+            if (ok) data = reply->readAll();
+            reply->deleteLater();
+            if (seq != m_seq) return;                 // 已切到别的图，丢弃
+
+            m_loadingOrig = false;
+            if (!ok || data.isEmpty() || data.size() > kMaxBytes) {
+                updateChrome();
+                if (m_pm.isNull()) m_canvas->setText(QStringLiteral("原图加载失败，链接可能已过期"));
+                else QMessageBox::information(this, QStringLiteral("查看原图"),
+                                              QStringLiteral("原图加载失败，链接可能已过期"));
+                return;
+            }
+            QPixmap pm;
+            if (!pm.loadFromData(data)) {
+                updateChrome();
+                if (m_pm.isNull()) m_canvas->setText(QStringLiteral("图片解码失败（格式不支持）"));
+                else QMessageBox::information(this, QStringLiteral("查看原图"),
+                                              QStringLiteral("图片解码失败（格式不支持）"));
+                return;
+            }
+            m_raw = data;
+            m_pm = pm;
+            m_showingOrig = true;
+
+            // 全尺寸原图写回缓存，下次直接打开就是原图
+            const QString cachePath = cachePathFor(source);
+            QDir dir(QFileInfo(cachePath).absolutePath());
+            if (!dir.exists()) dir.mkpath(".");
+            QFile cf(cachePath);
+            if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                cf.write(data);
+                cf.close();
+            }
+            updateChrome();
+            applyPixmap();
+        });
+    }
+
+    void onData(int seq, const QByteArray &data, bool tooBig)
+    {
+        if (seq != m_seq) return;
+        if (tooBig) { m_canvas->setText(QStringLiteral("图片太大（超过 32MB），未加载")); return; }
+        if (data.isEmpty()) {
+            m_canvas->setText(QStringLiteral("图片加载失败，链接可能已过期"));
+            return;
+        }
+        m_raw = data;
+        QPixmap pm;
+        if (!pm.loadFromData(data)) {
+            m_canvas->setText(QStringLiteral("图片解码失败（格式不支持）"));
+            return;
+        }
+        m_pm = pm;
+        applyPixmap();
+    }
+
+    void applyPixmap()
+    {
+        if (m_pm.isNull()) return;
+        if (m_fit) {
+            QSize area = m_scroll->viewport()->size() - QSize(6, 6);
+            if (area.width() < 80 || area.height() < 80) area = QSize(640, 480);
+            m_canvas->setPixmap(m_pm.scaled(area, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        } else {
+            m_canvas->setPixmap(m_pm);
+        }
+        setWindowTitle(QStringLiteral("查看图片 - %1 × %2%3")
+                       .arg(m_pm.width()).arg(m_pm.height())
+                       .arg(m_fit ? QStringLiteral("（适应窗口）") : QStringLiteral("（原始大小）")));
+    }
+
+    // 用浏览器（或系统默认程序）打开当前这张的原图 / 本地文件
+    void openExternal()
+    {
+        if (m_pos < 0 || m_pos >= m_items.size()) return;
+        const bool isLocal = m_items.at(m_pos).first;
+        const QString src = m_items.at(m_pos).second;
+        if (isLocal)
+            QDesktopServices::openUrl(QUrl::fromLocalFile(src));
+        else
+            QDesktopServices::openUrl(QUrl(freshQqMediaUrl(src)));
+    }
+
+    void saveCurrent()
+    {
+        if (m_pm.isNull()) {
+            QMessageBox::information(this, QStringLiteral("另存为"), QStringLiteral("图片还没加载完"));
+            return;
+        }
+        QString suffix = QStringLiteral("png");
+        if (!m_raw.isEmpty()) {
+            QBuffer buf(&m_raw);
+            buf.open(QIODevice::ReadOnly);
+            QImageReader reader(&buf);
+            const QByteArray fmt = reader.format();
+            if (!fmt.isEmpty())
+                suffix = (fmt == "jpeg") ? QStringLiteral("jpg") : QString::fromLatin1(fmt);
+        }
+        const QString def = QDir::homePath() + QStringLiteral("/聊天图片_%1.%2").arg(m_pos + 1).arg(suffix);
+        const QString path = QFileDialog::getSaveFileName(
+                    this, QStringLiteral("另存为"), def,
+                    QStringLiteral("图片 (*.%1);;所有文件 (*.*)").arg(suffix));
+        if (path.isEmpty()) return;
+        bool ok = false;
+        if (!m_raw.isEmpty() && path.endsWith(QLatin1Char('.') + suffix, Qt::CaseInsensitive)) {
+            QFile f(path);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                ok = (f.write(m_raw) == m_raw.size());
+                f.close();
+            }
+        } else {
+            ok = m_pm.save(path);
+        }
+        if (!ok) QMessageBox::warning(this, QStringLiteral("另存为"), QStringLiteral("保存失败，检查目录权限"));
+    }
+
+    static constexpr qint64 kMaxBytes = 32 * 1024 * 1024;
+
+    QList<QPair<bool, QString>> m_items;
+    int        m_pos = 0;
+    int        m_seq = 0;
+    bool       m_fit = true;
+    bool       m_loadingOrig = false;   // 正在下载全尺寸原图
+    bool       m_showingOrig = false;   // 当前显示的已是重新下到的原图
+    QByteArray m_raw;
+    QPixmap    m_pm;
+    QLabel      *m_canvas = nullptr;
+    QScrollArea *m_scroll = nullptr;
+    QPushButton *m_prevBtn = nullptr;
+    QPushButton *m_nextBtn = nullptr;
+    QPushButton *m_fitBtn  = nullptr;
+    QPushButton *m_origBtn = nullptr;
+};
+
 void ChatPage::onMessageDoubleClicked(const QModelIndex &index) {
     if (!index.isValid()) return;
 
@@ -1921,12 +2660,11 @@ void ChatPage::onMessageDoubleClicked(const QModelIndex &index) {
         const QRect itemRect = msgListView->visualRect(index);
         const int hit = m_bubbleDelegate->imageIndexAt(index, itemRect, m_lastMsgPos);
         if (hit >= 0 && hit < imgs.size()) {
-            const bool isLocal = imgs.at(hit).first;
-            const QString src = imgs.at(hit).second;
-            if (isLocal)
-                QDesktopServices::openUrl(QUrl::fromLocalFile(src));
-            else
-                QDesktopServices::openUrl(QUrl(src));
+            // 弹内置图片查看器（多图可左右切换；里面还有「浏览器打开」「另存为」）
+            ChatImageViewer *viewer = new ChatImageViewer(imgs, hit, this);
+            viewer->show();
+            viewer->raise();
+            viewer->activateWindow();
             return;
         }
     }
@@ -1936,28 +2674,115 @@ void ChatPage::onMessageDoubleClicked(const QModelIndex &index) {
     int mediaType = -1;
     if (extractMediaInfo(content, mediaUrl, mediaType)) {
         if (mediaType == 3) { // 图片
-            QUrl url(mediaUrl);
-            if (url.isLocalFile())
+            QList<QPair<bool, QString>> one;
+            one.append(qMakePair(QUrl(mediaUrl).isLocalFile() || QFile::exists(mediaUrl), mediaUrl));
+            ChatImageViewer *viewer = new ChatImageViewer(one, 0, this);
+            viewer->show();
+            viewer->raise();
+            viewer->activateWindow();
+        } else {
+            // 视频 / 语音：不下载，直接交给浏览器/系统播放器
+            if (QFile::exists(mediaUrl))
                 QDesktopServices::openUrl(QUrl::fromLocalFile(mediaUrl));
             else
-                QDesktopServices::openUrl(url);
-        } else {
-            downloadMediaAndOpen(mediaUrl, this, "openDownloadedMedia");
+                QDesktopServices::openUrl(QUrl(freshQqMediaUrl(mediaUrl)));
         }
         return;
     }
 
-    // 处理文件消息
+    // 处理文件卡片消息：有 url 直接浏览器打开（不下载），只有本地 path 才开本地文件
     if (content.contains("[file,") || content.contains("[f,")) {
-        QString filePath = extractBetween(content, "path=", "]");
-        if (!filePath.isEmpty() && QFile::exists(filePath)) {
-            QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
-            return;
+        static const QRegularExpression fileTagRe(
+            QStringLiteral("\\[(?:file|f),([^\\]]*)\\]"),
+            QRegularExpression::CaseInsensitiveOption);
+        const QRegularExpressionMatch tm = fileTagRe.match(content);
+        if (tm.hasMatch()) {
+            const QString body = tm.captured(1);
+            static const QRegularExpression urlRe(QStringLiteral("(?:^|,)\\s*url=([^,\\]]*)"));
+            static const QRegularExpression pathRe(QStringLiteral("(?:^|,)\\s*path=([^,\\]]*)"));
+            QString fileUrl;
+            const auto um = urlRe.match(body);
+            if (um.hasMatch()) fileUrl = um.captured(1).trimmed();
+            if (!fileUrl.isEmpty()) {
+                QDesktopServices::openUrl(QUrl(freshQqMediaUrl(fileUrl)));
+                return;
+            }
+            QString filePath;
+            const auto pm = pathRe.match(body);
+            if (pm.hasMatch()) filePath = pm.captured(1).trimmed();
+            if (!filePath.isEmpty() && QFile::exists(filePath)) {
+                QDesktopServices::openUrl(QUrl::fromLocalFile(filePath));
+                return;
+            }
         }
     }
 
 
 }
+// 聊天输入框 Ctrl+V 粘图片：默认 QTextEdit 会把位图插成文档内嵌资源（pasted.png 这类假名），
+// 发送时 onSendClicked 从 toHtml() 抠 <img src> 当路径用，假名发不出去。
+// 所以先把剪贴板里的图落到真实文件，再按「加图片」按钮同一格式插 <img>。
+static bool pasteClipboardImageInto(PlaceholderTextEdit *edit)
+{
+    if (!edit) return false;
+    const QClipboard *cb = QApplication::clipboard();
+    if (!cb) return false;
+    const QMimeData *md = cb->mimeData();
+    if (!md) return false;
+
+    QStringList paths;
+    // ① 复制的本地图片文件（资源管理器 / 图片查看器里 Ctrl+C）
+    if (md->hasUrls()) {
+        static const QStringList kImgExts = {
+            "png", "jpg", "jpeg", "bmp", "webp", "gif", "ico", "jxr"
+        };
+        const QList<QUrl> urls = md->urls();
+        for (const QUrl &u : urls) {
+            if (!u.isLocalFile()) continue;
+            const QString p = u.toLocalFile();
+            if (!QFileInfo(p).isFile()) continue;
+            const QString ext = QFileInfo(p).suffix().toLower();
+            if (kImgExts.contains(ext)) paths << p;
+        }
+    }
+    // ② 剪贴板位图（QQ/微信截图、系统截图）：只在没带文本时接管，
+    //    免得把一段带图富文本整个变成一张图
+    if (paths.isEmpty() && md->hasImage()
+        && (!md->hasText() || md->text().trimmed().isEmpty())) {
+        QImage img = qvariant_cast<QImage>(md->imageData());
+        if (img.isNull()) img = cb->image();
+        if (!img.isNull()) {
+            QByteArray png;
+            QBuffer buf(&png);
+            buf.open(QIODevice::WriteOnly);
+            if (img.save(&buf, "PNG")) {
+                const QString md5 = QString::fromLatin1(
+                            QCryptographicHash::hash(png, QCryptographicHash::Md5).toHex());
+                const QString dirPath = QStringLiteral("tmp/聊天室粘贴");
+                QDir().mkpath(dirPath);
+                const QString filePath = dirPath + QLatin1Char('/') + md5 + QStringLiteral(".png");
+                if (!QFile::exists(filePath)) {
+                    QFile f(filePath);
+                    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+                        f.write(png);
+                        f.close();
+                    }
+                }
+                if (QFile::exists(filePath))
+                    paths << QFileInfo(filePath).absoluteFilePath();
+            }
+        }
+    }
+
+    if (paths.isEmpty()) return false;
+    for (const QString &p : std::as_const(paths)) {
+        QTextCursor cursor = edit->textCursor();
+        cursor.insertHtml(QStringLiteral("<img src=\"%1\" width=\"64\" alt=\"本地图片\" />")
+                          .arg(QDir::toNativeSeparators(p)));
+    }
+    return true;
+}
+
 bool ChatPage::eventFilter(QObject *obj, QEvent *event) {
     // 消息列表：记住双击位置（QListView::doubleClicked 不带坐标）
     if (msgListView && obj == msgListView->viewport()) {
@@ -1970,6 +2795,11 @@ bool ChatPage::eventFilter(QObject *obj, QEvent *event) {
 
     if (obj == inputEdit && event->type() == QEvent::KeyPress) {
         QKeyEvent *keyEvent = static_cast<QKeyEvent*>(event);
+        // Ctrl+V：剪贴板是图片 → 落盘后按「加图片」格式插入（否则插成假资源名发不出去）
+        if (keyEvent->key() == Qt::Key_V
+            && (keyEvent->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier) {
+            if (pasteClipboardImageInto(inputEdit)) return true;
+        }
         if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
             if (keyEvent->modifiers() == Qt::ControlModifier) {
                 onSendClicked();
@@ -2364,6 +3194,15 @@ void ChatPage::updateAllContactLists(int index)
             groupsByAppid[appid].append(it.key());
         }
 
+        // 收集完再统一排序：QHash 遍历顺序是随机的，直接 append 会乱；
+        // 全量列表应按「最新消息时间」倒序（无消息记录的排最后）。
+        struct FullRow {
+            int appid = 0;
+            Contact c;
+            QString time;      // 最新消息的 timestamp（yyyy-MM-dd hh:mm:ss，可直接字典序比）
+        };
+        QList<FullRow> fullRows;
+
         for (auto git = groupsByAppid.begin(); git != groupsByAppid.end(); ++git) {
             const int appid = git.key();
             const QString appidStr = QString::number(appid);
@@ -2382,6 +3221,9 @@ void ChatPage::updateAllContactLists(int index)
                 if (s > 0) refs.append(LogDB::LogRef{appidStr, gid, s});
             }
             const QHash<quint64, Message> msgs = g_logdb[1]->getMessagesBySeqs(refs);
+
+            // 顺手缓存最新消息里的 QQ 图床 rkey（签名过期图片就加载不了，见上面 rkey 注释）
+            for (const Message &m : msgs) rememberQqRkeyFromMessage(m);
 
             for (const QString &gid : git.value()) {
                 Contact c;
@@ -2415,9 +3257,27 @@ void ChatPage::updateAllContactLists(int index)
                 else
                     c.lastMsgTime = msg.name + ":" + msg.msg;      // 忽略
 
-                addDataToModel(appid, c, 0);
+                FullRow row;
+                row.appid = appid;
+                row.c = c;
+                row.time = msg.timestamp;
+                fullRows.append(row);
             }
         }
+
+        // 同一 appid 内按最新消息时间倒序；多机器人时先按 appid 分组（与 sortModelByAppid 一致）。
+        // 时间相同/无消息时按群 id 兜底，保证每次刷新顺序稳定（别让 QHash 顺序抖动）。
+        std::sort(fullRows.begin(), fullRows.end(), [](const FullRow &a, const FullRow &b) {
+            if (a.appid != b.appid) return a.appid < b.appid;
+            if (a.time != b.time) {
+                if (a.time.isEmpty()) return false;
+                if (b.time.isEmpty()) return true;
+                return a.time > b.time;      // 新的在前
+            }
+            return a.c.id < b.c.id;
+        });
+        for (const FullRow &row : std::as_const(fullRows))
+            addDataToModel(row.appid, row.c, 0);
 
         sortModelByAppid();          // 全部机器人时按 appid 分组，别混着排
         contactList->setUpdatesEnabled(true);
@@ -2516,6 +3376,9 @@ void ChatPage::updateAllContactLists(int index)
     }
 
     const QHash<quint64, Message> msgs = g_logdb[bufferIdx]->getMessagesBySeqs(refs);
+
+    // 每次加载聊天记录都缓存一下最新的 QQ 图床 rkey（签名 10 分钟过期，见上面 rkey 注释）
+    for (const Message &m : msgs) rememberQqRkeyFromMessage(m);
 
     for (const auto &r : refs) {
         const int appid = refMeta.value(r.seq).first;
@@ -2650,6 +3513,15 @@ void ChatPage::sortModelByAppid()
 
 void ChatPage::addContact(int type, const MessageEvent &ev,const QString &name)
 {
+    // 新收到的消息带的 rkey 最新：rkey 全机器人通用，不管哪个群收到的都存一下，
+    // 这样别的群的历史图片链接下载时也能换上新签名（⚠ 本函数在收消息线程被调用，内部有锁）
+    if (ev.msg.contains(QLatin1String("rkey="))) {
+        Message rm;
+        rm.msg = ev.msg;
+        rm.timestamp = QDateTime::currentDateTime().toString("yyyy-MM-dd hh:mm:ss");
+        rememberQqRkeyFromMessage(rm);
+    }
+
     if (isGroupMode == type || type==0) {
         if (m_currentBotIndex != -1) {
             if (m_appid != ev.appid) return;
@@ -2796,9 +3668,9 @@ void ChatPage::showMessageContextMenu(const QPoint &pos)
                                           [](const QString& rsp, auto) {
 
                                            QMetaObject::invokeMethod(qApp,[rsp](){
-                                               if (rsp == "{}")
+                                                if (rsp.contains("success"))
                                                    QMessageBox::warning(nullptr, "移出成功", "移出成功");
-                                               else
+                                                else
                                                    QMessageBox::warning(nullptr, "移出失败", "移出失败 返回:" + rsp);
                                            }) ;
 
@@ -3147,6 +4019,9 @@ void ChatPage::loadChatHistory(int appid2,const QString &contactId,int type)
     QString lastMsgId;
     QList<Message> msg = g_logdb[bufferIdx]->getRecentLogs(QString::number(appid2),contactId,2147483636,100);
     m_msgid.clear();  // 默认清空
+
+    // 加载聊天记录时顺便缓存最新的 QQ 图床 rkey（签名过期图片就加载不了）
+    for (const Message &m : msg) rememberQqRkeyFromMessage(m);
 
 
     QString name;

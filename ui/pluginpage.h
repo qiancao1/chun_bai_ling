@@ -689,7 +689,14 @@ public:
     // 只发不等：和 sendData32 一样的组帧，但甩完就走（调用点本来也不看返回值）
     void sendData32NoWait(int type, PluginInfo &info, const QString &appidlist);
     QString LoadPlugin_DLL32(PluginInfo &info);
-    void syncPluginsTo32();
+    // 32 位宿主（纯白铃32.exe）重启 / 崩溃被拉起后调用：**不再「同步插件」**。
+    // 原来的 type 10「同步插件」把 64 位侧缓存的插件列表发给 32 位新进程，但新进程里插件
+    // 重新加载后的函数地址跟旧进程**不一样**，64 位这边 m_pluginList 缓存的旧 fun 一投递就
+    // 访问冲突崩溃。现在改成：等新进程就绪后自动把每个 type==2 插件重新 loading（type 1），
+    // 取回新 fun 并恢复原启用态（type 2）；重载期间 isReloadingDll32() = true → 所有
+    // 拿旧 fun 投递给 32 位的路径（派发 / 商店 / 测试工具）一律先跳过。
+    void reloadDll32Plugins();
+    bool isReloadingDll32() const { return m_dll32Reloading.load(std::memory_order_relaxed); }
     // 安装 Python 引用库：入参是「用户输入的文本」（一行一个 / 空格分隔，支持 # 注释），
     // 直接在独立终端窗口里 `pip install <包名...> Pillow`（原来是 `-r <txt 路径>`）
     QString anzpip(const QString &pkgsText);
@@ -829,6 +836,16 @@ private:
     // 「从 JSON 导入」在途标记：下载 + 解压跑在后台线程，中途再点一次会两家同时往
     // plugins/<名字>.importing 里写（7z 互踩、rename 抢目录），所以一次只允许一个。
     bool m_importingPlugin = false;
+
+    // ==================== 32 位宿主重启后的自动重载 ====================
+    // true = 正在重新加载 32 位插件（从发起重启重载到全部加载成功 / 放弃）。期间 64 位侧
+    // 缓存的 rule.fun / shop.fun 还是**旧进程的地址**，一律不许投递，否则新进程一调就崩。
+    // 工作线程（dispatch_message）读、GUI 线程写 → atomic。
+    std::atomic<bool> m_dll32Reloading{false};
+    QSet<QString>     m_dll32PendingRetry;        // 上次加载失败的插件 uuid（重试只补这些）
+    QHash<QString, bool> m_dll32WasEnabled;       // 重载前的启用态（失败重试后仍要还原）
+    int               m_dll32ReloadAttempt = 0;   // 已重试次数
+    void doReloadDll32Plugins();                  // 实际的逐个重载（主线程，延迟后调用）
 
     // ==================== 市场覆盖安装：旧启用态暂存 ====================
     // key = 归一化后的插件**目录**绝对路径（见 pluginpage.cpp 的 reinstallKey）。

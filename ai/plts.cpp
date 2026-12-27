@@ -10,15 +10,179 @@
 #include <QPushButton>
 #include <QStandardPaths>
 #include <QSet>
+#include <QMutex>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <atomic>
 
-// 群批量推送的成功计数：改成异步发送后由回调线程累加，必须原子
+// 批量推送的成功/失败计数：改成异步发送后由回调线程累加，必须原子
 // （多个请求同时在飞 → 回调可能并发，普通 int 的 ++ 会丢计数）
 std::atomic<int> 成功数量g{0};
+std::atomic<int> 成功数量f{0};
+std::atomic<int> 失败数量f{0};
+std::atomic<int> 失败数量g{0};
 QList<int> ts_m_friendStatus;
 QList<QString> ts_m_groupStatus;
 QString ts_m_text= QString();
 bool ts_m_stopPush = false;
+
+// 批量推送的失败名单（2026-12-27）：
+//   私聊/群推送都走 send_msgAsync 异步回调，回包里的成功/失败在这里统计。
+//   失败按「能不能删」分两类：
+//     dead = 已注销(11255/40011028) / 无好友关系(40054004) → 可安全从好友库删
+//     net  = 网络错误(302/超时/空回包) 等临时失败           → 只计数，不删
+struct PushFailItem {
+    int     seq    = 0;       // 好友 seq（私聊）/ 下标（群）
+    QString openid;           // 好友 openid / 群号
+    QString kind;             // "dead"（确定可删） / "net"（临时失败）
+    QString reason;           // 平台报错摘要（已压成单行）
+};
+QList<PushFailItem> ts_m_friendFails;
+QList<PushFailItem> ts_m_groupFails;
+QMutex ts_m_failMutex;        // 保护上面两个名单 + 名单文件追加
+std::atomic<int> ts_m_pushGen{0};   // 批次号：重新生成推送文件后，上一批在飞的回调不再入账
+
+namespace {
+
+// 失败名单文件：data/<appid>_f_fail.txt（私聊）/ data/<appid>_g_fail.txt（群）
+// 每行：seq \t openid \t kind \t reason
+QString pushFailFilePath(const QString &appid, bool friendPush)
+{
+    return QStringLiteral("data/%1_%2_fail.txt")
+        .arg(appid, friendPush ? QStringLiteral("f") : QStringLiteral("g"));
+}
+
+QString pushOneLine(QString s, int maxLen)
+{
+    s.replace(QLatin1Char('\r'), QLatin1Char(' '));
+    s.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    s.replace(QLatin1Char('\t'), QLatin1Char(' '));
+    s = s.simplified();
+    if (s.size() > maxLen) s = s.left(maxLen) + QStringLiteral("…");
+    return s;
+}
+
+// 去掉 PostAsync 追加的 "\n[Network Error: N]"，只剩平台回包本体
+QString pushRespBody(const QString &resp)
+{
+    QString body = resp;
+    const int p = body.indexOf(QStringLiteral("\n[Network Error:"));
+    if (p >= 0) body.truncate(p);
+    return body.trimmed();
+}
+
+QJsonObject pushRespJson(const QString &resp)
+{
+    const QString body = pushRespBody(resp);
+    const int b = body.indexOf(QLatin1Char('{'));
+    const int e = body.lastIndexOf(QLatin1Char('}'));
+    if (b < 0 || e <= b) return QJsonObject();
+    QJsonParseError pe;
+    const QJsonDocument d = QJsonDocument::fromJson(body.mid(b, e - b + 1).toUtf8(), &pe);
+    return (pe.error == QJsonParseError::NoError && d.isObject()) ? d.object() : QJsonObject();
+}
+
+// 成功判定与 addmsglog 同口径：回包带非空 id（ROBOT1.0_…）或「消息提交安全审核成功」
+bool isPushSendSuccess(const QString &resp)
+{
+    const QJsonObject o = pushRespJson(resp);
+    if (!o.isEmpty()) {
+        if (!o.value(QStringLiteral("id")).toString().isEmpty()) return true;
+        if (o.value(QStringLiteral("message")).toString() == QStringLiteral("消息提交安全审核成功")) return true;
+        return false;    // 平台明确报错（带 message / code / err_code）
+    }
+    return resp.contains(QStringLiteral("ROBOT"));   // 非 JSON：老判定兜底
+}
+
+// 确定可删的失败：用户/群已注销(11255 / 40011028)、无好友关系(40054004)
+// 网络错误(302/超时/空回包)、频控等临时失败一律不算 —— 否则会把正常好友误删
+bool isPermanentPushFail(const QString &resp)
+{
+    const QJsonObject o = pushRespJson(resp);
+    const qlonglong code    = o.value(QStringLiteral("code")).toVariant().toLongLong();
+    const qlonglong errCode = o.value(QStringLiteral("err_code")).toVariant().toLongLong();
+    if (code == 11255 || errCode == 40011028 || code == 40054004 || errCode == 40054004)
+        return true;
+    return resp.contains(QStringLiteral("已注销"))
+        || resp.contains(QStringLiteral("无好友关系"))
+        || resp.contains(QStringLiteral("请求的资源不存在"));
+}
+
+// 失败原因摘要（单行）
+QString pushErrorSummary(const QString &resp, QNetworkReply::NetworkError err)
+{
+    const QJsonObject o = pushRespJson(resp);
+    QString msg = o.value(QStringLiteral("message")).toString();
+    if (msg.isEmpty()) msg = pushRespBody(resp);
+    if (msg.isEmpty() && err != QNetworkReply::NoError)
+        msg = QStringLiteral("Network Error: %1").arg(int(err));
+    if (msg.isEmpty()) msg = QStringLiteral("无回包（超时/断连）");
+    return pushOneLine(msg, 160);
+}
+
+// 记一条失败并**立刻追加**进名单文件（回调线程直接写，进程崩了也不丢已确认的失败）
+void recordPushFail(QList<PushFailItem> &list, const QString &appid, bool friendPush, const PushFailItem &it)
+{
+    QMutexLocker locker(&ts_m_failMutex);
+    list.append(it);
+    QFile f(pushFailFilePath(appid, friendPush));
+    if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
+        const QString line = QStringLiteral("%1\t%2\t%3\t%4\n")
+                                 .arg(it.seq).arg(it.openid, it.kind, it.reason);
+        f.write(line.toUtf8());
+        f.close();
+    }
+}
+
+// 从名单文件读回内存（先清空）
+void loadPushFailFile(QList<PushFailItem> &list, const QString &appid, bool friendPush)
+{
+    QMutexLocker locker(&ts_m_failMutex);
+    list.clear();
+    QFile f(pushFailFilePath(appid, friendPush));
+    if (!f.open(QIODevice::ReadOnly)) return;
+    const QByteArray all = f.readAll();
+    f.close();
+    const QList<QByteArray> lines = all.split('\n');
+    for (QByteArray ln : lines) {
+        if (ln.endsWith('\r')) ln.chop(1);
+        if (ln.trimmed().isEmpty()) continue;
+        const QList<QByteArray> parts = ln.split('\t');
+        if (parts.size() < 3) continue;
+        PushFailItem it;
+        it.seq    = parts.at(0).toInt();
+        it.openid = QString::fromUtf8(parts.at(1));
+        it.kind   = QString::fromUtf8(parts.at(2));
+        it.reason = parts.size() >= 4 ? QString::fromUtf8(parts.mid(3).join('\t')) : QString();
+        list.append(it);
+    }
+}
+
+// 整份重写名单文件（删完好友后调用；空名单 = 直接删文件）
+void rewritePushFailFile(const QString &appid, bool friendPush, const QList<PushFailItem> &list)
+{
+    QFile f(pushFailFilePath(appid, friendPush));
+    if (list.isEmpty()) { f.remove(); return; }
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return;
+    QByteArray out;
+    for (const PushFailItem &it : list)
+        out += QStringLiteral("%1\t%2\t%3\t%4\n").arg(it.seq).arg(it.openid, it.kind, it.reason).toUtf8();
+    f.write(out);
+    f.close();
+}
+
+// 重新生成推送文件时清掉旧批次统计/名单
+void resetPushFailState(const QString &appid)
+{
+    QMutexLocker locker(&ts_m_failMutex);
+    ts_m_friendFails.clear();
+    ts_m_groupFails.clear();
+    QFile::remove(pushFailFilePath(appid, true));
+    QFile::remove(pushFailFilePath(appid, false));
+}
+
+} // namespace
 
                     // 应用ID，用于文件名
 plts::plts(QWidget *parent)
@@ -79,7 +243,11 @@ bool plts::保存() {
 
     int g_len = ts_m_groupStatus.size();
     int f_len = ts_m_friendStatus.size();
-    ui->ts_ztbq->setText(QString("群(正在推送)：%1 / %2 好友： %3 / %4").arg(g_len-pendingGroups.size()).arg(g_len).arg(f_len-pendingFriends.size()).arg(f_len));
+    ui->ts_ztbq->setText(QString("群：%1/%2 好友：%3/%4 ｜ 私聊 成功%5 失败%6 ｜ 群 成功%7 失败%8")
+        .arg(g_len - pendingGroups.size()).arg(g_len)
+        .arg(f_len - pendingFriends.size()).arg(f_len)
+        .arg(成功数量f.load()).arg(失败数量f.load())
+        .arg(成功数量g.load()).arg(失败数量g.load()));
     return true;
 }
 void plts::加载()
@@ -99,6 +267,12 @@ void plts::加载()
         in >> ts_m_groupStatus;
         gFile.close();
     }
+    // 失败名单从磁盘读回（重启后内存为空；失败计数以名单条数为准）
+    const QString appidStr = QString::number(g_appid);
+    loadPushFailFile(ts_m_friendFails, appidStr, true);
+    loadPushFailFile(ts_m_groupFails, appidStr, false);
+    失败数量f.store(ts_m_friendFails.size());
+    失败数量g.store(ts_m_groupFails.size());
 }
 void plts::on_sctswj_2_clicked()
 {
@@ -120,6 +294,13 @@ void plts::on_sctswj_2_clicked()
     auto *db = g_botdb[g_appid];
     ts_m_friendStatus.clear();
     ts_m_groupStatus.clear();
+    // 新批次：清旧失败名单/统计，批次号 +1（上一批还在飞的回调不再入账）
+    resetPushFailState(QString::number(g_appid));
+    成功数量f.store(0);
+    失败数量f.store(0);
+    成功数量g.store(0);
+    失败数量g.store(0);
+    ts_m_pushGen.fetch_add(1, std::memory_order_relaxed);
     if(ui->checkBox_tsq->checkState())
     {
         QHash<QString,int> fullGroups;
@@ -344,6 +525,85 @@ void plts::on_drhy_clicked()
     QMessageBox::information(this, "导入完成", done);
 }
 
+// 删除失败好友：按失败名单把「已注销 / 无好友关系」的成员从好友库删掉
+// （网络错误这类临时失败不删，只留在名单里）
+void plts::on_scsbshy_clicked()
+{
+    if (ts_m_stopPush) {
+        QMessageBox::warning(this, "推送中", "先停止推送（等发完）再删失败好友，避免名单还在写入");
+        return;
+    }
+    if (!g_botdb.contains(g_appid)) {
+        QMessageBox::warning(this, "删除失败", "请登录账号 自动打开数据库后再试试");
+        return;
+    }
+    const QString appidStr = QString::number(g_appid);
+
+    // 以磁盘上的失败名单为准（重启后内存是空的）
+    loadPushFailFile(ts_m_friendFails, appidStr, true);
+
+    QList<PushFailItem> dead;
+    {
+        QMutexLocker locker(&ts_m_failMutex);
+        for (const PushFailItem &it : std::as_const(ts_m_friendFails)) {
+            if (it.kind == QStringLiteral("dead") && it.seq > 0)
+                dead.append(it);
+        }
+    }
+    if (dead.isEmpty()) {
+        QMessageBox::information(this, "没有可删除的好友",
+            "当前账号没有「已注销 / 无好友关系」类的失败记录。\n"
+            "（网络错误 302 / 超时这类临时失败只计数，不会删好友）");
+        return;
+    }
+
+    QString info = QString("当前账号：AppID %1\n将删除 %2 个确定失败的好友（已注销 / 无好友关系）：\n")
+                       .arg(g_appid).arg(dead.size());
+    const int showN = qMin(dead.size(), 12);
+    for (int i = 0; i < showN; ++i)
+        info += QString("  #%1 %2　%3\n").arg(dead.at(i).seq).arg(dead.at(i).openid, dead.at(i).reason);
+    if (dead.size() > showN) info += QString("  …… 还有 %1 个\n").arg(dead.size() - showN);
+    info += "\n会从好友库（BotDB.friends）里移除，删了不可恢复。";
+
+    QMessageBox box(this);
+    box.setIcon(QMessageBox::Warning);
+    box.setWindowTitle("确认删除失败好友");
+    box.setText(QString("从当前账号删除 %1 个失败好友？").arg(dead.size()));
+    box.setInformativeText(info);
+    QPushButton *okBtn = box.addButton("确认删除", QMessageBox::AcceptRole);
+    QPushButton *noBtn = box.addButton("取消", QMessageBox::RejectRole);
+    box.setDefaultButton(noBtn);      // 默认落在「取消」，防手滑回车
+    box.exec();
+    if (box.clickedButton() != okBtn) return;
+
+    auto *db = g_botdb[g_appid];
+    QSet<int> removedSeqs;
+    int failed = 0;
+    for (const PushFailItem &it : std::as_const(dead)) {
+        if (db->removeFriend(static_cast<uint32_t>(it.seq)))
+            removedSeqs.insert(it.seq);
+        else
+            ++failed;
+    }
+
+    int remainCount = 0;
+    {
+        QMutexLocker locker(&ts_m_failMutex);
+        QList<PushFailItem> remain;
+        for (const PushFailItem &it : std::as_const(ts_m_friendFails)) {
+            if (removedSeqs.contains(it.seq)) continue;   // 删成功的不再留在名单里
+            remain.append(it);
+        }
+        ts_m_friendFails = remain;
+        remainCount = remain.size();
+        rewritePushFailFile(appidStr, true, ts_m_friendFails);
+    }
+
+    QMessageBox::information(this, "删除完成",
+        QString("已从好友库删除：%1 个\n删除失败（保留在名单里）：%2 个\n名单剩余：%3 条")
+            .arg(removedSeqs.size()).arg(failed).arg(remainCount));
+}
+
 void plts::on_sctswj_clicked(bool checked)
 {
     if(ts_m_stopPush)
@@ -392,6 +652,8 @@ public:
         const int minIntervalMs = 1000 / maxPerSec;   // 125ms
         QElapsedTimer timer;
         timer.start();
+        const QString appidStr = QString::number(g_appid);
+        const int gen = ts_m_pushGen.load(std::memory_order_relaxed);
 
         for (int i = 0; i < len; ++i) {
             if (i >= len) return;
@@ -404,14 +666,46 @@ public:
                 replyIdsTimerF.restart();
             }
 
+            const int seqId = ts_m_friendStatus[i];
             QString user;
-            db->getOpenIdBySeqId(ts_m_friendStatus[i], user);
+            db->getOpenIdBySeqId(seqId, user);
+
+            if (user.isEmpty()) {
+                // 取不到 openid：send_msgAsync 会直接返回、不触发回调（也发不出去）
+                // 记一条临时失败（不删好友），别让这个人在统计里凭空消失
+                失败数量f.fetch_add(1, std::memory_order_relaxed);
+                PushFailItem it;
+                it.seq    = seqId;
+                it.kind   = QStringLiteral("net");
+                it.reason = QStringLiteral("取不到 openid，未发送");
+                recordPushFail(ts_m_friendFails, appidStr, true, it);
+                ts_m_friendStatus[i] = 0;
+                continue;
+            }
 
             // 混合发送：有 msgid 就走被动回复（好友窗口 1 小时），没有就走主动发送
             QString msgid = replyIds.value(user).value(0);
 
-            // 实际发送消息
-            bot->send_msgAsync(2, user, pname, ts_m_text, msgid);
+            // ⚠ text 必须传**局部副本**：send_msgAsync 会原地改写正文（摘 #^/#$、改插件指令名、追小尾巴）
+            QString text = ts_m_text;
+
+            // 异步发送 + 回调统计：成功/失败按平台真实回包算
+            // （以前没回调：失败回包直接丢，成员还被当成已发清零，事后无从删除）
+            bot->send_msgAsync(2, user, pname, text, msgid, 0, false, 0, false,
+                               [seqId, user, appidStr, gen](const QString &resp, QNetworkReply::NetworkError err) {
+                                   if (ts_m_pushGen.load(std::memory_order_relaxed) != gen) return;
+                                   if (isPushSendSuccess(resp)) {
+                                       成功数量f.fetch_add(1, std::memory_order_relaxed);
+                                   } else {
+                                       失败数量f.fetch_add(1, std::memory_order_relaxed);
+                                       PushFailItem it;
+                                       it.seq    = seqId;
+                                       it.openid = user;
+                                       it.kind   = isPermanentPushFail(resp) ? QStringLiteral("dead") : QStringLiteral("net");
+                                       it.reason = pushErrorSummary(resp, err);
+                                       recordPushFail(ts_m_friendFails, appidStr, true, it);
+                                   }
+                               });
             ts_m_friendStatus[i] = 0;
 
             if (!msgid.isEmpty()) {
@@ -454,6 +748,8 @@ public:
         const int GROUP_MIN_LIMIT = 50;
         int sentThisMinute = 0;                      // 本分钟内「主动发送」条数
         qint64 minuteStart = QDateTime::currentMSecsSinceEpoch();
+        const QString appidStr = QString::number(g_appid);
+        const int gen = ts_m_pushGen.load(std::memory_order_relaxed);
 
         for(int i=0;i<len;i++)
         {
@@ -494,12 +790,24 @@ public:
             //   和同步版返回值同源，所以 contains("ROBOT") 的判定不变。
             // ⚠ text 必须传**局部副本**：send_msgAsync 会原地改写正文（摘 #^/#$ 前缀、改插件指令名），
             //   直接传成员 ts_m_text 会把上一轮的改写结果带进下一轮。
+            // 成功/失败都按平台真实回包统计（成功 = 带 id/ROBOT 或安全审核成功；其余算失败并记名单）
             const QString gid = ts_m_groupStatus[i];
+            const int gIdx = i;
             QString text = ts_m_text;
             bot->send_msgAsync(0, gid, pname, text, msgid, 0, false, 0, false,
-                               [](const QString &resp, QNetworkReply::NetworkError) {
-                                   if (resp.contains("ROBOT"))
+                               [gid, gIdx, appidStr, gen](const QString &resp, QNetworkReply::NetworkError err) {
+                                   if (ts_m_pushGen.load(std::memory_order_relaxed) != gen) return;
+                                   if (isPushSendSuccess(resp)) {
                                        成功数量g.fetch_add(1, std::memory_order_relaxed);
+                                   } else {
+                                       失败数量g.fetch_add(1, std::memory_order_relaxed);
+                                       PushFailItem it;
+                                       it.seq    = gIdx;
+                                       it.openid = gid;
+                                       it.kind   = isPermanentPushFail(resp) ? QStringLiteral("dead") : QStringLiteral("net");
+                                       it.reason = pushErrorSummary(resp, err);
+                                       recordPushFail(ts_m_groupFails, appidStr, false, it);
+                                   }
                                });
             ts_m_groupStatus[i]=QString();
 

@@ -104,6 +104,16 @@
       </widget>
      </item>
      <item>
+      <widget class="QPushButton" name="scsbshy">
+       <property name="text">
+        <string>删除失败好友</string>
+       </property>
+       <property name="toolTip">
+        <string>按失败名单删除「已注销 / 无好友关系」的好友（临时网络失败不删）</string>
+       </property>
+      </widget>
+     </item>
+     <item>
       <widget class="QPushButton" name="sctswj_2">
        <property name="text">
         <string>生成推送文件</string>

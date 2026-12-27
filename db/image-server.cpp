@@ -394,10 +394,11 @@ static const char *httpStatusText(int code)
 // 原来无条件 disconnectFromHost()，导致每条请求都新建 TCP 连接，
 // 压测时临时端口被 TIME_WAIT 吃光，客户端报 12029。
 static void sendResponse(QTcpSocket *socket, int statusCode, const QByteArray &contentType,
-                         const QByteArray &body, bool keepAlive = true)
+                         const QByteArray &body, bool keepAlive = true,
+                         const QByteArray &extraHeaders = QByteArray())
 {
     QByteArray response;
-    response.reserve(body.size() + 256);
+    response.reserve(body.size() + 256 + extraHeaders.size());
 
     response += "HTTP/1.1 " + QByteArray::number(statusCode) + " "
                 + httpStatusText(statusCode) + "\r\n";
@@ -407,6 +408,7 @@ static void sendResponse(QTcpSocket *socket, int statusCode, const QByteArray &c
     response += "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
     response += "Access-Control-Allow-Origin: *\r\n";
     response += keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n";
+    response += extraHeaders;   // 调用方自带 "\r\n" 结尾（如 Set-Cookie）
     response += "\r\n";
     response += body;
 
@@ -426,7 +428,27 @@ static void sendErrorResponse(QTcpSocket *socket, int code, const QString &messa
 
 
 
-static void webui(QTcpSocket *socket, const QByteArray &pathQuery)
+// 从请求头里取 Cookie: webui_token=xxx（webui 静态页首访带 ?token= 时种下，之后资源/刷新靠它）
+static QString webuiCookieToken(const QByteArray &headerPart)
+{
+    const QString headers = QString::fromLatin1(headerPart);
+    QRegularExpression re(QStringLiteral("(?:^|\\r?\\n)\\s*Cookie\\s*:\\s*([^\\r\\n]*)"),
+                          QRegularExpression::CaseInsensitiveOption);
+    QRegularExpressionMatch m = re.match(headers);
+    if (!m.hasMatch())
+        return QString();
+    const QStringList pairs = m.captured(1).split(';');
+    for (const QString &p : pairs) {
+        const int eq = p.indexOf('=');
+        if (eq <= 0)
+            continue;
+        if (p.left(eq).trimmed() == QLatin1String("webui_token"))
+            return QUrl::fromPercentEncoding(p.mid(eq + 1).trimmed().toUtf8());
+    }
+    return QString();
+}
+
+static void webui(QTcpSocket *socket, const QByteArray &pathQuery, const QByteArray &headerPart)
 {
     // 1. 分离路径和查询参数
     QString path = QString::fromUtf8(pathQuery);
@@ -435,7 +457,35 @@ static void webui(QTcpSocket *socket, const QByteArray &pathQuery)
     QString queryPart = (qmPos != -1) ? path.mid(qmPos + 1) : QString();
 
     QUrlQuery urlQuery(queryPart);
-    QString token = urlQuery.queryItemValue("token");
+    const QString queryToken = urlQuery.queryItemValue("token");
+
+    // 静态页也要 token：否则任何爬虫/扫描器直接 GET /webui/ 就能拿到页面（之前只挡了 WS）。
+    // 放行规则与 WS 一致：本机（127.0.0.1 / ::1）免 token；远程必须 ?token= 或 Cookie webui_token。
+    const QHostAddress peerAddr = socket->peerAddress();
+    bool isLocal = peerAddr.isLoopback();
+    if (!isLocal && peerAddr.protocol() == QAbstractSocket::IPv6Protocol)
+        isLocal = (peerAddr.toIPv4Address() >> 24) == 0x7f;   // IPv4-mapped ::ffff:127.x
+
+    QString token = queryToken;
+    const bool fromQuery = !token.isEmpty();
+    if (token.isEmpty())
+        token = webuiCookieToken(headerPart);
+
+    if (!isLocal && (ws_token.isEmpty() || token != ws_token)) {
+        sendErrorResponse(socket, 403, "Forbidden");
+        return;
+    }
+
+    // 首次用 ?token= 进来的远程访问：种 HttpOnly Cookie，后续 index.html 里的
+    // style.css / app.js 等相对资源请求自动带上，前端不用改。
+    QByteArray extraHeaders;
+    if (!isLocal && fromQuery) {
+        extraHeaders = "Set-Cookie: webui_token=" + token.toUtf8()
+                       + "; Path=/webui; Max-Age=2592000; HttpOnly; SameSite=Strict";
+        if (g_ssl)
+            extraHeaders += "; Secure";
+        extraHeaders += "\r\n";
+    }
 
     QString relativePath;
     if (pathOnly.startsWith("/webui/")) {
@@ -497,7 +547,7 @@ static void webui(QTcpSocket *socket, const QByteArray &pathQuery)
         content.replace("占位符token", token);
         data = content.toUtf8();
     }
-    sendResponse(socket, 200, mimeType.toUtf8(), data);
+    sendResponse(socket, 200, mimeType.toUtf8(), data, true, extraHeaders);
 }
 bool isImagePath(const QString &filePath)
 {
@@ -881,7 +931,7 @@ static void handleRequest(QTcpSocket *socket)
 
         if (method == "GET") {
             if (path.startsWith("/web"))
-                webui(socket, path);
+                webui(socket, path, headerPart);
             else
                 handleGet(socket, path);
 

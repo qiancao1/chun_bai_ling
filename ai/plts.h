@@ -28,6 +28,9 @@ private slots:
     // 导入好友（CSV/TXT 的 union_openid 列 → 当前账号好友库）
     void on_drhy_clicked();
 
+    // 删除失败好友：按失败名单把「已注销 / 无好友关系」的成员从好友库删掉
+    void on_scsbshy_clicked();
+
 
 
 private:
