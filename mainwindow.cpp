@@ -88,13 +88,14 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.5.296"
-#define APP_BUILD_NUMBER 296
+#define APP_VERSION_STR "v1.7.6.302"
+#define APP_BUILD_NUMBER 302
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.5.297  (2026-12-25)
+## v1.7.6.302  (2026-12-27)
 - 修复 32位注册式 崩溃后重启没同步函数地址问题
+- 修复 自动撤回 只成功一会问题
 - 优化 批量推送
 - 优化 聊天室 ui内容 显示艾特名 文件 视频卡片
 - 优化 webui 会被搜索引擎扫的问题

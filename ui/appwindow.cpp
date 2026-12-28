@@ -315,7 +315,8 @@ def get_plugin_info(uuid):
         "name": "我的机器人",
         "version": "1.0.0",
         "version2": 1, #用于判断是否需要更新的 整数版本号
-        "sdk": 2, # SDK 版本 固定 2：框架据此才允许在界面上给这条指令改名；删掉就按旧版对待
+        "sdk": 2, # SDK 版本 固定 2 必须存在
+        "icon":"⚫", #可链接 本地图片路径 特殊表情 文本
         "author": "me",
         "id":"test_1", #由于上传插件市场的id 建议使用作者+时间戳
         "description": "支持多种匹配",
@@ -5695,8 +5696,9 @@ void AppWindow::内置函数()
     内置函数("delete_file", "删除文件", {"文件路径"});
     内置函数("append_file", "文件末尾追加（不存在就创建）", {"文件路径","追加文本"});
 
-    内置函数("LoadPlugin", "加载/重载当前插件，返回自检报告：实际注册的指令、被跳过的规则、认领的定时任务；异常会带 traceback", {"无参数"});
-    内置函数("uninstall_Plugin", "卸载当前插件", {"无参数"});
+    内置函数("LoadPlugin", "加载/重载插件（默认当前插件），返回自检报告：实际注册的指令、被跳过的规则、认领的定时任务；异常会带 traceback",
+             {"目标插件 空=当前插件；填插件名 / 关键字 / id（也可填插件目录）"});
+    内置函数("uninstall_Plugin", "卸载插件（默认当前插件）", {"目标插件 空=当前插件；填插件名 / 关键字 / id"});
     内置函数("testplugin", "用模拟消息真跑插件，并把它要发的消息拦下来一起返回。p1 多行=连续多条（同一用户/群）；某轮换发送者写「u:openid 正文」；测别的插件填 p7",
              {"指令 一行一句=一轮，多轮多行", "发送者 openid 空=默认", "群 openid 空=默认",
               "权限 1超管/2机器人管理/3群主/4群管理/5代管/6群成员 空=1", "昵称 空=可省",
@@ -11124,6 +11126,46 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
 
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
         int index = pluginPage->findPluginIndex(path);
+
+        // p1 = 要重载哪个插件（可空 = 当前工作台打开的插件）。
+        // 按 插件名 / id / 目录名 找（精确优先，其次忽略大小写包含），找不到再试路径 / uuid / 插件目录。
+        const QString targetName = obj["p1"].toString().trimmed();
+        if (!targetName.isEmpty()) {
+            int exact = -1, fuzzy = -1;
+            const QString want = targetName.toLower();
+            for (int i = 0; i < m_pluginList.size(); ++i) {
+                const PluginInfo &p = m_pluginList[i];
+                const QStringList names{p.name, p.id, QFileInfo(p.path).fileName()};
+                for (const QString &nm : names) {
+                    if (nm.isEmpty()) continue;
+                    if (nm.compare(want, Qt::CaseInsensitive) == 0) { exact = i; break; }
+                    if (fuzzy < 0 && nm.toLower().contains(want)) fuzzy = i;
+                }
+                if (exact >= 0) break;
+            }
+            index = exact >= 0 ? exact : fuzzy;
+            if (index < 0) {
+                const QString normPath = subTextReplace(
+                    QDir(m_dir).absoluteFilePath(targetName), QCoreApplication::applicationDirPath()+"/","");
+                index = pluginPage->findPluginIndex(targetName);
+                if (index < 0) index = pluginPage->findPluginIndex(normPath);
+                if (index < 0) {
+                    // 还没载入过的插件目录：换 path 走下面的 LoadPlugin(path...) 新载入
+                    const QString absDir = QDir::isAbsolutePath(targetName)
+                                               ? targetName
+                                               : QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(targetName);
+                    if (QDir(absDir).exists()) {
+                        path = subTextReplace(QDir::cleanPath(absDir), QCoreApplication::applicationDirPath()+"/","");
+                    } else {
+                        QStringList names;
+                        for (const PluginInfo &p : std::as_const(m_pluginList))
+                            if (!p.name.isEmpty()) names << p.name;
+                        return QStringLiteral("找不到插件「%1」（p1 填插件列表里的名字/关键字/目录）。已载入的插件：%2")
+                                   .arg(targetName, names.mid(0, 40).join(QStringLiteral("、")));
+                    }
+                }
+            }
+        }
         if(index!=-1)
         {
             AppendEventLog("[重载插件]"+m_pluginList[index].name);
@@ -11178,17 +11220,52 @@ QString AppWindow::tools_fun(const QString &tool_name, const QString &args, cons
     else if(tool_name == "uninstall_Plugin"){
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
         int index = pluginPage->findPluginIndex(path);
+
+        // p1 = 要卸载哪个插件（可空 = 当前工作台打开的插件）。
+        // 按 插件名 / id / 目录名 找（精确优先，其次忽略大小写包含），找不到再试路径 / uuid。
+        const QString targetName = obj["p1"].toString().trimmed();
+        if (!targetName.isEmpty()) {
+            int exact = -1, fuzzy = -1;
+            const QString want = targetName.toLower();
+            for (int i = 0; i < m_pluginList.size(); ++i) {
+                const PluginInfo &p = m_pluginList[i];
+                const QStringList names{p.name, p.id, QFileInfo(p.path).fileName()};
+                for (const QString &nm : names) {
+                    if (nm.isEmpty()) continue;
+                    if (nm.compare(want, Qt::CaseInsensitive) == 0) { exact = i; break; }
+                    if (fuzzy < 0 && nm.toLower().contains(want)) fuzzy = i;
+                }
+                if (exact >= 0) break;
+            }
+            index = exact >= 0 ? exact : fuzzy;
+            if (index < 0) {
+                const QString normPath = subTextReplace(
+                    QDir(m_dir).absoluteFilePath(targetName), QCoreApplication::applicationDirPath()+"/","");
+                index = pluginPage->findPluginIndex(targetName);
+                if (index < 0) index = pluginPage->findPluginIndex(normPath);
+            }
+            if (index < 0) {
+                QStringList names;
+                for (const PluginInfo &p : std::as_const(m_pluginList))
+                    if (!p.name.isEmpty()) names << p.name;
+                return QStringLiteral("找不到插件「%1」（p1 填插件列表里的名字/关键字）。已载入的插件：%2")
+                           .arg(targetName, names.mid(0, 40).join(QStringLiteral("、")));
+            }
+        }
         if(index!=-1)
         {
+            const QString uname = m_pluginList[index].name;
             QMetaObject::invokeMethod(qApp, [=]() {
                 pluginPage->uninstall_Plugin2(index);
                 pluginPage->savePlugins();
             }, Qt::QueuedConnection);
 
-            return "卸载成功 注意 热重载有很多问题 你可能需要让用户重启 才能让代码完整";
+            return QStringLiteral("卸载成功（%1） 注意 热重载有很多问题 你可能需要让用户重启 才能让代码完整").arg(uname);
         }
 
-        return "当前插件未载入 不能卸载";
+        return targetName.isEmpty()
+                   ? QStringLiteral("当前插件未载入 不能卸载")
+                   : QStringLiteral("当前插件未载入 不能卸载（p1 填插件列表里的名字/关键字）");
     }
     else if(tool_name == "testplugin"){
         QString path = subTextReplace(m_dir, QCoreApplication::applicationDirPath()+"/","");
@@ -15046,7 +15123,7 @@ void AppWindow::finishStreamSession(StreamSession *s, bool success, bool qqEndNo
     updateTokenStatus();      // 正常结束、中断、出错都刷一遍，数字不会停在上一轮
     m_stream.reset();
     updateSendBtn();          // 按钮回到「发送」（中断后也不会卡在「中断」）
-    if (notifyQq) qqSendText(QStringLiteral("🏁 本轮已结束"));
+    if (notifyQq) qqSendText("🏁 本轮已结束\n>"+m_statusLabel->text());
 
     // 每轮结束给插件目录留一版（内容没变自动跳过）。
     // 用 singleShot 挪到这一拍之后再扫目录：此刻可能还在回调里，别把收尾拖慢。

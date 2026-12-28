@@ -1175,6 +1175,12 @@ static QString fileCardSizeText(qint64 bytes)
     return QStringLiteral("%1GB").arg(bytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1);
 }
 
+// 卡片高度：普通文件/视频/语音 56；带转文字（text=）的语音多一行，画得高一点
+static int fileCardHeight(const BubbleFileCard &card)
+{
+    return card.text.isEmpty() ? 56 : 76;
+}
+
 // QQ 文件类标签 [file/video/audio,name=…,type=…,size=…,url=…]（字段顺序不固定）
 // → 提取成卡片数据，并从「显示文本」里删掉标签本体。只在 prepareMessageData 里用：
 // 模型里的原始消息不动，所以右键复制 / 双击等仍然拿到原始内容。
@@ -1190,6 +1196,8 @@ static QString stripFileCardTags(const QString &content, QList<BubbleFileCard> &
     static const QRegularExpression sizeRe(QStringLiteral("(?:^|,)\\s*size=(\\d+)"));
     static const QRegularExpression pathRe(QStringLiteral("(?:^|,)\\s*path=([^,]*)"));
     static const QRegularExpression urlRe(QStringLiteral("(?:^|,)\\s*url=([^,]*)"));
+    // text= 是语音转文字内容，里面可能带逗号 → 就近匹配到下一个已知字段（name/type/size/url/path/…）或标签末尾
+    static const QRegularExpression textRe(QStringLiteral("(?:^|,)\\s*text=([\\s\\S]*?)(?=,(?:name|type|size|url|path|height|width|appid)=|$)"));
     QString out;
     int last = 0;
     auto it = tagRe.globalMatch(content);
@@ -1224,6 +1232,9 @@ static QString stripFileCardTags(const QString &content, QList<BubbleFileCard> &
             sizeBytes = QFileInfo(localPath).size();
         if (sizeOk || sizeBytes > 0)
             card.sizeText = fileCardSizeText(sizeBytes);
+
+        const auto tm = textRe.match(body);
+        if (tm.hasMatch()) card.text = tm.captured(1).trimmed();
         filesOut.append(card);
     }
     if (last == 0) return content;
@@ -1407,18 +1418,21 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     }
     data.imagesHeight = imagesH;
 
-    // 5b. 文件卡片排版：每张固定高 56、间距 6；末尾 +8 与时间戳留空（和图片区一致）
-    const int fileCardH = 56, fileCardGap = 6;
+    // 5b. 文件卡片排版：普通卡高 56、带转文字的语音卡高 76，间距 6；末尾 +8 与时间戳留空（和图片区一致）
+    const int fileCardGap = 6;
     int filesW = 0;
     if (!data.files.isEmpty()) {
-        int maxNameW = 0;
-        for (const BubbleFileCard &f : std::as_const(data.files))
+        int maxNameW = 0, filesH = 0;
+        for (const BubbleFileCard &f : std::as_const(data.files)) {
             maxNameW = qMax(maxNameW, m_textFm->horizontalAdvance(f.name));
+            if (!f.text.isEmpty())
+                maxNameW = qMax(maxNameW, m_quoteFm->horizontalAdvance(f.text));
+            filesH += fileCardHeight(f);
+        }
         // 左侧 12 + 方框 34 + 间距 12 + 右侧 12 = 70；宽度自适应，限制在 [220, 360]
         filesW = qBound(220, maxNameW + 70, 360);
         data.filesWidth = filesW;
-        data.filesHeight = data.files.size() * fileCardH
-                         + (data.files.size() - 1) * fileCardGap + 8;
+        data.filesHeight = filesH + (data.files.size() - 1) * fileCardGap + 8;
     }
 
     // 6. 计算高度 —— sizeHint 与 paint 共用这一份，保证两者永远一致
@@ -1731,9 +1745,10 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
 
     // 绘制文件卡片（[file,…] 消息）：方形线框 + 问号当图标，右侧文件名 + 大小
     if (!cached->files.isEmpty()) {
-        const int cardH = 56, cardGap = 6, iconSize = 34;
+        const int cardGap = 6, iconSize = 34;
         for (int i = 0; i < cached->files.size(); ++i) {
             const BubbleFileCard &f = cached->files.at(i);
+            const int cardH = fileCardHeight(f);
             const QRect cardRect(0, yOffset, cached->filesWidth, cardH);
             painter->setRenderHint(QPainter::Antialiasing, true);
             painter->setPen(QPen(isSelf ? QColor(185, 214, 166) : QColor(214, 204, 191), 1));
@@ -1754,16 +1769,23 @@ void BubbleDelegate::paint(QPainter *painter, const QStyleOptionViewItem &option
             painter->setPen(QColor(128, 122, 114));
             painter->drawText(iconRect, Qt::AlignCenter, QStringLiteral("?"));
 
-            // 文件名（过长中间省略）+ 大小
+            // 文件名（过长中间省略）+ 语音转文字（有才画）+ 大小
             const int textX = iconRect.right() + 12;
             const int textW = qMax(40, cardRect.right() - 12 - textX);
             const QString shownName = m_textFm->elidedText(f.name, Qt::ElideMiddle, textW);
+            const bool hasText = !f.text.isEmpty();
             painter->setFont(m_textFont);
             painter->setPen(QColor(50, 46, 42));
-            painter->drawText(QPoint(textX, cardRect.top() + 24), shownName);
+            painter->drawText(QPoint(textX, cardRect.top() + (hasText ? 22 : 24)), shownName);
+            if (hasText) {
+                painter->setFont(m_quoteFont);
+                painter->setPen(QColor(70, 66, 60));
+                painter->drawText(QPoint(textX, cardRect.top() + 43),
+                                  m_quoteFm->elidedText(f.text, Qt::ElideRight, textW));
+            }
             painter->setFont(m_nameFont);
             painter->setPen(QColor(140, 132, 122));
-            painter->drawText(QPoint(textX, cardRect.top() + 44), f.sizeText);
+            painter->drawText(QPoint(textX, cardRect.top() + (hasText ? 63 : 44)), f.sizeText);
             painter->setRenderHint(QPainter::Antialiasing, false);
 
             yOffset += cardH + (i + 1 < cached->files.size() ? cardGap : 0);

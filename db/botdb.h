@@ -166,6 +166,10 @@ public:
     bool updateUserBySeqId(uint32_t seq_id, std::function<void(UserRecord&)> updater);
     bool addGroup(const QString &groupIdHex, uint32_t createTimeMinutes, uint32_t inviterSeqId, uint32_t bitmap, const QString &name);
     bool addGroup(const QString &groupIdHex,const GroupRecord2 &record);
+    // 原子读-改-写群记录：updater 在写事务 + m_mutex 内作用于**库里最新记录**，
+    // 避免「先 getGroupInfo 拿旧快照、改完再 addGroup 整份写回」把并发改过的 bitmap（如自动撤回）冲掉。
+    // 群在库里不存在时以全 0 GroupRecord2 传给 updater 并新建记录；写库失败返回 false。
+    bool updateGroup(const QString &groupIdHex, const std::function<void(GroupRecord2 &)> &updater);
     bool getUsersByPage(bool onlyNameEmpty, int offset, int limit,
                         QList<UserRecord>& outUsers, int& totalCount);
     bool getGroupInfo(const QString &groupIdHex, GroupRecord2 &outRecord);
@@ -259,8 +263,11 @@ private:
     bool ensureSparseFile();                     // Windows 下设置稀疏文件
 
     // 泛型写入重试器：执行一个 lambda（接受 MDB_txn*，返回 int），若返回 MDB_MAP_FULL 则自动扩容重试
+    // onCommitted：commit 成功后、**m_mutex 尚未释放时**回调（用来更新内存缓存），
+    // 杜绝「A 先提交、B 后提交先刷缓存、A 最后刷缓存把旧快照盖回去」的乱序覆盖。
+    // 回调里只允许拿 m_cacheMutex（锁序 m_mutex → m_cacheMutex，与 close() 一致），不得再写库。
     template<typename Func>
-    bool retryWrite(Func writeFunc, int maxRetries = 3);
+    bool retryWrite(Func writeFunc, int maxRetries = 3, std::function<void()> onCommitted = nullptr);
 
     QString m_path;
     size_t m_initialMapSize;    // 用户指定的初始大小（字节）

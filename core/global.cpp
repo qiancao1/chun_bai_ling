@@ -2471,30 +2471,18 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
         if (ev.type != 0 && ev.type != 1) {
             return "除群和频道外，其他类型无需手动操作";
         }
-        bool isEnabled = (ev.bitmap & BIT_Ainiren) == 0;  // 当前拟人状态
-        if (ev.msg == "开启拟人") {
-            if (isEnabled) {
-                return "本群已开启拟人，无需重复开启";
-            }
-            auto *db = g_botdb[ev.appid];
-            ev.bitmap &= ~BIT_Ainiren;  // 清除位
-            GroupRecord2 gr;
-            db->getGroupInfo(ev.groupId, gr);
-            gr.bitmap = ev.bitmap;
-            db->addGroup(ev.groupId, gr);
-            return "拟人已开启";
-        } else { // 关闭拟人
-            if (!isEnabled) {
-                return "本群未开启拟人，无需关闭";
-            }
-             ev.bitmap |= BIT_Ainiren;   // 置位
-            GroupRecord2 gr;
-            auto *db = g_botdb[ev.appid];
-            db->getGroupInfo(ev.groupId, gr);
-            gr.bitmap = ev.bitmap;
-            db->addGroup(ev.groupId, gr);
-            return "拟人已关闭";
-        }
+        const bool turnOn = (ev.msg == "开启拟人");
+        auto *db = g_botdb.value(ev.appid, nullptr);
+        if (!db) return "操作失败：本地没有该机器人的数据库";
+        bool isEnabled = false;
+        if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gr) {
+                // BIT_Ainiren：0=开 1=关
+                isEnabled = (gr.bitmap & BIT_Ainiren) == 0;
+                if (turnOn) gr.bitmap &= ~BIT_Ainiren;
+                else        gr.bitmap |= BIT_Ainiren;
+            })) return "操作失败：群数据库写入失败，请稍后重试";
+        if (turnOn) return isEnabled ? "本群已开启拟人，无需重复开启" : "拟人已开启";
+        return !isEnabled ? "本群未开启拟人，无需关闭" : "拟人已关闭";
     }
 
     if(ev.msg=="addbot2")
@@ -3605,136 +3593,126 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 auto git = g_botdb.find(info->appid_int);
                 if (git == g_botdb.end() || !git.value()) return "开启失败：本地没有该机器人的群数据库";
                 auto *db = git.value();
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
 
-                const int curCustom = recallCustomPercent(gid.bitmap);
-                const int curLv = recallLevelFromBitmap(gid.bitmap);
-                const int curPct = curCustom > 0 ? curCustom
-                                                 : (curLv > 0 ? recallLevelPercent(curLv) : 0);
-                if (curPct == pct)
+                // updateGroup 在写事务内基于库里最新 bitmap 改，避免并发开关互相整份覆盖；
+                // 且必须检查返回值：旧代码不检查 addGroup 结果，写库失败也回「成功」。
+                bool alreadySame = false;
+                const bool okWrite = db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                    const int curCustom = recallCustomPercent(gid.bitmap);
+                    const int curLv = recallLevelFromBitmap(gid.bitmap);
+                    const int curPct = curCustom > 0 ? curCustom
+                                                     : (curLv > 0 ? recallLevelPercent(curLv) : 0);
+                    if (curPct == pct) { alreadySame = true; return; }
+                    gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
+                    if (pct >= 100) {
+                        gid.bitmap |= BIT_AUTO_RECALL;             // 全部：仍走老挡位 1（账号设了概率时按账号概率）
+                        gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
+                    } else {
+                        gid.bitmap = recallSetCustomPercent(gid.bitmap, pct);   // 本群自定义百分比
+                    }
+                });
+                if (!okWrite) return "开启失败：群数据库写入失败（配置未保存，请稍后重试）";
+                if (alreadySame)
                     return QString("本群已经开启 自动撤回（%1%）").arg(pct);
-
-                gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
-                if (pct >= 100) {
-                    gid.bitmap |= BIT_AUTO_RECALL;             // 全部：仍走老挡位 1（账号设了概率时按账号概率）
-                    gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
-                } else {
-                    gid.bitmap = recallSetCustomPercent(gid.bitmap, pct);   // 本群自定义百分比
-                }
-                db->addGroup(ev.groupId, gid);
                 return QString("开启自动撤回成功（%1%） 撤回秒数在电脑端 机器人管理 页的「自动撤回(秒)」设置")
                         .arg(pct);
             }
             if (ev.msg == "关自动撤回") {
-                if (recallCustomPercent(ev.bitmap) <= 0 && recallLevelFromBitmap(ev.bitmap) == 0)
-                    return "本群已经关闭 自动撤回";
                 auto git = g_botdb.find(info->appid_int);
                 if (git == g_botdb.end() || !git.value()) return "关闭失败：本地没有该机器人的群数据库";
                 auto *db = git.value();
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
-                gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
-                db->addGroup(ev.groupId, gid);
+                bool wasOff = false;
+                const bool okWrite = db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                    if (recallCustomPercent(gid.bitmap) <= 0 && recallLevelFromBitmap(gid.bitmap) == 0) {
+                        wasOff = true;
+                        return;
+                    }
+                    gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
+                    gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
+                });
+                if (!okWrite) return "关闭失败：群数据库写入失败，请稍后重试";
+                if (wasOff) return "本群已经关闭 自动撤回";
                 return "关闭自动撤回成功";
             }
-            if (ev.msg == "设置刷屏检测") {
+            // 以下群开关统一走 db->updateGroup 原子读-改-写：判重、改位都在写事务里基于最新 bitmap 做，
+            // 避免并发执行「开自动撤回」和别的开关时互相拿旧快照整份覆盖。
+            if (ev.msg == "设置刷屏检测" || ev.msg == "取消刷屏检测") {
                 if(!ev.bot_admin) return wuqx;
-                if (ev.bitmap & BIT_SHUA_P)  return "当前已经开启 刷屏检测";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_SHUA_P;
-                db->addGroup(ev.groupId, gid);
-                return "设置刷屏检测成功";
+                const bool turnOn = (ev.msg == "设置刷屏检测");
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        already = turnOn ? bool(gid.bitmap & BIT_SHUA_P) : !bool(gid.bitmap & BIT_SHUA_P);
+                        if (already) return;
+                        if (turnOn) gid.bitmap |= BIT_SHUA_P; else gid.bitmap &= ~BIT_SHUA_P;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (already) return turnOn ? "当前已经开启 刷屏检测" : "当前已经关闭 刷屏检测";
+                return turnOn ? "设置刷屏检测成功" : "关闭刷屏检测成功";
             }
-            if (ev.msg == "取消刷屏检测") {
-
-                if (!(ev.bitmap & BIT_SHUA_P))  return "当前已经关闭 刷屏检测";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_SHUA_P;
-                db->addGroup(ev.groupId, gid);
-                return "关闭刷屏检测成功";
+            if (ev.msg == "开申请加群提示" || ev.msg == "关申请加群提示") {
+                const bool turnOn = (ev.msg == "开申请加群提示");
+                if (turnOn && !ev.bot_admin) return wuqx;
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        already = turnOn ? bool(gid.bitmap & BIT_AUTO_JOJN_KG) : !bool(gid.bitmap & BIT_AUTO_JOJN_KG);
+                        if (already) return;
+                        if (turnOn) gid.bitmap |= BIT_AUTO_JOJN_KG; else gid.bitmap &= ~BIT_AUTO_JOJN_KG;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (already) return turnOn ? "当前已经开启 申请加群提示" : "当前已经关闭 申请加群提示";
+                return turnOn ? "设置申请加群提示成功" : "关闭申请加群提示成功";
             }
-            if (ev.msg == "开申请加群提示") {
-                if(!ev.bot_admin) return wuqx;
-                if (ev.bitmap & BIT_AUTO_JOJN_KG)  return "当前已经开启 申请加群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_AUTO_JOJN_KG;
-                db->addGroup(ev.groupId, gid);
-                return "设置申请加群提示成功";
+            if (ev.msg == "开违禁词检测" || ev.msg == "关违禁词检测") {
+                const bool turnOn = (ev.msg == "开违禁词检测");
+                if (turnOn && !ev.bot_admin) return wuqx;
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        already = turnOn ? bool(gid.bitmap & BIT_PUNISH) : !bool(gid.bitmap & BIT_PUNISH);
+                        if (already) return;
+                        if (turnOn) gid.bitmap |= BIT_PUNISH; else gid.bitmap &= ~BIT_PUNISH;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (already) return turnOn ? "当前已经开启 违禁词检测" : "当前已经关闭 违禁词检测";
+                return turnOn ? "设置违禁词检测成功" : "关闭违禁词检测成功";
             }
-            if (ev.msg == "关申请加群提示") {
-                if (!(ev.bitmap & BIT_AUTO_JOJN_KG))  return "当前已经关闭 申请加群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_AUTO_JOJN_KG;
-                db->addGroup(ev.groupId, gid);
-                return "关闭申请加群提示成功";
+            if (ev.msg == "开自动同意加群" || ev.msg == "关自动同意加群") {
+                const bool turnOn = (ev.msg == "开自动同意加群");
+                if (turnOn && !ev.bot_admin) return wuqx;
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                int autorefLen = 0;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        already = turnOn ? bool(gid.bitmap & BIT_AUTO_JOJN) : !bool(gid.bitmap & BIT_AUTO_JOJN);
+                        if (!turnOn || !already) {
+                            if (turnOn) gid.bitmap |= BIT_AUTO_JOJN; else gid.bitmap &= ~BIT_AUTO_JOJN;
+                        }
+                        autorefLen = gid.autoref.size();
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (turnOn) {
+                    if (already) return "当前已经开启 自动同意加群";
+                    return "设置自动同意加群成功 请使用 [设置自动同意加群答案]() <关键词> 来设置自动同意关键词\n"
+                    "如果没设置就全部同意..当前设置的关键词长度(由于并不能查看关键词 请重新设置覆盖).." + QString::number(autorefLen);
+                }
+                return already ? "当前已经关闭 自动同意加群" : "关闭自动同意加群成功";
             }
-            if (ev.msg == "开违禁词检测") {
-                if(!ev.bot_admin) return wuqx;
-                if (ev.bitmap & BIT_PUNISH)  return "当前已经开启 申请加群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_PUNISH;
-                db->addGroup(ev.groupId, gid);
-                return "设置违禁词检测成功";
-            }
-            if (ev.msg == "关违禁词检测") {
-                if (!(ev.bitmap & BIT_PUNISH))  return "当前已经关闭 申请加群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_PUNISH;
-                db->addGroup(ev.groupId, gid);
-                return "关闭违禁词检测成功";
-            }
-            if (ev.msg == "开自动同意加群") {
-                if(!ev.bot_admin) return wuqx;
-                if (ev.bitmap & BIT_AUTO_JOJN)  return "当前已经开启 自动同意加群";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_AUTO_JOJN;
-                db->addGroup(ev.groupId, gid);
-                return "设置自动同意加群成功 请使用 [设置自动同意加群答案]() <关键词> 来设置自动同意关键词\n"
-                "如果没设置就全部同意..当前设置的关键词长度(由于并不能查看关键词 请重新设置覆盖).."+QString::number(gid.autoref.size());
-            }
-            if (ev.msg == "关自动同意加群") {
-                if (!(ev.bitmap & BIT_AUTO_JOJN))  return "当前已经关闭 自动同意加群";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_AUTO_JOJN;
-                db->addGroup(ev.groupId, gid);
-                return "关闭自动同意加群成功";
-            }
-            if (ev.msg == "开入群验证") {
-                if(!ev.bot_admin) return wuqx;
-                if (ev.bitmap & BIT_RUQUN_YZ)  return "当前已经开启 入群验证";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_RUQUN_YZ;
-                db->addGroup(ev.groupId, gid);
-                return "开入群验证成功，开启后 有人入群将会限时5分钟验证 直到 单击验证按钮 否则踢出 \n";
-            }
-            if (ev.msg == "关入群验证") {
-                if (!(ev.bitmap & BIT_RUQUN_YZ))  return "当前已经关闭 入群验证";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_RUQUN_YZ;
-                db->addGroup(ev.groupId, gid);
-                return "关入群验证成功成功";
+            if (ev.msg == "开入群验证" || ev.msg == "关入群验证") {
+                const bool turnOn = (ev.msg == "开入群验证");
+                if (turnOn && !ev.bot_admin) return wuqx;
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        already = turnOn ? bool(gid.bitmap & BIT_RUQUN_YZ) : !bool(gid.bitmap & BIT_RUQUN_YZ);
+                        if (already) return;
+                        if (turnOn) gid.bitmap |= BIT_RUQUN_YZ; else gid.bitmap &= ~BIT_RUQUN_YZ;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (already) return turnOn ? "当前已经开启 入群验证" : "当前已经关闭 入群验证";
+                return turnOn ? QString("开入群验证成功，开启后 有人入群将会限时5分钟验证 直到 单击验证按钮 否则踢出 \n")
+                              : QString("关入群验证成功成功");
             }
 
 
@@ -3743,52 +3721,43 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 int cnt = extractParams(ev.msg, "设置自动同意加群答案", 0, text);
                 if (cnt == -1) return "[设置自动同意加群答案] 缺少关键词";
 
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "设置失败：本地没有该机器人的群数据库";
                 QByteArray utf8 = text.toUtf8();
                 if(utf8.size()>=128) return QString("设置的关键词长度不能超128字节 当前%1字节").arg(utf8.size());
-                gid.autoref = text;
-                gid.autoref[utf8.size()] = '\0';              // 手动添加终止符
-                db->addGroup(ev.groupId, gid);
+                // 截断与 '\0' 终止由 toGroupRecord 按 UTF-8 字节数安全处理；
+                // 删掉旧的 gid.autoref[utf8.size()]='\0'（中文时 utf8.size() > QString 长度，越界写）。
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) { gid.autoref = text; }))
+                    return "设置失败：群数据库写入失败，请稍后重试";
                 return "设置自动同意加群答案 完成 这里是不显示答案的 最长128直接 相当于42个中文 使用（,） 英文逗号分割多个关键词 可以不设置关键词 会全部通过 然后 没处理可能是 接口跳用超频率";
             }
-            if (ev.msg == "设置入群提示") {
-                //if(!ev.bot_admin) return wuqx;
-                if (!(ev.bitmap & BIT_ruqun))  return "当前已经设置 入群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_ruqun;
-                db->addGroup(ev.groupId, gid);
-                return "设置入群提示成功";
-            } else if (ev.msg == "取消入群提示") {
-                if (ev.bitmap & BIT_ruqun)  return "当前没有设置 入群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_ruqun;
-                db->addGroup(ev.groupId, gid);
-                return "取消入群提示成功 如需打开 请发送 [设置入群提示]()";
+            if (ev.msg == "设置入群提示" || ev.msg == "取消入群提示") {
+                const bool turnOn = (ev.msg == "设置入群提示");
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        // BIT_ruqun 0=开 1=关
+                        already = turnOn ? !(gid.bitmap & BIT_ruqun) : bool(gid.bitmap & BIT_ruqun);
+                        if (already) return;
+                        if (turnOn) gid.bitmap &= ~BIT_ruqun; else gid.bitmap |= BIT_ruqun;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (turnOn) return already ? "当前已经设置 入群提示" : "设置入群提示成功";
+                return already ? "当前没有设置 入群提示" : "取消入群提示成功 如需打开 请发送 [设置入群提示]()";
             }
-
-            if (ev.msg == "设置退群提示") {
-                //if(!ev.bot_admin) return wuqx;
-                if (!(ev.bitmap & BIT_tuiqun))  return "当前已经设置 退群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap &= ~BIT_tuiqun;
-                db->addGroup(ev.groupId, gid);
-                return "设置退群提示成功";
-            } else if (ev.msg == "取消退群提示") {
-                if (ev.bitmap & BIT_tuiqun)  return "当前没有设置 退群提示";
-                auto *db = g_botdb[info->appid_int];
-                GroupRecord2 gid;
-                db->getGroupInfo(ev.groupId, gid);
-                gid.bitmap |= BIT_tuiqun;
-                db->addGroup(ev.groupId, gid);
-                return "取消退群提示成功 如需打开 请发送 [设置退群提示]()";
+            if (ev.msg == "设置退群提示" || ev.msg == "取消退群提示") {
+                const bool turnOn = (ev.msg == "设置退群提示");
+                auto *db = g_botdb.value(info->appid_int, nullptr);
+                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                bool already = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
+                        // BIT_tuiqun 0=开 1=关
+                        already = turnOn ? !(gid.bitmap & BIT_tuiqun) : bool(gid.bitmap & BIT_tuiqun);
+                        if (already) return;
+                        if (turnOn) gid.bitmap &= ~BIT_tuiqun; else gid.bitmap |= BIT_tuiqun;
+                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                if (turnOn) return already ? "当前已经设置 退群提示" : "设置退群提示成功";
+                return already ? "当前没有设置 退群提示" : "取消退群提示成功 如需打开 请发送 [设置退群提示]()";
             }
             // 其他管理命令不处理，继续往下
         }else{
@@ -3823,12 +3792,14 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             // ⚠ 读不到群记录时**不能**写回：gid 是默认构造的全 0，addGroup 会把整条群记录
             //   （bitmap / qid / autoref / xychy_time…）覆盖成 0，等于把「入群提示」开关悄悄打开。
             if (db->getGroupInfo(ev.groupId, gid)) {
-                qint64 lastSend = gid.xychy_time;
-                if (now - lastSend < info->rq_lq) {
+                bool cdHit = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &g) {
+                        if (now - g.xychy_time < info->rq_lq) { cdHit = true; return; }
+                        g.xychy_time = now;
+                    })) {
                     return QString();
                 }
-                gid.xychy_time = now;
-                db->addGroup(ev.groupId, gid);
+                if (cdHit) return QString();
             }
         }
         if(info->rq_ychf==0)
@@ -3877,12 +3848,14 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             GroupRecord2 gid;
             // 同入群：读不到群记录就别写回，否则会把整条群记录（含 bitmap）覆盖成 0。
             if (db && db->getGroupInfo(ev.groupId, gid)) {
-                qint64 lastSend = gid.tq_CD;
-                if (now - lastSend < info->tq_lq) {
+                bool cdHit = false;
+                if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &g) {
+                        if (now - g.tq_CD < info->tq_lq) { cdHit = true; return; }
+                        g.tq_CD = now;
+                    })) {
                     return QString();
                 }
-                gid.tq_CD = now;
-                db->addGroup(ev.groupId, gid);
+                if (cdHit) return QString();
             }
         }
 

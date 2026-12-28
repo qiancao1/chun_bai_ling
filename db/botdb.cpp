@@ -308,6 +308,9 @@ void BotDB::close()
         if (m_dbi_account_stats) mdb_dbi_close(m_env, m_dbi_account_stats);
         if (m_dbi_points) mdb_dbi_close(m_env, m_dbi_points);
         if (m_dbi_signs) mdb_dbi_close(m_env, m_dbi_signs);
+        // 环境以 MDB_NOMETASYNC 打开：close 前强制把数据页 + 元页同步落盘一次，
+        // 保证每日 05:00 reload / 程序退出关库后重开读到的就是刚才提交的群开关。
+        mdb_env_sync(m_env, 1);
         mdb_env_close(m_env);
         m_env = nullptr;
     }
@@ -472,7 +475,7 @@ bool BotDB::increaseMapSize()
 // 泛型写入重试器
 
 template<typename Func>
-bool BotDB::retryWrite(Func writeFunc, int maxRetries)
+bool BotDB::retryWrite(Func writeFunc, int maxRetries, std::function<void()> onCommitted)
 {
     QMutexLocker locker(&m_mutex);
     if (!m_env) return false;
@@ -493,6 +496,9 @@ bool BotDB::retryWrite(Func writeFunc, int maxRetries)
                 rc = mdb_txn_commit(txn);
                 if (rc == MDB_SUCCESS) {
                     needAbort = false;   // 提交成功，不再abort
+                    // 仍在 m_mutex 临界区内刷新缓存：任何并发写库都排在锁外，
+                    // 不可能出现「后提交的先刷缓存、先提交的反而后刷缓存」。
+                    if (onCommitted) onCommitted();
                     return true;
                 }
                 // commit失败，根据LMDB文档事务已自动回滚，不应再调用abort
@@ -809,6 +815,8 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
     QString finalUserNickname,finalUserNickname2;
     UserRecord finalUser{};
     GroupRecord finalGroup{};
+    GroupRecord2 finalCacheGroup{};          // 提交后合并进 m_groupCache 的最终群缓存记录（在 onCommitted 里生成）
+    QList<int> passedVerifySeqs;             // 本次验证通过的 seq_id（出锁后再发解禁请求和通知）
 
     // ======================== 2. 尝试从缓存读取 ========================
     {
@@ -1044,42 +1052,22 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
             QByteArray groupKey = QByteArray::fromHex(ev.groupId.toUtf8());
             if (groupKey.isEmpty()) return -1;
 
-            // 5a-1. 群记录二次确认（★ 群 bitmap 被清 0 的根因就在这里）：
-            //   上面的 groupExists 只表示「群缓存是否命中」，而缓存未命中 ≠ 库里没有这条记录：
-            //     · cleanGroupCache() 每 24h 会删掉所有 jojnyz/jojntime 为空的群缓存（几乎所有群）；
-            //     · close() / 扩容 reopenEnvironment() 会整体清空 m_groupCache；
-            //     · 用户缓存命中（该用户刚发过言）而该群从未进过缓存 → groupCacheHit=false。
-            //   此时 needUpdateGroup 被判为 true，写事务走进下面的 if(!groupExists) 分支，
-            //   用一条 memset 0 的新记录**覆盖**库里已存在的群记录 →
-            //   bitmap / qid(代管列表) / autoref / inviter_seq_id / xychy_time / tq_CD 全丢。
-            //   写事务本身排他，这里是唯一能可靠区分「真不存在」与「只是没缓存」的位置。
-            if (!groupExists) {
-                GroupRecord recheck{};
-                int groupRecheckRc = MDB_NOTFOUND;
-                if (getRecord(txn, m_dbi_groups, groupKey, &recheck, sizeof(recheck), &groupRecheckRc)) {
-                    groupExists = true;
-                    oldGroup = recheck;
-                    // 记录确实存在 → 按已存在重做决策，避免用「新建」逻辑覆盖
-                    if (hc == false) {
-                        const qint64 ONE_MONTH = 30 * 24 * 3600;
-                        qint64 now = time(nullptr);
-                        needUpdateGroup = (recheck.ncgx == 0 || (now - recheck.ncgx > ONE_MONTH));
-                    } else {
-                        needUpdateGroup = false;
-                    }
-                    if (ev.at_you) {
-                        bool currentAdmin = (recheck.bitmap & BIT_ADMIN) != 0;
-                        needUpdateBitmap = (currentAdmin != ev.bot_admin);
-                    }
-                } else if (groupRecheckRc != MDB_NOTFOUND) {
-                    // 读取失败不能当成「不存在」，否则又会覆盖已有群记录
-                    qCritical() << "BotDB: 写事务内读取群记录失败，放弃本次写入"
-                                << mdb_strerror(groupRecheckRc) << "groupId=" << ev.groupId;
-                    return -1;
-                }
+            // 5a-1. 写事务内**重新读一次最新群记录**作为修改底本（不再用事务外的 oldGroup 快照）：
+            //   旧逻辑 GroupRecord currentGroup = oldGroup 会把事务外缓存/只读事务里的旧 bitmap 整份写回，
+            //   只要中间有人执行了「开自动撤回 / 其它群开关」addGroup，位就被旧快照冲掉（重启后更没了）。
+            //   另外 groupExists 原本只表示「群缓存是否命中」，缓存未命中 ≠ 库里没有这条记录，
+            //   这里在写事务（持 m_mutex 排他）里读 LMDB，才能可靠区分「真不存在」与「只是没缓存」。
+            GroupRecord freshGroup{};
+            int groupFreshRc = MDB_NOTFOUND;
+            groupExists = getRecord(txn, m_dbi_groups, groupKey, &freshGroup, sizeof(freshGroup), &groupFreshRc);
+            if (!groupExists && groupFreshRc != MDB_NOTFOUND) {
+                // 读取失败不能当成「不存在」，否则又会覆盖已有群记录
+                qCritical() << "BotDB: 写事务内读取群记录失败，放弃本次写入"
+                            << mdb_strerror(groupFreshRc) << "groupId=" << ev.groupId;
+                return -1;
             }
 
-            GroupRecord currentGroup = oldGroup;
+            GroupRecord currentGroup = freshGroup;
             if (!groupExists) {
                 // 新建群
                 memset(&currentGroup, 0, sizeof(currentGroup));
@@ -1102,20 +1090,27 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
                 int rc = putRecord(txn, m_dbi_groups, groupKey, &currentGroup, sizeof(currentGroup));
                 if (rc != MDB_SUCCESS) finalRc = rc;
             } else {
-                // 群已存在，处理各类更新
+                // 群已存在：**只改本函数负责的两个字段**（群名 ncgx、BIT_ADMIN 管理员位），
+                // 其它位（含自动撤回 BIT_AUTO_RECALL / LV / bits16~22 自定义百分比）与 qid/autoref/xychy_time 全保留最新值。
+                bool groupDirty = false;
                 if (needUpdateGroup && !newGroupName.isEmpty()) {
                     size_t copyLen = std::min<size_t>(newGroupName.toUtf8().size(), sizeof(currentGroup.name)-1);
                     memcpy(currentGroup.name, newGroupName.toUtf8().constData(), copyLen);
                     currentGroup.name[copyLen] = '\0';
                     currentGroup.ncgx = time(nullptr);
+                    groupDirty = true;
                 }
-                if (needUpdateBitmap) {
+                // 管理员位按写事务里的最新 bitmap 重新判定，避免并发重复写
+                const bool adminDirty = ev.at_you
+                    && (((currentGroup.bitmap & BIT_ADMIN) != 0) != ev.bot_admin);
+                if (adminDirty) {
                     if (ev.bot_admin)
                         currentGroup.bitmap |= BIT_ADMIN;
                     else
                         currentGroup.bitmap &= ~BIT_ADMIN;
+                    groupDirty = true;
                 }
-                if (needUpdateGroup || needUpdateBitmap) {
+                if (groupDirty) {
                     int rc = putRecord(txn, m_dbi_groups, groupKey, &currentGroup, sizeof(currentGroup));
                     if (rc != MDB_SUCCESS) finalRc = rc;
                 }
@@ -1185,55 +1180,54 @@ uint32_t BotDB::getOrUpdateUser(QQBotClient *qqbot, MessageEvent &ev, bool hc)
         }
 
         return finalRc;
-    });
-
-    // ======================== 6. 事务成功后，更新缓存 ========================
-    if (success && resultSeq != 0) {
-        {
-            QMutexLocker locker(&m_cacheMutex);
+    }, 3, [&]() {
+        // onCommitted：仍在 m_mutex 内、commit 刚成功时刷新缓存（锁序 m_mutex → m_cacheMutex）。
+        // 旧逻辑在 retryWrite 返回后才刷 m_groupCache，中间别的线程提交并刷了缓存，
+        // 这里再用旧快照整份覆盖 → 「开自动撤回」明明进了库，内存缓存却被改回没开，过段时间就不撤了。
+        QMutexLocker locker(&m_cacheMutex);
+        if (resultSeq != 0) {
             m_userCache[userKey] = finalUser;
         }
         if (isGroup) {
-            QMutexLocker locker(&m_cacheMutex);
-
-            // 将 finalGroup 转换为 GroupRecord2
             GroupRecord2 cacheRecord = toGroupRecord2(finalGroup);
-            // jojnyz / jojntime 是纯内存数据（不入 LMDB），toGroupRecord2 不会带过来：
-            // 直接覆盖 m_groupCache 会把整份「待入群验证」名单丢掉，下面的「验证通过」分支
-            // 也会因为 jojnyz 恒为空而永不命中。这里先把旧缓存的名单继承过来。
-            {
-                auto itOldGroup = m_groupCache.find(groupKey);
-                if (itOldGroup != m_groupCache.end()) {
-                    cacheRecord.jojnyz = itOldGroup->jojnyz;
-                    cacheRecord.jojntime = itOldGroup->jojntime;
-                }
+            // jojnyz / jojntime 是纯内存数据（不入 LMDB），继承缓存里最新的一份
+            auto itOldGroup = m_groupCache.find(groupKey);
+            if (itOldGroup != m_groupCache.end()) {
+                cacheRecord.jojnyz = itOldGroup->jojnyz;
+                cacheRecord.jojntime = itOldGroup->jojntime;
             }
-            // 加载 jojnyz 数据（如果存在）
-            QList<int> ids, times;
-
-            if(ev.type == 0 && ev.subType==1)
-            {
-                for(int i=0;i<cacheRecord.jojnyz.size();++i)
-                {
-                    if(resultSeq == cacheRecord.jojnyz[i])
-                    {
+            if (ev.type == 0 && ev.subType == 1 && resultSeq != 0) {
+                for (int i = 0; i < cacheRecord.jojnyz.size(); ++i) {
+                    if (int(resultSeq) == cacheRecord.jojnyz[i]) {
+                        passedVerifySeqs.append(int(resultSeq));
                         cacheRecord.jojnyz.removeAt(i);
-                        cacheRecord.jojntime.removeAt(i);
-
-                        auto *c = m_botClients[ev.appid];
-                        c->setGroupRestrictChatSetting(ev.groupId,ev.user,0,[](auto,auto){});
-                         QString text = QString("<@%1> 入群验证已通过").arg(ev.user);
-                        c->send_msgAsync(ev.type,ev.groupId,"[入群验证]",text,ev.msgId);
-
+                        if (i < cacheRecord.jojntime.size()) cacheRecord.jojntime.removeAt(i);
+                        --i;
                     }
                 }
             }
-            // 存入缓存
+            finalCacheGroup = cacheRecord;
             m_groupCache[groupKey] = cacheRecord;
+        }
+    });
 
-            ev.groupname = finalGroupName;
-            ev.bitmap = finalBitmap;
-            memcpy(ev.qid, finalGroup.qid, sizeof(ev.qid));
+    // ======================== 6. 事务成功后回填本次事件（网络请求放到锁外发） ========================
+    if (success && resultSeq != 0) {
+        if (isGroup) {
+            ev.groupname = finalCacheGroup.name;
+            ev.bitmap = finalCacheGroup.bitmap;
+            memcpy(ev.qid, finalCacheGroup.qid, sizeof(ev.qid));
+        }
+        if (!passedVerifySeqs.isEmpty()) {
+            auto *c = m_botClients[ev.appid];
+            if (c) {
+                for (int seq : passedVerifySeqs) {
+                    Q_UNUSED(seq)
+                    c->setGroupRestrictChatSetting(ev.groupId,ev.user,0,[](auto,auto){});
+                    QString text = QString("<@%1> 入群验证已通过").arg(ev.user);
+                    c->send_msgAsync(ev.type,ev.groupId,"[入群验证]",text,ev.msgId);
+                }
+            }
         }
         if (ev.nickname.isEmpty()) {
             ev.nickname = finalUserNickname;
@@ -1837,54 +1831,117 @@ quint64 BotDB::getGroupTodayMsgCount(const QByteArray &groupIdBin) {
 
 
 
-// 重载1：传入各字段，构造 GroupRecord 并调用核心函数
+// 重载1：传入各字段构造群记录（已存在的群合并基础字段，绝不清空 bitmap/qid/autoref 等开关数据）
 bool BotDB::addGroup(const QString &groupIdHex, uint32_t createTimeMinutes,
                      uint32_t inviterSeqId, uint32_t bitmap, const QString &name)
 {
     QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
-    if (keyData.isEmpty()) return false;
-    GroupRecord record;
-    record.create_time = static_cast<uint32_t>(time(nullptr)); // 注意：原代码如此，未使用 createTimeMinutes
-    record.inviter_seq_id = inviterSeqId;
-    record.bitmap = bitmap;
-    record.xychy_time = 0;
-    record.tq_CD = 0;
-    record.ncgx = time(nullptr);
-    QByteArray nameData = name.toUtf8();
-    size_t copyLen = std::min<size_t>(nameData.size(), sizeof(record.name) - 1);
-    memcpy(record.name, nameData.constData(), copyLen);
-    record.name[copyLen] = '\0';
-    memset(record.autoref, 0, sizeof(record.autoref));
-    memset(record.qid, 0, sizeof(record.qid));
+    if (keyData.size() != 16) return false;
 
-    bool success = retryWrite([&](MDB_txn *txn) -> int {
-        return putRecord(txn, m_dbi_groups, keyData, &record, sizeof(record));
+    GroupRecord newRec{};
+    newRec.create_time = createTimeMinutes ? createTimeMinutes : static_cast<uint32_t>(time(nullptr) / 60);
+    newRec.inviter_seq_id = inviterSeqId;
+    newRec.bitmap = bitmap;
+    newRec.ncgx = name.isEmpty() ? 0 : time(nullptr);
+    QByteArray nameData = name.toUtf8();
+    size_t copyLen = std::min<size_t>(nameData.size(), sizeof(newRec.name) - 1);
+    memcpy(newRec.name, nameData.constData(), copyLen);
+    newRec.name[copyLen] = '\0';
+
+    GroupRecord committedRec = newRec;
+    return retryWrite([&](MDB_txn *txn) -> int {
+        // 群里已经有记录（例如重复收到 GROUP_ADD_ROBOT）：不能拿 bitmap=0 的新结构整份覆盖，
+        // 否则自动撤回等开关和 qid/autoref 会被清掉。已存在时只更新邀请人/群名。
+        GroupRecord toWrite{};
+        GroupRecord old{};
+        if (getRecord(txn, m_dbi_groups, keyData, &old, sizeof(old))) {
+            toWrite = old;
+            if (inviterSeqId) toWrite.inviter_seq_id = inviterSeqId;
+            if (!name.isEmpty()) {
+                QByteArray nb = name.toUtf8();
+                size_t n = std::min<size_t>(nb.size(), sizeof(toWrite.name) - 1);
+                memcpy(toWrite.name, nb.constData(), n);
+                toWrite.name[n] = '\0';
+                toWrite.ncgx = time(nullptr);
+            }
+        } else {
+            toWrite = newRec;
+        }
+        int rc = putRecord(txn, m_dbi_groups, keyData, &toWrite, sizeof(toWrite));
+        if (rc == MDB_SUCCESS) committedRec = toWrite;
+        return rc;
+    }, 3, [&]() {
+        QMutexLocker locker(&m_cacheMutex);
+        BinKey gk{};
+        memcpy(gk.data, keyData.constData(), 16);
+        GroupRecord2 out = toGroupRecord2(committedRec);
+        auto itOld = m_groupCache.find(gk);
+        if (itOld != m_groupCache.end()) {
+            out.jojnyz = itOld->jojnyz;
+            out.jojntime = itOld->jojntime;
+        }
+        m_groupCache[gk] = out;
     });
-    if(success)
-    {
-        GroupRecord2 record2 = toGroupRecord2(record);
-        updateGroupCache(keyData, record2);
-        return true;
-    }
-    return false;
 }
 
-// 重载2：接受 GroupRecord2，转换为 GroupRecord 后调用核心函数
+// 重载2：接受 GroupRecord2，转换为 GroupRecord 后写入（缓存更新在 commit 后、m_mutex 内完成）
 bool BotDB::addGroup(const QString &groupIdHex, const GroupRecord2 &record2)
 {
     QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
-    if (keyData.isEmpty()) return false;
+    if (keyData.size() != 16) return false;
     GroupRecord record = toGroupRecord(record2);
-    bool success = retryWrite([&](MDB_txn *txn) -> int {
+    return retryWrite([&](MDB_txn *txn) -> int {
         return putRecord(txn, m_dbi_groups, keyData, &record, sizeof(record));
+    }, 3, [&]() {
+        QMutexLocker locker(&m_cacheMutex);
+        BinKey gk{};
+        memcpy(gk.data, keyData.constData(), 16);
+        GroupRecord2 out = toGroupRecord2(record);
+        // jojnyz / jojntime 只活在内存里：优先继承缓存当前最新名单，不能被稍早读出的快照盖回去
+        auto itOld = m_groupCache.find(gk);
+        if (itOld != m_groupCache.end()) {
+            out.jojnyz = itOld->jojnyz;
+            out.jojntime = itOld->jojntime;
+        } else {
+            out.jojnyz = record2.jojnyz;
+            out.jojntime = record2.jojntime;
+        }
+        m_groupCache[gk] = out;
     });
-    if(success)
-    {
-        updateGroupCache(keyData, record2);
-        return true;
-    }
-    return false;
+}
 
+// 原子读-改-写：updater 在写事务（持 m_mutex）内基于库里最新 GroupRecord 执行，杜绝并发丢更新。
+bool BotDB::updateGroup(const QString &groupIdHex, const std::function<void(GroupRecord2 &)> &updater)
+{
+    QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
+    if (keyData.size() != 16 || !updater) return false;
+
+    GroupRecord committedRec{};
+    return retryWrite([&](MDB_txn *txn) -> int {
+        GroupRecord cur{};
+        if (!getRecord(txn, m_dbi_groups, keyData, &cur, sizeof(cur))) {
+            memset(&cur, 0, sizeof(cur));
+            cur.create_time = static_cast<uint32_t>(time(nullptr));
+            cur.ncgx = 0;
+        }
+        GroupRecord2 g = toGroupRecord2(cur);
+        updater(g);
+        GroupRecord toWrite = toGroupRecord(g);
+        int rc = putRecord(txn, m_dbi_groups, keyData, &toWrite, sizeof(toWrite));
+        if (rc == MDB_SUCCESS) committedRec = toWrite;
+        return rc;
+    }, 3, [&]() {
+        QMutexLocker locker(&m_cacheMutex);
+        BinKey gk{};
+        memcpy(gk.data, keyData.constData(), 16);
+        GroupRecord2 out = toGroupRecord2(committedRec);
+        auto itOld = m_groupCache.find(gk);
+        if (itOld != m_groupCache.end()) {
+            out.jojnyz = itOld->jojnyz;
+            out.jojntime = itOld->jojntime;
+        }
+        m_groupCache[gk] = out;
+    });
 }
 
 
@@ -1951,18 +2008,36 @@ bool BotDB::getGroupInfo(const QString &groupIdHex, GroupRecord2 &outRecord)
                             //   直接 addGroup 写回去就会把群开关（入群提示等）随机改掉。
     bool ok = getRecord(txn, m_dbi_groups, keyData, &Record, sizeof(Record));
     mdb_txn_abort(txn);
+    if (!ok) {
+        outRecord = GroupRecord2{};
+        return false;   // 不缓存「库里不存在的群」，否则下次缓存命中会把全 0 空记录当成真实记录返回 true
+    }
     outRecord = toGroupRecord2(Record);
-    updateGroupCache(keyData, outRecord);
-    return ok;
+    {
+        QMutexLocker locker(&m_cacheMutex);
+        auto itNow = m_groupCache.find(groupKey);
+        if (itNow != m_groupCache.end()) {
+            // 读 LMDB 期间已有写线程刷新过缓存 → 以缓存（更新）为准，不用稍早读出的快照盖回去
+            outRecord = itNow.value();
+        } else {
+            m_groupCache[groupKey] = outRecord;
+        }
+    }
+    return true;
 }
 
 
 bool BotDB::deleteGroup(const QString &groupIdHex)
 {
+    QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
+    if (keyData.size() != 16) return false;
     return retryWrite([&](MDB_txn *txn) -> int {
-        QByteArray keyData = QByteArray::fromHex(groupIdHex.toUtf8());
-        if (keyData.isEmpty()) return -1;
         return delRecord(txn, m_dbi_groups, keyData);
+    }, 3, [&]() {
+        QMutexLocker locker(&m_cacheMutex);
+        BinKey gk{};
+        memcpy(gk.data, keyData.constData(), 16);
+        m_groupCache.remove(gk);   // 原来只删库不清缓存：重新加群/重建后会读到已删除群的旧 bitmap
     });
 }
 

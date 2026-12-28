@@ -109,6 +109,7 @@ struct BubbleImage {
 struct BubbleFileCard {
     QString name;        // 文件名
     QString sizeText;    // 已格式化的大小（如 11.5MB）
+    QString text;        // 语音转文字内容（[audio,…] 的 text= 字段，没有为空）
 };
 
 // 气泡绘制委托

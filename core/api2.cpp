@@ -66,8 +66,22 @@ void QQBotClient::addmsglog(const QString &response,int index,QString pname,cons
         if (git != g_botdb.end() && git.value()) {
             GroupRecord2 gr;                       // getGroupInfo 先查内存缓存，不每条都打 LMDB
             if (git.value()->getGroupInfo(openid, gr)) {
-                int prob = recallLevelPercent(recallLevelFromBitmap(gr.bitmap));
-                if (prob <= 0) prob = qBound(0, m_info->recall_prob, 100);   // 群没设置 → 用账号配置兜底
+                // 优先级（见 global.h 说明）：
+                //   本群自定义百分比(1~100，开自动撤回30/50/75 都走这里) > 老挡位 2/3(75%/50%)
+                //   > 挡位 1(不带数字的开自动撤回：账号概率 1~99 就用账号概率，否则 100%) > 账号 recall_prob。
+                // ⚠ 旧代码漏读 recallCustomPercent：开自动撤回50 只写了 bits16~22、挡位是 0，
+                //    这里算出 prob=0 后回落到账号 recall_prob（常为 0）→ 群显示已开却永远不按 50% 撤。
+                const int customPct = recallCustomPercent(gr.bitmap);
+                const int lv = recallLevelFromBitmap(gr.bitmap);
+                const int acctProb = qBound(0, m_info->recall_prob, 100);
+                int prob = acctProb;
+                if (customPct > 0) {
+                    prob = qMin(customPct, 100);
+                } else if (lv == 2 || lv == 3) {
+                    prob = recallLevelPercent(lv);
+                } else if (lv == 1) {
+                    prob = (acctProb > 0 && acctProb < 100) ? acctProb : 100;
+                }
                 // 100% 不用摇号；其余按百分比随机。同一条消息只掷一次骰子（否则多段媒体会被拆成有的撤有的不撤）。
                 if (prob >= 100 || (prob > 0 && QRandomGenerator::global()->bounded(100) < prob))
                     effRecallSec = qBound(0, m_info->auto_recall, QQBotClient::kRecallMaxSec);
