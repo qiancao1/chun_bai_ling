@@ -5726,7 +5726,7 @@ void PluginPage::LoadPlugin_DLL() //按钮
         QString filter = tr("动态链接库 (*.so)");
     #endif
 
-    QString path = QFileDialog::getOpenFileName(this, tr("选择插件"),
+    QString path = QFileDialog::getOpenFileName(this, tr("选择插件 支持 萌尘官机 插件(x32)"),
                                                 pluginDialogStartDir(), filter);
     if (path.isEmpty()) return;
 
