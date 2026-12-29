@@ -1676,9 +1676,9 @@ QString ScheduleConfigWidget::ppzl(const MessageEvent &ev,QString &订阅名,Acc
             else if(t.role ==1 && ev.member_role<=5){}
             else if(t.role==2){} else
             {
-                return QString("订阅失败 订阅该功能 需要 %1 才能触发").arg(t.role==0?"机器人管理|后台管理":"群主|管理员|代管");
+                return QStringLiteral("订阅失败 订阅该功能 需要 %1 才能触发").arg(t.role==0?QStringLiteral("机器人管理|后台管理"):QStringLiteral("群主|管理员|代管"));
             }
-            if(!g_botdb.contains(ev.appid)) return "机器人数据库不存在 请反馈开发者后试试";
+            if(!g_botdb.contains(ev.appid)) return QStringLiteral("机器人数据库不存在 请反馈开发者后试试");
             //auto *c = m_botClients[ev.appid];
             // QString text = "这是一条主动信息用于检查是否有推送能力";
             // c->send_msgAsync(ev.type,ev.groupId,"[主动测试]",text,QString(),"false",false,0,false,[c,t,ev](const QString &resp,auto){
@@ -1700,13 +1700,13 @@ QString ScheduleConfigWidget::ppzl(const MessageEvent &ev,QString &订阅名,Acc
                 //     ret = "添加订阅|定时失败 添加数据库返回失败 可能已经添加了不是吗？";
                 // c->send_msgAsync(ev.type,ev.groupId,QString("[添加订阅：%1]").arg(t.remark),ret,ev.msgId);
             //});
-            订阅名 = QString("[添加订阅：%1]").arg(t.remark);
+            订阅名 = QStringLiteral("[添加订阅：%1]").arg(t.remark);
             QString data;
             bool ok=false;
             QString ret = python_code2(t.addSubscribe_text,ev,data,ok);
             if(!ok) return ret;
-            if(!g_botdb[ev.appid]->addSubscription(QString("t_%1_%2").arg(ev.appid).arg(t.mark),ev.type,ev.groupId,data.split("|||")))
-                ret = "添加订阅|定时失败 添加数据库返回失败 可能已经添加了不是吗？";
+            if(!g_botdb[ev.appid]->addSubscription(QStringLiteral("t_%1_%2").arg(ev.appid).arg(t.mark),ev.type,ev.groupId,data.split(QStringLiteral("|||"))))
+                ret = QStringLiteral("添加订阅|定时失败 添加数据库返回失败 可能已经添加了不是吗？");
             return ret;
 
 
@@ -1716,19 +1716,19 @@ QString ScheduleConfigWidget::ppzl(const MessageEvent &ev,QString &订阅名,Acc
             else if(t.role ==1 &&ev.member_role<=5){}
             else if(t.role==2){} else
             {
-                return QString("取消订阅失败 取消订阅该功能 需要 %1 才能触发").arg(t.role==0?"机器人管理|后台管理":"群主|管理员|代管");
+                return QStringLiteral("取消订阅失败 取消订阅该功能 需要 %1 才能触发").arg(t.role==0?QStringLiteral("机器人管理|后台管理"):QStringLiteral("群主|管理员|代管"));
             }
-            if(!g_botdb.contains(ev.appid)) return "机器人数据库不存在 请反馈开发者后试试";
-            订阅名 = "[删除订阅：" + t.remark + "|%1ms]";
+            if(!g_botdb.contains(ev.appid)) return QStringLiteral("机器人数据库不存在 请反馈开发者后试试");
+            订阅名 = QStringLiteral("[删除订阅：") + t.remark + QStringLiteral("|%1ms]");
             QString data;
             bool ok=false;
             QString ret = python_code2(t.cancelSubscribe_text,ev,data,ok);
             if(!ok) return ret;
             BotDB *bot = g_botdb[ev.appid];
-            if(bot->removeSubscription(QString("t_%1_%2").arg(ev.appid).arg(t.mark),ev.type,ev.groupId,data.split("|||"))){
+            if(bot->removeSubscription(QStringLiteral("t_%1_%2").arg(ev.appid).arg(t.mark),ev.type,ev.groupId,data.split(QStringLiteral("|||")))){
                 return ret;
             }
-            return "取消订阅|定时失败 添加数据库返回失败 可能已经取消了不是吗？";
+            return QStringLiteral("取消订阅|定时失败 添加数据库返回失败 可能已经取消了不是吗？");
         }
     }
     return QString();

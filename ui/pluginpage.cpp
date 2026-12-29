@@ -1849,15 +1849,10 @@ bool PluginPage::onMessageReceived(MessageEvent &msg,const PluginInfo &p,std::op
             if (matchRule(rule, msg, role, newKey)) {
                 hit = true;
                 if (!gil) gil.emplace();   // 第一次命中才获取，循环内复用
-                // 标记「当前插件」：插件里 api.add_timer 会把它记成定时任务的 owner（run_timer 才认领得到）
-                // owner 用**插件名**（不是 uuid）：uuid 每次加载都是新 QUuid，重启就换，
-            // 拿它当归属标记老任务永远认不回来
+
             AiPluginScope pluginScope(p.name.isEmpty() ? p.uuid : p.name);
 
-                // 正文一个字不动（用户实输就在 msg.msg 里）。这条指令的「生效命令词」
-                // （改名=新名、没改=原名）作为**第 2 个参数**交给插件，让它去切正文取参数 ——
-                // 与原生库 v3 的参数含义一致（那边是 (json, fun, cmd)）。
-                // 兼容：老插件只写 1 个形参（def on_x(msg)）→ rule.wantsCmd=false，仍按 1 参调用。
+
                 py::object ret;
                 if (rule.wantsCmd) {
                     const QString effCmd = ruleMatchKey(rule.key, newKey);
@@ -1874,8 +1869,7 @@ bool PluginPage::onMessageReceived(MessageEvent &msg,const PluginInfo &p,std::op
         if (!reply.isEmpty()) {
             QQBotClient *client = m_botClients[msg.appid];
             if (client) {
-                // pname 直接传发起方 uuid（不带 '['）：发送管线入口据此把正文里 [注册原名]()
-                // 重定向成改名后的指令；addmsglog 再按 uuid 还原成 "[插件名|%1ms]" 显示。
+
                 client->send_msgAsync(msg.type, msg.groupId, p.uuid, reply, msg.msgId);
 
             }
@@ -2436,10 +2430,7 @@ bool PluginPage::handleShopCommand(const QString &frame, MessageEvent &msg)
     const QString cur     = shopCurrencyName();
     const QString listCmd = cur + QStringLiteral("商店");
 
-    // 统一出口：发一条 + 记「已处理」（置 op 后 AI 不会再兜一条重复的）
-    // pname 与框架其它指令同一口径：传 uuid → 发送管线还原成 "[插件名|%1ms]"；
-    // 商店自己发的回话传 "[<货币名>商店|%1ms]"（⚠ %1ms 是留给发送管线填耗时的，不能走 arg()）。
-    // ⚠ 定义放在函数最前面：下面的「充值」比商店指令判得更早，也要用这个出口。
+
     const QString shopLogTag = QStringLiteral("[") + cur + QStringLiteral("商店]");
     auto sendReply = [&](const QString &text, const QString &pname) {
         if (text.isEmpty()) return;
@@ -3105,12 +3096,7 @@ int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
     // 每条消息最多获取一次：命中第一个 Python 插件时 emplace，本条消息的所有 Python 插件共用。
     std::optional<py::gil_scoped_acquire> gil;
     QJsonArray jsTargets;    // 本轮命中的 JS 插件（uuid + 命中规则名），遍历结束后合成**一帧**投给 node 宿主
-    // 32 位易语言侧：把本轮要投的插件收集起来，最后随帧一起投一次。
-    //   · 注册式    —— 只列**命中规则**的那些，附「函数指针 + 命中原指令 + 用户实输」
-    //   · 非注册式  —— **每条消息都列**，只给 uuid（没有函数指针可给，插件自己判断）
-    // 正文一律不动；易语言侧按 plugins[] 逐条分派即可，不必再自己匹配一遍。
-    // ⚠ 旧版 32 位插件（插件信息里没带 sdk）也照样收到 plugins[]，只是它看不懂、继续按 d.content
-    //   自己匹配 —— 正因如此**旧版不允许在界面上改名**（见 ruleConfigAllowRename）。
+
     QJsonArray plugins32;
     for (const auto & p:std::as_const(m_pluginList)) {
         if (!p.enabled) continue;
@@ -3135,17 +3121,14 @@ int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
                     if (matchRule2(rule, msg, role, newKey)) {
                         _32++;
                         ok = true;      // 注册规则命中 = 有指令命中
-                        // 命中即登记一条：插件标识 + 函数指针 + **生效命令词**（+ 一份用户实输兜底）。
-                        // fun 是**32 位进程里的地址**（≤ 0x7FFFFFFF，double 能精确表示）；
-                        // 再给一份 fun_s 十进制字符串，方便按字符串读的解析器。
+
                         QJsonObject one;
-                        one["uuid"]  = p.uuid;
-                        one["fun"]   = double(rule.fun);
-                        one["fun_s"] = QString::number(rule.fun);
-                        // cmd = **生效命令词**（界面上改过名就是新名、没改就是原名，绝不为空）：
-                        // 易语言拿它去切帧正文里的参数；别用「注册原名」的长度切（改名后长度对不上）。
-                        one["cmd"]   = ruleMatchKey(rule.key, newKey);
-                        one["text"]  = msg.msg;     // 用户实输原文（冗余，正文里也有；插件可自行忽略）
+                        one[QStringLiteral("uuid")]  = p.uuid;
+                        one[QStringLiteral("fun")]   = double(rule.fun);
+                        one[QStringLiteral("fun_s")] = QString::number(rule.fun);
+
+                        one[QStringLiteral("cmd")]   = ruleMatchKey(rule.key, newKey);
+                        one[QStringLiteral("text")]  = msg.msg;     // 用户实输原文（冗余，正文里也有；插件可自行忽略）
                         plugins32.append(one);
                         break;
                     }
@@ -3184,24 +3167,16 @@ int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
             }
             if (hit) {
                 QJsonObject item;
-                item["uuid"] = p.uuid;
-                item["funs"] = funs;
-                item["cmds"] = cmds;    // 宿主原样透传，插件按 funs[i] ↔ cmds[i] 对应取
+                item[QStringLiteral("uuid")] = p.uuid;
+                item[QStringLiteral("funs")] = funs;
+                item[QStringLiteral("cmds")] = cmds;    // 宿主原样透传，插件按 funs[i] ↔ cmds[i] 对应取
                 jsTargets.append(item);
             }
             continue;
         }
 
         try {
-            // 命中一条规则就调一次；正文一律原样（不做替换），额外信息全走参数。
-            //   新版(导出 onMessagev3) → onMessagev3(json, fun, **生效命令词**)：
-            //     生效命令词 = 界面上改过名就是新名、没改就是原名（绝不为空）。插件拿它去切
-            //     json 正文里的参数 —— 不能拿自己注册的原名切，改名后长度对不上。
-            //     **返回值 = 想让机器人发的话**（NULL/空串 = 不发）
-            //   中间版                → onMessagev2(json, fun)
-            //   旧版                  → on_message(json)（不看规则，每条都喂）
-            // 三者按优先级取其一，插件导出哪个就走哪条，互不干扰。
-            // v3 返回值攒在这里（命中多条用分隔行拼起来，与 Python 插件 return 文本的做法一致）
+
             QString dllReply;
             const QString &cfgKey = p.id.isEmpty() ? p.name : p.id;
             if (p.DLL.onMessage3) {
@@ -3221,7 +3196,7 @@ int PluginPage::dispatch_message(const QString &text, MessageEvent &msg)
                     if (ret && *ret) {
                         const QString s = QString::fromUtf8(ret);
                         if (dllReply.isEmpty()) dllReply = s;
-                        else dllReply += "\n---\n" + s;
+                        else dllReply += QStringLiteral("\n---\n") + s;
                     }
                     break;
                 }

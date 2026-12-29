@@ -973,7 +973,7 @@ QString normalizeNewlinesToCR(const QString &input)
         }
         ++i;
     }
-    result.replace("\\n","\r");
+    result.replace(QStringLiteral("\\n"),QStringLiteral("\r"));
     return result;
 }
 QString python_code3(const QString &py_code,const MessageEvent &msg)
@@ -1187,31 +1187,31 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
 
     if (!info->bai_sr.isEmpty() && ev.msg.startsWith(info->bai_sr)) {
         int cnt = extractParams(ev.msg, info->bai_sr, 0, p1);
-        if (cnt == -1) return "指令错误";
+        if (cnt == -1) return QStringLiteral("指令错误");
         if (cnt == 0) {
             //没提供参数
             if(ev.type==0)
             {
 
-                if (ev.bitmap & BIT_AI_BAI) return "本群已在白名单";
+                if (ev.bitmap & BIT_AI_BAI) return QStringLiteral("本群已在白名单");
                 auto *db = g_botdb[info->appid_int];
                 GroupRecord2 rec;
                 db->getGroupInfo(ev.groupId,rec);
                 rec.bitmap |= BIT_AI_BAI;
                 db->addGroup(ev.groupId,rec);
-                return "添加本群 ai白名单成功";
+                return QStringLiteral("添加本群 ai白名单成功");
             }else if(ev.type==2)
             {
                 auto *db = g_botdb[info->appid_int];
                 UserRecord rec;
                 db->getUserBySeqId(ev.user_int,rec);
-                if (rec.bitmap & BIT_AI_BAI) return "你已经已在白名单";
+                if (rec.bitmap & BIT_AI_BAI) return QStringLiteral("你已经已在白名单");
 
                 rec.bitmap |= BIT_AI_BAI;
                 db->updateUserBySeqId(ev.user_int,rec);
-                return "添加 ai白名单成功";
+                return QStringLiteral("添加 ai白名单成功");
             }
-            return "目前只支持 群 和 私聊设置白名单";
+            return QStringLiteral("目前只支持 群 和 私聊设置白名单");
         }
         //提供了参数
         if(p1.size()==32)
@@ -1220,14 +1220,14 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
             GroupRecord2 rec;
             if(db->getGroupInfo(p1,rec))
             {
-                if(p1!=ev.groupId) return "传递参数1 群id 在数据库 未记录 请检查是否是真实群id 或者将机器人移出 对应群再次邀请";
+                if(p1!=ev.groupId) return QStringLiteral("传递参数1 群id 在数据库 未记录 请检查是否是真实群id 或者将机器人移出 对应群再次邀请");
                 rec.create_time= QDateTime::currentSecsSinceEpoch()/60;
                 rec.inviter_seq_id=ev.user_int;
             }
-            if (rec.bitmap & BIT_AI_BAI) return "本群已在白名单";
+            if (rec.bitmap & BIT_AI_BAI) return QStringLiteral("本群已在白名单");
             rec.bitmap |= BIT_AI_BAI;
             db->addGroup(ev.groupId,rec);
-            return "添加本群 ai白名单成功";
+            return QStringLiteral("添加本群 ai白名单成功");
         }
         int user_id = p1.toInt();
         if(user_id <2147483636 && user_id>0)
@@ -1235,42 +1235,42 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
             auto *db = g_botdb[info->appid_int];
             UserRecord rec;
             db->getUserBySeqId(ev.user_int,rec);
-            if (rec.bitmap & BIT_AI_BAI) return "该用户已经在白名单 或 已经开启";
+            if (rec.bitmap & BIT_AI_BAI) return QStringLiteral("该用户已经在白名单 或 已经开启");
             rec.bitmap |= BIT_AI_BAI;
             db->updateUserBySeqId(ev.user_int,rec);
-            return "添加成功 你确保整个 id 是你需要添加的人";
+            return QStringLiteral("添加成功 你确保整个 id 是你需要添加的人");
         }
 
-        return "参数错误 指令{群id|好友id} 好友id 是短id";
+        return QStringLiteral("参数错误 指令{群id|好友id} 好友id 是短id");
     }
 
     // ========== 白名单删除 ==========
 
     if (!info->bai_sc.isEmpty() && ev.msg.startsWith(info->bai_sc)) {
         int cnt = extractParams(ev.msg, info->bai_sc, 0, p1);
-        if (cnt == -1) return "指令错误";
+        if (cnt == -1) return QStringLiteral("指令错误");
         if (cnt == 0) {
             // 无参数：操作当前会话（群或私聊）
             if (ev.type == 0) {
 
-                if (!(ev.bitmap & BIT_AI_BAI)) return "本群不在白名单";
+                if (!(ev.bitmap & BIT_AI_BAI)) return QStringLiteral("本群不在白名单");
                 auto *db = g_botdb[info->appid_int];
                 GroupRecord2 rec;
                 db->getGroupInfo(ev.groupId, rec);
                 rec.bitmap &= ~BIT_AI_BAI;
                 db->addGroup(ev.groupId, rec);
-                return "删除本群 AI 白名单成功";
+                return QStringLiteral("删除本群 AI 白名单成功");
 
             } else if (ev.type == 2) {
                 auto *db = g_botdb[info->appid_int];
                 UserRecord rec;
                 db->getUserBySeqId(ev.user_int, rec);
-                if (!(rec.bitmap & BIT_AI_BAI)) return "该用户不在白名单";
+                if (!(rec.bitmap & BIT_AI_BAI)) return QStringLiteral("该用户不在白名单");
                 rec.bitmap &= ~BIT_AI_BAI;
                 db->updateUserBySeqId(ev.user_int, rec);
-                return "删除当前用户白名单成功";
+                return QStringLiteral("删除当前用户白名单成功");
             }
-            return "目前只支持群和私聊设置白名单";
+            return QStringLiteral("目前只支持群和私聊设置白名单");
         }
 
         if (p1.size() == 32) {
@@ -1278,13 +1278,13 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
             auto *db = g_botdb[info->appid_int];
             GroupRecord2 rec;
             if (db->getGroupInfo(p1, rec)) {
-                if (p1 != ev.groupId) return "只能操作当前群";
-                if (!(rec.bitmap & BIT_AI_BAI)) return "该群不在白名单";
+                if (p1 != ev.groupId) return QStringLiteral("只能操作当前群");
+                if (!(rec.bitmap & BIT_AI_BAI)) return QStringLiteral("该群不在白名单");
                 rec.bitmap &= ~BIT_AI_BAI;
                 db->addGroup(ev.groupId, rec);
-                return "删除本群 AI 白名单成功";
+                return QStringLiteral("删除本群 AI 白名单成功");
             } else {
-                return "数据库中无此群记录，可能未添加白名单 相当于删除成功";
+                return QStringLiteral("数据库中无此群记录，可能未添加白名单 相当于删除成功");
             }
         }
 
@@ -1294,24 +1294,24 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
             auto *db = g_botdb[info->appid_int];
             UserRecord rec;
             db->getUserBySeqId(ev.user_int, rec);
-            if (!(rec.bitmap & BIT_AI_BAI)) return "该用户不在白名单";
+            if (!(rec.bitmap & BIT_AI_BAI)) return QStringLiteral("该用户不在白名单");
             rec.bitmap &= ~BIT_AI_BAI;
             db->updateUserBySeqId(ev.user_int, rec);
-            return "删除当前用户白名单成功";
+            return QStringLiteral("删除当前用户白名单成功");
         }
 
-        return "参数错误，指令{群id|好友id}，好友id为短id";
+        return QStringLiteral("参数错误，指令{群id|好友id}，好友id为短id");
     }
 
 
     if (!info->bai_qy.isEmpty() && ev.msg.startsWith(info->bai_qy)) {
         QString cmd = info->bai_qy;
         int cnt = extractParams(ev.msg, cmd, 0, p1);
-        if (cnt < 1) return "请指定 1（启用）或 0（关闭）";
-        QString status = p1.split(" ").first();
-        if (status != "0" && status != "1") return "状态值必须为 0 或 1";
-        bool enable = (status == "1");
-        return QString("白名单已%1").arg(enable ? "启用" : "关闭");
+        if (cnt < 1) return QStringLiteral("请指定 1（启用）或 0（关闭）");
+        QString status = p1.split(QStringLiteral(" ")).first();
+        if (status != QStringLiteral("0") && status != QStringLiteral("1")) return QStringLiteral("状态值必须为 0 或 1");
+        bool enable = (status == QStringLiteral("1"));
+        return QStringLiteral("白名单已%1").arg(enable ? QStringLiteral("启用") : QStringLiteral("关闭"));
 
     }
 
@@ -1333,46 +1333,46 @@ QString ruqunhy(AccountInfo *info,const MessageEvent &ev);
 QString 内置指令(MessageEvent &ev)
 {
     QString text;
-    if(ev.msg=="我的id" || ev.msg=="我的ID")
+    if(ev.msg==QStringLiteral("我的id") || ev.msg==QStringLiteral("我的ID"))
     {
         if(g_botdb.contains(ev.appid))
         {
             QByteArray userKeyBytes = QByteArray::fromHex(ev.user.toUtf8());
             QByteArray groupKeyBytes = QByteArray::fromHex(ev.groupId.toUtf8());
             auto *db =  g_botdb[ev.appid];
-            text = QString("**我的ID**\n>user_id:%1\n个人ID>:%2\n群ID>：%3\n>昵称：%4 [修改昵称]()\n>今日消息统计：%5\n>本群消息统计：%6")
+            text = QStringLiteral("**我的ID**\n>user_id:%1\n个人ID>:%2\n群ID>：%3\n>昵称：%4 [修改昵称]()\n>今日消息统计：%5\n>本群消息统计：%6")
                        .arg(ev.user_int).arg(ev.user, ev.groupId,ev.nickname2)
                        .arg(db->getUserTodayMsgCount(userKeyBytes)).arg(db->getGroupTodayMsgCount(groupKeyBytes));
 
         }else
-            text = QString("**我的ID**\n>user_id:%1\n>个人ID:[%2]()\n群ID>：[%3]()\n>昵称：%4 [修改昵称]()").arg(ev.user_int).arg(ev.user, ev.groupId,ev.nickname2);
+            text = QStringLiteral("**我的ID**\n>user_id:%1\n>个人ID:[%2]()\n群ID>：[%3]()\n>昵称：%4 [修改昵称]()").arg(ev.user_int).arg(ev.user, ev.groupId,ev.nickname2);
     }
-    if(ev.msg=="代管列表")
+    if(ev.msg==QStringLiteral("代管列表"))
     {
         text.reserve(200);
-        text.append("**本群代管列表**");
+        text.append(QStringLiteral("**本群代管列表**"));
         for (int i = 0; i < 20; ++i) {
             if(ev.qid[i]==0){
-                text.append(QString("\n>%1:空位.. [添加](添加本群代管 <id>)").arg(i+1));
+                text.append(QStringLiteral("\n>%1:空位.. [添加](添加本群代管 <id>)").arg(i+1));
             }else
             {
-                text.append(QString("\n>%1:%2 [删除](删除本群代管 %3)").arg(i+1).arg(ev.qid[i]).arg(ev.qid[i]));
+                text.append(QStringLiteral("\n>%1:%2 [删除](删除本群代管 %3)").arg(i+1).arg(ev.qid[i]).arg(ev.qid[i]));
             }
         }
 
-        text.append("\n\n添加代管后可以使用机器人 禁言撤回 同意加群等指令 如果不知道id可以使用 [添加本群代管]() + 艾特 添加");
+        text.append(QStringLiteral("\n\n添加代管后可以使用机器人 禁言撤回 同意加群等指令 如果不知道id可以使用 [添加本群代管]() + 艾特 添加"));
     }
     if(ev.at_you)
     {
-        if(ev.msg.startsWith("修改昵称"))
+        if(ev.msg.startsWith(QStringLiteral("修改昵称")))
         {
             QString newname;
-            int cnt = extractParams(ev.msg, "修改昵称", 0, newname);
-            if (cnt == -1) return "[修改昵称] 缺少新昵称";
-            if(newname.isEmpty()) return "请在指令后面 跟随新昵称";
+            int cnt = extractParams(ev.msg, QStringLiteral("修改昵称"), 0, newname);
+            if (cnt == -1) return QStringLiteral("[修改昵称] 缺少新昵称");
+            if(newname.isEmpty()) return QStringLiteral("请在指令后面 跟随新昵称");
             uint32_t now = QDateTime::currentSecsSinceEpoch();
-            if(m_nickReviewWidget->addReview(ev.appid,ev.user_int,newname,now)) return "提交审核成功 等待通过就可以使用新昵称";
-            return "提交昵称修改失败";
+            if(m_nickReviewWidget->addReview(ev.appid,ev.user_int,newname,now)) return QStringLiteral("提交审核成功 等待通过就可以使用新昵称");
+            return QStringLiteral("提交昵称修改失败");
         }
     }
     return text;
@@ -1713,48 +1713,48 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
 
     // ---------- AI 长期日志（没有 UI，用指令调）----------
     // 日志正文是 AI 自己用 write_log 工具写的，这里只管"上限"和"清空"。
-    if (ev.msg.startsWith("#日志长度")) {
+    if (ev.msg.startsWith(QStringLiteral("#日志长度"))) {
         const QString num = ev.msg.mid(QStringLiteral("#日志长度").length()).trimmed();
         if (num.isEmpty()) {
-            return QString("当前 AI 长期日志上限：%1 字符\n发送 [#日志长度 20000]() 可修改（0 = 恢复默认 10000）")
+            return QStringLiteral("当前 AI 长期日志上限：%1 字符\n发送 [#日志长度 20000]() 可修改（0 = 恢复默认 10000）")
                     .arg(AiLog::maxChars());
         }
         bool ok = false;
         const int v = num.toInt(&ok);
-        if (!ok || v < 0) return "日志长度必须是不小于 0 的整数（0 = 恢复默认 10000）";
+        if (!ok || v < 0) return QStringLiteral("日志长度必须是不小于 0 的整数（0 = 恢复默认 10000）");
         const int n = AiLog::setMaxChars(v);   // v <= 0 时按默认值处理
         saveConfig();
-        return QString("AI 长期日志上限已设为 %1 字符（写满后从最早的记录开始丢）").arg(n);
+        return QStringLiteral("AI 长期日志上限已设为 %1 字符（写满后从最早的记录开始丢）").arg(n);
     }
-    if (ev.msg.startsWith("#清空日志")) {
+    if (ev.msg.startsWith(QStringLiteral("#清空日志"))) {
         QString err;
-        if (!AiLog::clear(ev.appid, &err)) return "清空 AI 长期日志失败：" + err;
-        return "已清空本账号的 AI 长期日志";
+        if (!AiLog::clear(ev.appid, &err)) return QStringLiteral("清空 AI 长期日志失败：") + err;
+        return QStringLiteral("已清空本账号的 AI 长期日志");
     }
 
     // ---------- 启用插件 ----------
-    if (ev.msg.startsWith("#启用插件")) {
+    if (ev.msg.startsWith(QStringLiteral("#启用插件"))) {
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#启用插件", 0, index_ser);
-        if (cnt == -1) return "[启用插件] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#启用插件"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[启用插件] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
         QMetaObject::invokeMethod(qApp, [index]() {
             pluginPage->Enabled_Plugin(m_pluginList[index]); // 假设返回 bool
             pluginPage->updatePluginItemInUI(index);
         }, Qt::QueuedConnection);
-        return QString("已启用插件 %1").arg(m_pluginList[index].name);
+        return QStringLiteral("已启用插件 %1").arg(m_pluginList[index].name);
     }
     // ---------- 禁用插件 ----------
-    if (ev.msg.startsWith("#禁用插件")) {
+    if (ev.msg.startsWith(QStringLiteral("#禁用插件"))) {
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#禁用插件", 0, index_ser);
-        if (cnt == -1) return "[禁用插件] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#禁用插件"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[禁用插件] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
         if (QThread::currentThread() == qApp->thread()) {
             pluginPage->disable_Plugin(m_pluginList[index]);
@@ -1765,16 +1765,16 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
                 pluginPage->updatePluginItemInUI(index);
             }, Qt::QueuedConnection);
         }
-        return  QString("已禁用插件 %1").arg(m_pluginList[index].name);
+        return  QStringLiteral("已禁用插件 %1").arg(m_pluginList[index].name);
     }
     // ---------- 重载插件 ----------
-    if (ev.msg.startsWith("#重载插件")) {
+    if (ev.msg.startsWith(QStringLiteral("#重载插件"))) {
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#重载插件", 0, index_ser);
-        if (cnt == -1) return "[重载插件] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#重载插件"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[重载插件] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
         if (QThread::currentThread() == qApp->thread()) {
             pluginPage->Reload_Plugin(index); // 注意参数可能是序号
@@ -1783,16 +1783,16 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
                 pluginPage->Reload_Plugin(index);
             }, Qt::QueuedConnection);
         }
-        return QString("已重载插件 %1").arg(m_pluginList[index].name);
+        return QStringLiteral("已重载插件 %1").arg(m_pluginList[index].name);
     }
     // ---------- 卸载插件 ----------
-    if (ev.msg.startsWith("#卸载插件")) {
+    if (ev.msg.startsWith(QStringLiteral("#卸载插件"))) {
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#卸载插件", 0, index_ser);
-        if (cnt == -1) return "[卸载插件] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#卸载插件"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[卸载插件] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
         QString name = m_pluginList[index].name;
         if (QThread::currentThread() == qApp->thread()) {
@@ -1805,22 +1805,22 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
             }, Qt::QueuedConnection);
         }
 
-        return QString("已卸载插件 %1").arg(name) ;
+        return QStringLiteral("已卸载插件 %1").arg(name) ;
     }
     QString rrrr = onMessageReceived(ev.msg);
     if(!rrrr.isEmpty()) return rrrr;
     // ---------- 加载插件 ----------
-    if (ev.msg.startsWith("#加载插件")) {
+    if (ev.msg.startsWith(QStringLiteral("#加载插件"))) {
 
-        QString path = ev.msg.mid(QString("#加载插件").length()).trimmed();
+        QString path = ev.msg.mid(QStringLiteral("#加载插件").length()).trimmed();
         if (path.isEmpty()) {
-            return "错误：用法 #加载插件 <路径> dll 类型需指定dll js python只需要指定文件夹";
+            return QStringLiteral("错误：用法 #加载插件 <路径> dll 类型需指定dll js python只需要指定文件夹");
         }
 
         // ----- 自动检测类型 -----
         QFileInfo info(path);
         if (!info.exists()) {
-            return QString("错误：路径不存在 - %1").arg(path);
+            return QStringLiteral("错误：路径不存在 - %1").arg(path);
         }
 
         int type = -1;  // 最终确定的类型
@@ -1829,18 +1829,18 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
             type = 1;
         } else if (info.isDir()) {
             // 检查入口文件，优先 Python
-            QString pyPath = path + "/main.py";
-            QString jsPath = path + "/main.js";
+            QString pyPath = path + QStringLiteral("/main.py");
+            QString jsPath = path + QStringLiteral("/main.js");
             if (QFile::exists(pyPath)) {
                 type = 0;   // Python
             } else if (QFile::exists(jsPath)) {
                 type = 3;   // JS
             } else {
-                return QString("错误：文件夹 %1 中没有 main.py 或 main.js，无法加载").arg(path);
+                return QStringLiteral("错误：文件夹 %1 中没有 main.py 或 main.js，无法加载").arg(path);
             }
         } else {
-            return QString("错误：路径既不是原生插件库文件（%1），也不是插件文件夹 - %2")
-                    .arg(nativePluginFilters().join(" / "), path);
+            return QStringLiteral("错误：路径既不是原生插件库文件（%1），也不是插件文件夹 - %2")
+                    .arg(nativePluginFilters().join(QStringLiteral(" / ")), path);
         }
 
         // ----- 执行加载（在主线程）-----
@@ -1856,108 +1856,108 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
         }
 
         if (!resultMsg.isEmpty())
-            return "加载插件失败，错误内容："+resultMsg;
+            return QStringLiteral("加载插件失败，错误内容：")+resultMsg;
         else {
             pluginPage->savePlugins();
-            return "加载成功 发送 [#插件列表]() 查看";
+            return QStringLiteral("加载成功 发送 [#插件列表]() 查看");
 
         }
     }
-    if (ev.msg == "#扫描插件") {
+    if (ev.msg == QStringLiteral("#扫描插件")) {
         QString result;
         result.reserve(4096);
-        result.append("**📂 可用插件文件（点击加载）**\n");
+        result.append(QStringLiteral("**📂 可用插件文件（点击加载）**\n"));
 
-        QStringList dirs = {"plugin", "plugins"};
+        QStringList dirs = {QStringLiteral("plugin"), QStringLiteral("plugins")};
         for (const QString &dirName : dirs) {
             QDir dir(dirName);
             if (!dir.exists()) {
-                result.append(QString("\n**%1** 目录不存在\n").arg(dirName));
+                result.append(QStringLiteral("\n**%1** 目录不存在\n").arg(dirName));
                 continue;
             }
 
-            result.append(QString("\n**%1** 目录:\n>").arg(dirName));
+            result.append(QStringLiteral("\n**%1** 目录:\n>").arg(dirName));
 
             // 原生动态库后缀随平台变化，不能写死 "*.dll"（见 global.h 的 nativePluginFilters）
             const QStringList nativeFiles = dir.entryList(nativePluginFilters(), QDir::Files, QDir::Name);
             const QStringList subDirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
 
             if (nativeFiles.isEmpty() && subDirs.isEmpty()) {
-                result.append("  (空)\n");
+                result.append(QStringLiteral("  (空)\n"));
                 continue;
             }
 
             // 原生动态库文件
             for (const QString &dll : nativeFiles) {
-                QString fullPath = dirName + "/" + dll;
-                result.append(QString("  `%1` [加载](#加载插件 %2)\n").arg(dll, fullPath));
+                QString fullPath = dirName + QStringLiteral("/") + dll;
+                result.append(QStringLiteral("  `%1` [加载](#加载插件 %2)\n").arg(dll, fullPath));
             }
 
             // 文件夹
             for (const QString &sub : subDirs) {
-                QString fullPath = dirName + "/" + sub;
-                QString pyPath = fullPath + "/main.py";
-                QString jsPath = fullPath + "/main.js";
+                QString fullPath = dirName + QStringLiteral("/") + sub;
+                QString pyPath = fullPath + QStringLiteral("/main.py");
+                QString jsPath = fullPath + QStringLiteral("/main.js");
                 bool hasPy = QFile::exists(pyPath);
                 bool hasJs = QFile::exists(jsPath);
 
 
                 if (hasPy) {
-                    result.append(QString("  `%1`").arg(sub));
-                    result.append(QString(" [加载](#加载插件 %1/)").arg(fullPath));
+                    result.append(QStringLiteral("  `%1`").arg(sub));
+                    result.append(QStringLiteral(" [加载](#加载插件 %1/)").arg(fullPath));
                 } else if (hasJs) {
-                    result.append(QString("  `%1`").arg(sub));
-                    result.append(QString(" [加载](#加载插件 %1/)").arg(fullPath));
+                    result.append(QStringLiteral("  `%1`").arg(sub));
+                    result.append(QStringLiteral(" [加载](#加载插件 %1/)").arg(fullPath));
                 } else {
                     continue;
                 }
-                result.append("\n");
+                result.append(QStringLiteral("\n"));
             }
         }
 
-        result.append("\n💡 点击加载按钮自动识别类型：DLL 或 Python/JS（优先 Python）");
+        result.append(QStringLiteral("\n💡 点击加载按钮自动识别类型：DLL 或 Python/JS（优先 Python）"));
         return result;
     }
-    if(ev.msg=="webui")
+    if(ev.msg==QStringLiteral("webui"))
     {
         if(ev.type == 2 || ev.type == 3)
         {
-            int port=g_config["webhook_p"].toInt();
-            return QString("%1://%2:%3/webui/index.html?token=%4").arg(g_config["SSL"].toBool() ? "https" : "http",g_ip).arg(port).arg(ws_token);
+            int port=g_config[QStringLiteral("webhook_p")].toInt();
+            return QStringLiteral("%1://%2:%3/webui/index.html?token=%4").arg(g_config[QStringLiteral("SSL")].toBool() ? QStringLiteral("https") : QStringLiteral("http"),g_ip).arg(port).arg(ws_token);
         }
-        return "请在 私聊环境获取链接 否则其他人登录可恶意操作";
+        return QStringLiteral("请在 私聊环境获取链接 否则其他人登录可恶意操作");
     }
-    if(ev.msg=="重启框架")
+    if(ev.msg==QStringLiteral("重启框架"))
     {
-        return "发送[#确认重启框架]() 来重启";
+        return QStringLiteral("发送[#确认重启框架]() 来重启");
     }
-    if(ev.msg=="#确认重启框架")
+    if(ev.msg==QStringLiteral("#确认重启框架"))
     {
         QJsonObject obj;
-        obj["msgid"] = ev.msgId;
-        obj["type"]   = ev.type;
-        obj["openid"] = ev.groupId;
-        obj["time"]   = QDateTime::currentSecsSinceEpoch();
-        obj["appid"]  = ev.appid;
-        g_config["zdcq"] = obj;
+        obj[QStringLiteral("msgid")] = ev.msgId;
+        obj[QStringLiteral("type")]   = ev.type;
+        obj[QStringLiteral("openid")] = ev.groupId;
+        obj[QStringLiteral("time")]   = QDateTime::currentSecsSinceEpoch();
+        obj[QStringLiteral("appid")]  = ev.appid;
+        g_config[QStringLiteral("zdcq")] = obj;
         saveConfig();   // 必须同步写入磁盘
         restartFramework();
-        return "正在重启";
+        return QStringLiteral("正在重启");
     }
-    if(ev.msg=="#更新框架")
+    if(ev.msg==QStringLiteral("#更新框架"))
     {
 
         return checkUpdate(ev);
     }
-    if(ev.msg=="#确认更新框架")
+    if(ev.msg==QStringLiteral("#确认更新框架"))
     {
         #ifdef _WIN32
-        if(!__cqkj) return "请发送 [#更新框架]() 来检查是否需要更新";
+        if(!__cqkj) return QStringLiteral("请发送 [#更新框架]() 来检查是否需要更新");
 
             QString appDir = QCoreApplication::applicationDirPath();
-            QString exePath = QDir(appDir).filePath("纯白铃32.exe");
+            QString exePath = QDir(appDir).filePath(QStringLiteral("纯白铃32.exe"));
             if (!QFile::exists(exePath))
-                return "纯白铃32.exe 不存在 或 运行失败 需要这个才能更新框架";
+                return QStringLiteral("纯白铃32.exe 不存在 或 运行失败 需要这个才能更新框架");
 
             std::wstring exe = exePath.toStdWString();
             std::wstring args = L" http";   // 注意参数前有空格
@@ -1968,12 +1968,12 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
             if (CreateProcessW(nullptr, &cmdLine[0], nullptr, nullptr, FALSE,
                                CREATE_NEW_CONSOLE, nullptr, nullptr, &si, &pi)) {
                 QJsonObject obj;
-                obj["msgid"] = ev.msgId;
-                obj["type"]   = ev.type;
-                obj["openid"] = ev.groupId;
-                obj["time"]   = QDateTime::currentSecsSinceEpoch();
-                obj["appid"]  = ev.appid;
-                g_config["zdcq"] = obj;
+                obj[QStringLiteral("msgid")] = ev.msgId;
+                obj[QStringLiteral("type")]   = ev.type;
+                obj[QStringLiteral("openid")] = ev.groupId;
+                obj[QStringLiteral("time")]   = QDateTime::currentSecsSinceEpoch();
+                obj[QStringLiteral("appid")]  = ev.appid;
+                g_config[QStringLiteral("zdcq")] = obj;
                 saveConfig();   // 必须同步写入磁盘
                 CloseHandle(pi.hProcess);
                 CloseHandle(pi.hThread);
@@ -1982,22 +1982,22 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
             }
 
 
-        return "启动失败（CreateProcess 返回错误）";
+        return QStringLiteral("启动失败（CreateProcess 返回错误）");
         #else
         // Linux：和「检查更新 → 前往下载」共用同一套更新逻辑（qcLinuxUpdateApply）
         const QString linuxPkgUrl = getLatestDownloadUrl();
         if (linuxPkgUrl.isEmpty()) {
-            return "未找到 Linux 版本的更新包，请检查仓库 release";
+            return QStringLiteral("未找到 Linux 版本的更新包，请检查仓库 release");
         }
 
         // 保存回复上下文（重启后由 zdcq 发「更新完成」）
         QJsonObject obj;
-        obj["msgid"]  = ev.msgId;
-        obj["type"]   = ev.type;
-        obj["openid"] = ev.groupId;
-        obj["time"]   = QDateTime::currentSecsSinceEpoch();
-        obj["appid"]  = ev.appid;
-        g_config["zdcq"] = obj;
+        obj[QStringLiteral("msgid")]  = ev.msgId;
+        obj[QStringLiteral("type")]   = ev.type;
+        obj[QStringLiteral("openid")] = ev.groupId;
+        obj[QStringLiteral("time")]   = QDateTime::currentSecsSinceEpoch();
+        obj[QStringLiteral("appid")]  = ev.appid;
+        g_config[QStringLiteral("zdcq")] = obj;
         saveConfig();   // 必须同步写入磁盘
 
         const QString linuxApplyErr = qcLinuxUpdateApply(linuxPkgUrl);
@@ -2009,75 +2009,75 @@ QString upadmin(AccountInfo *info,MessageEvent &ev)
         return QString(); // 成功
         #endif
     }
-    if(ev.msg=="关闭webui")
+    if(ev.msg==QStringLiteral("关闭webui"))
     {
         setA->set_webui(false);
-        return "已关闭webui";
+        return QStringLiteral("已关闭webui");
     }
-    if(ev.msg=="开启webui")
+    if(ev.msg==QStringLiteral("开启webui"))
     {
         setA->set_webui(true);
-        return "已开启webui";
+        return QStringLiteral("已开启webui");
     }
-    if(ev.msg=="botlist")
+    if(ev.msg==QStringLiteral("botlist"))
     {
         QString res;
-        res.append("#机器人列表🌴:\n");
+        res.append(QStringLiteral("#机器人列表🌴:\n"));
         for (const auto& bot : std::as_const(m_accounts)) {
-            QString status = bot->online ? "[在线](logout %1)" : "[离线](login %1)";
+            QString status = bot->online ? QStringLiteral("[在线](logout %1)") : QStringLiteral("[离线](login %1)");
             QString log;
             if(bot->unid.isEmpty())
             {
-                log = QString(">![#24px #24px](%1) %2(%3) %4\n").arg(bot->avatarPath,bot->nickname,bot->appid,status.arg(bot->appid));
+                log = QStringLiteral(">![#24px #24px](%1) %2(%3) %4\n").arg(bot->avatarPath,bot->nickname,bot->appid,status.arg(bot->appid));
             }else
-                log = QString(">![#24px #24px](https://thirdqq.qlogo.cn/qqapp/%1/%2/100) %3(%4) %5\n").arg(bot->appid,bot->unid,bot->nickname,bot->appid,status.arg(bot->appid));
+                log = QStringLiteral(">![#24px #24px](https://thirdqq.qlogo.cn/qqapp/%1/%2/100) %3(%4) %5\n").arg(bot->appid,bot->unid,bot->nickname,bot->appid,status.arg(bot->appid));
             res.append(log);
         }
-        res.append("#可用指令：\n[login](login {appid}) 登录指定机器人\n[logout](logout {appid}) 下线指定机器人\n"
-                   "[delbot](delbot {appid}) 删除一个机器人\n[addbot](addbot {appid,secret,type,markdown,wsIntents}) 添加一个机器人\n[boterr](boterr {appid}) 查看最后错误日志");
+        res.append(QStringLiteral("#可用指令：\n[login](login {appid}) 登录指定机器人\n[logout](logout {appid}) 下线指定机器人\n"
+                   "[delbot](delbot {appid}) 删除一个机器人\n[addbot](addbot {appid,secret,type,markdown,wsIntents}) 添加一个机器人\n[boterr](boterr {appid}) 查看最后错误日志"));
         return  res;
-    }else if(ev.msg.startsWith("boterr"))
+    }else if(ev.msg.startsWith(QStringLiteral("boterr")))
     {
         QString appid_str;
-        int cnt = extractParams(ev.msg, "boterr", 0, appid_str);
-        if (cnt == -1) return "boterr 缺少appid参数";
+        int cnt = extractParams(ev.msg, QStringLiteral("boterr"), 0, appid_str);
+        if (cnt == -1) return QStringLiteral("boterr 缺少appid参数");
         int appid = appid_str.toInt();
         if (g_CW.contains(appid))
         {
             auto *cw = g_CW[appid];
-            return "以下是机器人最后错误:\n> "+ cw->m_info->err+"\n\n如果是空代表无错误";
-        }else return "查看最后错误的appid 未添加在 账号列表";
-    }else if(ev.msg.startsWith("addadmin")){
+            return QStringLiteral("以下是机器人最后错误:\n> ")+ cw->m_info->err+QStringLiteral("\n\n如果是空代表无错误");
+        }else return QStringLiteral("查看最后错误的appid 未添加在 账号列表");
+    }else if(ev.msg.startsWith(QStringLiteral("addadmin"))){
         QString appid_str,user;
-        int cnt = extractParams(ev.msg, "boterr", 0, appid_str,user);
-        if (cnt <= 1) return "addadmin 缺少appid参数 或 ID 参数";
+        int cnt = extractParams(ev.msg, QStringLiteral("boterr"), 0, appid_str,user);
+        if (cnt <= 1) return QStringLiteral("addadmin 缺少appid参数 或 ID 参数");
         int appid = appid_str.toInt();
         int index = accinfo(appid);
-        if(index==-1) return "appid对应机器人不存在";
+        if(index==-1) return QStringLiteral("appid对应机器人不存在");
         QString &admin = m_accounts[index]->admin;
-        if(admin.contains(user)) return "对应id已经添加到 管理列表";
-        admin.append(" ");
+        if(admin.contains(user)) return QStringLiteral("对应id已经添加到 管理列表");
+        admin.append(QStringLiteral(" "));
         admin.append(user);
-        admin.replace("  "," ");
+        admin.replace(QStringLiteral("  "),QStringLiteral(" "));
         accountPage->saveAccounts( m_accounts[index].get());
-        return QString("添加 %1 为 %2 管理员").arg(user,m_accounts[index]->nickname);
+        return QStringLiteral("添加 %1 为 %2 管理员").arg(user,m_accounts[index]->nickname);
 
 
-    }else if(ev.msg.startsWith("deladmin")){
+    }else if(ev.msg.startsWith(QStringLiteral("deladmin"))){
         QString appid_str,user;
-        int cnt = extractParams(ev.msg, "boterr", 0, appid_str,user);
-        if (cnt <= 1) return "addadmin 缺少appid参数 或 ID 参数";
+        int cnt = extractParams(ev.msg, QStringLiteral("boterr"), 0, appid_str,user);
+        if (cnt <= 1) return QStringLiteral("addadmin 缺少appid参数 或 ID 参数");
         int appid = appid_str.toInt();
         int index = accinfo(appid);
-        if(index==-1) return "appid对应机器人不存在";
+        if(index==-1) return QStringLiteral("appid对应机器人不存在");
         QString &admin = m_accounts[index]->admin;
-        if(!admin.contains(user)) return "对应id不存在 管理列表";
+        if(!admin.contains(user)) return QStringLiteral("对应id不存在 管理列表");
 
         admin.remove(user);
-        admin.replace("  "," ");
-        admin.replace("  "," ");
+        admin.replace(QStringLiteral("  "),QStringLiteral(" "));
+        admin.replace(QStringLiteral("  "),QStringLiteral(" "));
         accountPage->saveAccounts( m_accounts[index].get());
-        return QString("从 %1 删除 %2 管理员").arg(m_accounts[index]->nickname,user);
+        return QStringLiteral("从 %1 删除 %2 管理员").arg(m_accounts[index]->nickname,user);
 
     }
     return QString();
@@ -2200,9 +2200,9 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
     if(ev.member_role>2){
 
         if(!info->cbl) return QString();
-        if(ev.msg=="#纯白铃铛" || ev.msg.startsWith("纯白铃") )
+        if(ev.msg==QStringLiteral("#纯白铃铛") || ev.msg.startsWith(QStringLiteral("纯白铃")) )
         {
-            return             "**普通权限**\n>[我的ID]() 获取ID\n>[代管列表]() 查看本群代管\n[修改昵称]() <新昵称>\n\n"
+            return             QStringLiteral("**普通权限**\n>[我的ID]() 获取ID\n>[代管列表]() 查看本群代管\n[修改昵称]() <新昵称>\n\n"
                     "**群管理**\n>"
                     "[踢]() <艾特> 移除某个成员\n>"
                     "[撤回]() <艾特> <条数> 可能有接口频率限制(不指定用户时撤回机器人)\n>"
@@ -2222,11 +2222,11 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
                     "[设置自动同意加群答案]()\n>"
                     "[开刷屏检测](设置刷屏检测) | [关刷屏检测](取消刷屏检测)\n>"
                     "[开自动撤回]() | [开自动撤回50]() | [关自动撤回]() 本群发出去的消息撤回(秒数在电脑端设；开自动撤回后面可跟任意百分比1~99，如[开自动撤回30]，不带数字=100%)\n>"
-                    "[开入群提示](设置入群提示) | [关入群提示](取消入群提示)\n>[开退群提示](设置退群提示) | [关退群提示](取消退群提示)\n\n---\n\n需要群主或者管理才能触发指令";
+                    "[开入群提示](设置入群提示) | [关入群提示](取消入群提示)\n>[开退群提示](设置退群提示) | [关退群提示](取消退群提示)\n\n---\n\n需要群主或者管理才能触发指令");
         }
         return QString();
     }
-    if(ev.msg=="#纯白铃铛" || ev.msg.startsWith("纯白铃"))
+    if(ev.msg==QStringLiteral("#纯白铃铛") || ev.msg.startsWith(QStringLiteral("纯白铃")))
     {
         int js=0,dll=0,dll32=0,python=0;
         for(const auto & p :std::as_const(m_pluginList))
@@ -2238,7 +2238,7 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
         }
         return
             QString(
-            "**普通权限**\n>[我的ID]() 获取ID\n>[代管列表]() 查看本群代管\n[修改昵称]() <新昵称>\n\n"
+            QStringLiteral("**普通权限**\n>[我的ID]() 获取ID\n>[代管列表]() 查看本群代管\n[修改昵称]() <新昵称>\n\n"
             "**群管理**\n>"
             "[踢]() <艾特> 移除某个成员\n>"
             "[撤回]() <艾特> <条数> 可能有接口频率限制(不指定用户时撤回机器人)\n>"
@@ -2302,92 +2302,92 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
             "**框架相关**\n"
             ">[#重启框架]()\n>[#更新框架]()\n"
 
-                       ">'<>'为必填 '{}'可选\n>以上指令需要艾特 机器人才能触发")
+                       ">'<>'为必填 '{}'可选\n>以上指令需要艾特 机器人才能触发"))
                         .arg(js).arg(dll).arg(dll32).arg(python)
 
-                        .arg(info->bai_qy.isEmpty() ? "未设置" : info->bai_qy,
-                 info->bai_sr.isEmpty() ? "未设置" : info->bai_sr,
-                 info->bai_sc.isEmpty() ? "未设置" : info->bai_sc);
+                        .arg(info->bai_qy.isEmpty() ? QStringLiteral("未设置") : info->bai_qy,
+                 info->bai_sr.isEmpty() ? QStringLiteral("未设置") : info->bai_sr,
+                 info->bai_sc.isEmpty() ? QStringLiteral("未设置") : info->bai_sc);
     }
-    if (ev.msg.contains("取")) {
-        QRegularExpression nonChinese("[^\\x{4E00}-\\x{9FA5}]");
+    if (ev.msg.contains(QStringLiteral("取"))) {
+        QRegularExpression nonChinese(QStringLiteral("[^\\x{4E00}-\\x{9FA5}]"));
         QString onlyChinese = ev.msg;
         onlyChinese.remove(nonChinese);  // 移除所有非基本汉字
-        if (onlyChinese == "取") {
-            return "```python\n"+ev.raw+"\n```";
+        if (onlyChinese == QStringLiteral("取")) {
+            return QStringLiteral("```python\n")+ev.raw+QStringLiteral("\n```");
         }
     }
     if(!ev.at_you) return QString();
 
-    if (ev.msg == "#插件列表") {
+    if (ev.msg == QStringLiteral("#插件列表")) {
         // 你已有的代码，保持不变
         QString res;
         res.reserve(1024);
-        res.append("**插件列表**\n");
+        res.append(QStringLiteral("**插件列表**\n"));
         for (int i = 0; i < m_pluginList.size(); ++i) {
             auto &p = m_pluginList[i];
-            res.append(">");
+            res.append(QStringLiteral(">"));
             res.append(QString::number(i));
-            res.append(".");
-            if (p.type == 0)  res.append("[Py] ");
-            else if (p.type == 1) res.append("[x64] ");
-            else if (p.type == 2) res.append("[x32] ");
-            else if (p.type == 3) res.append("[JS] ");
+            res.append(QStringLiteral("."));
+            if (p.type == 0)  res.append(QStringLiteral("[Py] "));
+            else if (p.type == 1) res.append(QStringLiteral("[x64] "));
+            else if (p.type == 2) res.append(QStringLiteral("[x32] "));
+            else if (p.type == 3) res.append(QStringLiteral("[JS] "));
             res.append(p.name);
 
             if (!p.appid.contains(ev.appid))
-                res.append(" [禁用](#插件禁用");
+                res.append(QStringLiteral(" [禁用](#插件禁用"));
             else
-                res.append(" [启用](#插件启用");
+                res.append(QStringLiteral(" [启用](#插件启用"));
             res.append(QString::number(i));
-            res.append(") ");
-            res.append("[卸载](#卸载插件");
+            res.append(QStringLiteral(") "));
+            res.append(QStringLiteral("[卸载](#卸载插件"));
             res.append(QString::number(i));
-            res.append(")\n");
+            res.append(QStringLiteral(")\n"));
         }
-        res.append("可用指令：\n[#插件列表]()\n>[#插件启用]() <序号>\n>[#插件禁用]()<序号>\n\n**需超管权限**\n>[#插件列表A]()\n>[#重载插件]() <序号>\n>[#启用插件]() <序号>\n>[#禁用插件]() <序号>\n>[#卸载插件]() <序号>\n>[#加载插件]() <路径>\n[#插件市场]()\n[#扫描插件]() 查看现有插件");
+        res.append(QStringLiteral("可用指令：\n[#插件列表]()\n>[#插件启用]() <序号>\n>[#插件禁用]()<序号>\n\n**需超管权限**\n>[#插件列表A]()\n>[#重载插件]() <序号>\n>[#启用插件]() <序号>\n>[#禁用插件]() <序号>\n>[#卸载插件]() <序号>\n>[#加载插件]() <路径>\n[#插件市场]()\n[#扫描插件]() 查看现有插件"));
         return res;
     }
-    if (ev.msg == "#插件列表A") {
+    if (ev.msg == QStringLiteral("#插件列表A")) {
         // 你已有的代码，保持不变
         QString res;
         res.reserve(1024);
-        res.append("**插件列表**\n");
+        res.append(QStringLiteral("**插件列表**\n"));
         for (int i = 0; i < m_pluginList.size(); ++i) {
             auto &p = m_pluginList[i];
-            res.append(">");
+            res.append(QStringLiteral(">"));
             res.append(QString::number(i));
-            res.append(".");
-            if (p.type == 0)  res.append("[Py] ");
-            else if (p.type == 1) res.append("[x64] ");
-            else if (p.type == 2) res.append("[x32] ");
-            else if (p.type == 3) res.append("[JS] ");
+            res.append(QStringLiteral("."));
+            if (p.type == 0)  res.append(QStringLiteral("[Py] "));
+            else if (p.type == 1) res.append(QStringLiteral("[x64] "));
+            else if (p.type == 2) res.append(QStringLiteral("[x32] "));
+            else if (p.type == 3) res.append(QStringLiteral("[JS] "));
             res.append(p.name);
 
             if (p.enabled)
-                res.append(" [禁用](#禁用插件");
+                res.append(QStringLiteral(" [禁用](#禁用插件"));
             else
-                res.append(" [启用](#启用插件");
+                res.append(QStringLiteral(" [启用](#启用插件"));
             res.append(QString::number(i));
-            res.append(") ");
-            res.append("[卸载](#卸载插件");
+            res.append(QStringLiteral(") "));
+            res.append(QStringLiteral("[卸载](#卸载插件"));
             res.append(QString::number(i));
-            res.append(")\n");
+            res.append(QStringLiteral(")\n"));
         }
-        res.append("可用指令：\n[#插件列表]() {当前bot}\n>[#插件启用]() <序号>\n>[#插件禁用]()<序号>\n\n**需超管权限**\n>[#插件列表A]()\n>[#重载插件]() <序号>\n>[#启用插件]() <序号>\n>[#禁用插件]() <序号>\n>[#卸载插件]() <序号>\n>[#加载插件]() <路径>\n[#插件市场]()\n[#扫描插件]() 查看现有插件");
+        res.append(QStringLiteral("可用指令：\n[#插件列表]() {当前bot}\n>[#插件启用]() <序号>\n>[#插件禁用]()<序号>\n\n**需超管权限**\n>[#插件列表A]()\n>[#重载插件]() <序号>\n>[#启用插件]() <序号>\n>[#禁用插件]() <序号>\n>[#卸载插件]() <序号>\n>[#加载插件]() <路径>\n[#插件市场]()\n[#扫描插件]() 查看现有插件"));
         return res;
     }
 
-    if (ev.msg.startsWith("#插件启用")) {
+    if (ev.msg.startsWith(QStringLiteral("#插件启用"))) {
 
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#插件启用", 0, index_ser);
-        if (cnt == -1) return "[插件启用] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#插件启用"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[插件启用] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
-        if(!m_pluginList[index].appid.contains(ev.appid)) return "当前插件已经对当前机器人是 启用状态";
+        if(!m_pluginList[index].appid.contains(ev.appid)) return QStringLiteral("当前插件已经对当前机器人是 启用状态");
         m_pluginList[index].appid.removeAll(ev.appid);
         pluginPage->savePlugins();
         /*
@@ -2396,25 +2396,25 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
 
         }, Qt::BlockingQueuedConnection); // 注意：使用 BlockingQueuedConnection 会阻塞当前线程直到 lambda 执行完毕
         */
-        return QString("已启用插件 %1").arg(m_pluginList[index].name);
+        return QStringLiteral("已启用插件 %1").arg(m_pluginList[index].name);
     }
-    if (ev.msg.startsWith("#插件禁用")) {
+    if (ev.msg.startsWith(QStringLiteral("#插件禁用"))) {
         QString index_ser;
-        int cnt = extractParams(ev.msg, "#插件禁用", 0, index_ser);
-        if (cnt == -1) return "[插件禁用] 缺少序号";
+        int cnt = extractParams(ev.msg, QStringLiteral("#插件禁用"), 0, index_ser);
+        if (cnt == -1) return QStringLiteral("[插件禁用] 缺少序号");
         int index = index_ser.toInt();
         if (index < 0 || index >= m_pluginList.size()) {
-            return QString("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
+            return QStringLiteral("错误：无效的插件序号，当前共 %1 个插件").arg(m_pluginList.size());
         }
-        if(m_pluginList[index].appid.contains(ev.appid)) return "当前插件已经对当前机器人是 禁用状态";
+        if(m_pluginList[index].appid.contains(ev.appid)) return QStringLiteral("当前插件已经对当前机器人是 禁用状态");
         m_pluginList[index].appid.append(ev.appid);
         pluginPage->savePlugins();
-        return  QString("已禁用插件 %1").arg(m_pluginList[index].name);
+        return  QStringLiteral("已禁用插件 %1").arg(m_pluginList[index].name);
     }
-    if (ev.msg== "数据统计") {
+    if (ev.msg== QStringLiteral("数据统计")) {
         return  info->StatT;
     }
-    if(ev.msg=="接口测试")
+    if(ev.msg==QStringLiteral("接口测试"))
     {
         QString resu;
 
@@ -2423,21 +2423,21 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
             resu.reserve(1024);
             QQBotClient *client = m_botClients[info->appid_int];
 
-            resu.append("\n\n**获取用户信息**\n>");
+            resu.append(QStringLiteral("\n\n**获取用户信息**\n>"));
             resu.append( client->get_groups_members(ev.groupId,ev.user));
 
-            resu.append("\n\n**获取群列表**\n>");
-            resu.append(client->get_groups_list(""));
+            resu.append(QStringLiteral("\n\n**获取群列表**\n>"));
+            resu.append(client->get_groups_list(QStringLiteral("")));
 
-            resu.append("\n\n**获取好友列表**\n>");
-            resu.append(client->get_users_list(""));
+            resu.append(QStringLiteral("\n\n**获取好友列表**\n>"));
+            resu.append(client->get_users_list(QStringLiteral("")));
 
-            resu.append("\n\n**获取群成员列表**\n>");
+            resu.append(QStringLiteral("\n\n**获取群成员列表**\n>"));
             resu.append(client->get_members_list(ev.groupId,QString()));
 
-            resu.append("\n\n**移除群成员**\n>");
+            resu.append(QStringLiteral("\n\n**移除群成员**\n>"));
             resu.append(client->del_members(ev.groupId,info->unid));
-            resu.append("\n\n**禁言列表**\n>");
+            resu.append(QStringLiteral("\n\n**禁言列表**\n>"));
             resu.append(client->getGroupRestrictChatSetting(ev.groupId));
 
 
@@ -2445,138 +2445,138 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
         }
         return resu;
     }
-    if(ev.msg=="取")
+    if(ev.msg==QStringLiteral("取"))
     {
         QJsonParseError err;
         QJsonDocument dom = QJsonDocument::fromJson(ev.raw.toUtf8(), &err);
         if (err.error == QJsonParseError::NoError && !dom.isNull()) {
             return dom.toJson(QJsonDocument::Indented);
         }
-        return "```json\n"+ ev.raw+"\n```\n";  // 若 ev.raw 是 QString，需要转为 QByteArray
+        return QStringLiteral("```json\n")+ ev.raw+QStringLiteral("\n```\n");  // 若 ev.raw 是 QString，需要转为 QByteArray
     }
-    if(ev.msg.startsWith("md"))
+    if(ev.msg.startsWith(QStringLiteral("md")))
     {
         QString text = ev.msg.mid(2).trimmed(); // 删除"md"并去除前导空白
-        if (text.startsWith("#python")) {
+        if (text.startsWith(QStringLiteral("#python"))) {
             text = python_code3(text, ev);
         }
         return text;
     }
-    if (ev.msg == "开启拟人" || ev.msg == "关闭拟人") {
+    if (ev.msg == QStringLiteral("开启拟人") || ev.msg == QStringLiteral("关闭拟人")) {
         if (ev.type != 0 && ev.type != 1) {
-            return "除群和频道外，其他类型无需手动操作";
+            return QStringLiteral("除群和频道外，其他类型无需手动操作");
         }
-        const bool turnOn = (ev.msg == "开启拟人");
+        const bool turnOn = (ev.msg == QStringLiteral("开启拟人"));
         auto *db = g_botdb.value(ev.appid, nullptr);
-        if (!db) return "操作失败：本地没有该机器人的数据库";
+        if (!db) return QStringLiteral("操作失败：本地没有该机器人的数据库");
         bool isEnabled = false;
         if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gr) {
                 // BIT_Ainiren：0=开 1=关
                 isEnabled = (gr.bitmap & BIT_Ainiren) == 0;
                 if (turnOn) gr.bitmap &= ~BIT_Ainiren;
                 else        gr.bitmap |= BIT_Ainiren;
-            })) return "操作失败：群数据库写入失败，请稍后重试";
-        if (turnOn) return isEnabled ? "本群已开启拟人，无需重复开启" : "拟人已开启";
-        return !isEnabled ? "本群未开启拟人，无需关闭" : "拟人已关闭";
+            })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+        if (turnOn) return isEnabled ? QStringLiteral("本群已开启拟人，无需重复开启") : QStringLiteral("拟人已开启");
+        return !isEnabled ? QStringLiteral("本群未开启拟人，无需关闭") : QStringLiteral("拟人已关闭");
     }
 
-    if(ev.msg=="addbot2")
+    if(ev.msg==QStringLiteral("addbot2"))
     {
 
         QQBindLogin::instance().start([ev](bool ok, const QString& sid, const QString& qrUrl, const QString& err) {
             auto *c= m_botClients [ev.appid];
 
             if (ok) {
-                QString text = R"(<@%1> 请在60秒内点击按钮登录\n然后没有任何反馈 发送 [纯白铃]() 看看？ 前提这个指令是开的#b:#{"keyboard":{"content":{"rows":[{"buttons":[{"action":{"data":"%2","permission":{"type":2},"type":0,"unsupport_tips":"不支持"},"id":"1","render_data":{"label":"点我登录","style":1,"visited_label":"你已点击"}}]}]}}}#b:#)";
+                QString text = QStringLiteral(R"(<@%1> 请在60秒内点击按钮登录\n然后没有任何反馈 发送 [纯白铃]() 看看？ 前提这个指令是开的#b:#{"keyboard":{"content":{"rows":[{"buttons":[{"action":{"data":"%2","permission":{"type":2},"type":0,"unsupport_tips":"不支持"},"id":"1","render_data":{"label":"点我登录","style":1,"visited_label":"你已点击"}}]}]}}}#b:#)");
                 text = text.arg(ev.user,qrUrl);
-                c->send_msgAsync(ev.type,ev.groupId,"[ADDBOT]",text,ev.msgId);
+                c->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[ADDBOT]"),text,ev.msgId);
                return;
             }
-            QString text = "获取登录二维码失败";
-            c->send_msgAsync(ev.type,ev.groupId,"[ADDBOT]",text,ev.msgId);
+            QString text = QStringLiteral("获取登录二维码失败");
+            c->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[ADDBOT]"),text,ev.msgId);
             return ;
         });
-        return "*";
+        return QStringLiteral("*");
     }
-    else if(ev.msg.startsWith("addbot"))
+    else if(ev.msg.startsWith(QStringLiteral("addbot")))
     {
         //[addbot]() <appid> <secret> "
         QString appid_str,secret,lonin_type,emd,ev2;
-        int cnt = extractParams(ev.msg, "addbot", 0, appid_str,secret);
-        if (cnt <= 1) return "login 缺少appid参数 secret 不想输入 发送[addbot2]() 扫码登录";
+        int cnt = extractParams(ev.msg, QStringLiteral("addbot"), 0, appid_str,secret);
+        if (cnt <= 1) return QStringLiteral("login 缺少appid参数 secret 不想输入 发送[addbot2]() 扫码登录");
         int appid = appid_str.toInt();
 
         if (g_CW.contains(appid))
         {
-            return "机器人已经存在 不能重复添加";
+            return QStringLiteral("机器人已经存在 不能重复添加");
         }
-        addbot(appid_str.toInt(),secret,0,"1",0);
-        return "添加成功";
+        addbot(appid_str.toInt(),secret,0,QStringLiteral("1"),0);
+        return QStringLiteral("添加成功");
     }
-    else if(ev.msg.startsWith("login"))
+    else if(ev.msg.startsWith(QStringLiteral("login")))
     {
         QString appid_str;
-        int cnt = extractParams(ev.msg, "login", 0, appid_str);
-        if (cnt == -1) return "login 缺少appid参数";
+        int cnt = extractParams(ev.msg, QStringLiteral("login"), 0, appid_str);
+        if (cnt == -1) return QStringLiteral("login 缺少appid参数");
         int appid = appid_str.toInt();
 
         if (g_CW.contains(appid))
         {
             auto *cw = g_CW[appid];
-            if(cw->m_info->online) return "机器人已经在线 无须重复登录";
+            if(cw->m_info->online) return QStringLiteral("机器人已经在线 无须重复登录");
             if(!cw->m_info->admin.contains(ev.user) ){
-                if(ev.member_role!=1) return "你非该机器人管理员 或者超管 不能执行删除";
+                if(ev.member_role!=1) return QStringLiteral("你非该机器人管理员 或者超管 不能执行删除");
             }
             QMetaObject::invokeMethod(qApp, [=]() {
                 cw->onLoginButton();
             });
             doWork(1000);
             if(cw->m_info->err.isEmpty())
-                return QString("#提交登录\n请发送 [botlist]() 获取登录状态\n[boterr](boterr %1) 查看最后错误").arg(appid);
-            return QString("#提交登录\n请发送 [botlist]() 获取登录状态\n[boterr](boterr %1) 查看最后错误\n疑似登录错误：\n>%2").arg(appid).arg(cw->m_info->err);
+                return QStringLiteral("#提交登录\n请发送 [botlist]() 获取登录状态\n[boterr](boterr %1) 查看最后错误").arg(appid);
+            return QStringLiteral("#提交登录\n请发送 [botlist]() 获取登录状态\n[boterr](boterr %1) 查看最后错误\n疑似登录错误：\n>%2").arg(appid).arg(cw->m_info->err);
         }else
         {
-            return "要登录的 appid 在框架账号列表不存在";
+            return QStringLiteral("要登录的 appid 在框架账号列表不存在");
         }
-    }else if(ev.msg.startsWith("logout"))
+    }else if(ev.msg.startsWith(QStringLiteral("logout")))
     {
         QString appid_str;
-        int cnt = extractParams(ev.msg,"logout", 0, appid_str);
-        if (cnt == -1) return "login 缺少appid参数";
+        int cnt = extractParams(ev.msg,QStringLiteral("logout"), 0, appid_str);
+        if (cnt == -1) return QStringLiteral("login 缺少appid参数");
         int appid = appid_str.toInt();
         if (g_CW.contains(appid))
         {
             auto *cw = g_CW[appid];
-            if(!cw->m_info->online) return "机器人未在线 无须下线";
+            if(!cw->m_info->online) return QStringLiteral("机器人未在线 无须下线");
             if(!cw->m_info->admin.contains(ev.user) ){
-                if(ev.member_role!=1) return "你非该机器人管理员 或者超管 不能执行删除";
+                if(ev.member_role!=1) return QStringLiteral("你非该机器人管理员 或者超管 不能执行删除");
             }
             QMetaObject::invokeMethod(qApp, [=]() {
                 cw->onLoginButton();
             });
-            return "下线成功 请发送 [botlist]() 获取登录状态";
-        }else return "要下线的 appid 在框架账号列表不存在";
+            return QStringLiteral("下线成功 请发送 [botlist]() 获取登录状态");
+        }else return QStringLiteral("要下线的 appid 在框架账号列表不存在");
 
-    }else if(ev.msg.startsWith("delbot"))
+    }else if(ev.msg.startsWith(QStringLiteral("delbot")))
     {
         QString appid_str;
-        int cnt = extractParams(ev.msg, "delbot", 0, appid_str);
-        if (cnt == -1) return "delbot 缺少appid参数";
+        int cnt = extractParams(ev.msg, QStringLiteral("delbot"), 0, appid_str);
+        if (cnt == -1) return QStringLiteral("delbot 缺少appid参数");
         int appid = appid_str.toInt();
 
         if (g_CW.contains(appid))
         {
             auto *cw = g_CW[appid];
             if(!cw->m_info->admin.contains(ev.user) ){
-                if(ev.member_role!=1) return "你非该机器人管理员 或者超管 不能执行删除";
+                if(ev.member_role!=1) return QStringLiteral("你非该机器人管理员 或者超管 不能执行删除");
             }
 
             QMetaObject::invokeMethod(qApp, [=]() {
                 accountPage->onDeleteAccount(appid);
             });
-            return "删除成功";
+            return QStringLiteral("删除成功");
         }
-        return "删除失败 appid 不存在";
+        return QStringLiteral("删除失败 appid 不存在");
     }
     QString res = handleMessage(ev,info);
     if(!res.isEmpty()){
@@ -2600,16 +2600,16 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
     //t.start();
     QString text,ret;
     ret = keyword->match(info->appid_int,ev.msg);
-    if(ret == "*") return;
+    if(ret == QStringLiteral("*")) return;
     if(!ret.isEmpty())
     {
         if(m_botClients.contains(info->appid_int))
         {
-            if(ret.startsWith("#python")) ret = python_code(ret,ev);
+            if(ret.startsWith(QStringLiteral("#python"))) ret = python_code(ret,ev);
             if(!ret.isEmpty())
             {
                 QQBotClient *client = m_botClients[info->appid_int];
-                if(text.isEmpty()) text = "[关键词匹配]";
+                if(text.isEmpty()) text = QStringLiteral("[关键词匹配]");
                 client->send_msgAsync(ev.type,ev.groupId,text,ret,ev.msgId);
                 return;
             }
@@ -2623,19 +2623,19 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
         ret = admin_zl(info,ev); //机器人管理
     if(ret.isEmpty())
         ret = schedule->ppzl(ev,text,info);
-    if(ret=="*") return ;
+    if(ret==QStringLiteral("*")) return ;
     if(!ret.isEmpty())
     {
         QQBotClient *client = m_botClients[info->appid_int];
-        client->send_msgAsync(ev.type,ev.groupId,"[私有指令]",ret,ev.msgId);
+        client->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有指令]"),ret,ev.msgId);
         return;
     }
     ret =ruqunhy(info,ev);
-    if(ret=="!!!!") return ; //命中违禁词处罚了
-    if(!ret.isEmpty() && ret!="*")
+    if(ret==QStringLiteral("!!!!")) return ; //命中违禁词处罚了
+    if(!ret.isEmpty() && ret!=QStringLiteral("*"))
     {
         QQBotClient *client = m_botClients[info->appid_int];
-        client->send_msgAsync(ev.type,ev.groupId,"[入群提示]",ret,ev.msgId);
+        client->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[入群提示]"),ret,ev.msgId);
         return;
     }
     ret = ai_ui->Ai_qx(info,ev);
@@ -2650,11 +2650,11 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
         }
     }
 
-    if(ret=="*") return;
+    if(ret==QStringLiteral("*")) return;
     if(!ret.isEmpty())
     {
         QQBotClient *client = m_botClients[info->appid_int];
-        if(text.isEmpty()) text = "[Ai]";
+        if(text.isEmpty()) text = QStringLiteral("[Ai]");
         client->send_msgAsync(ev.type,ev.groupId,text,ret,ev.msgId);
         return;
     }
@@ -3073,7 +3073,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
 
         if(admin)
         {
-            if (ev.msg.startsWith("添加本群代管"))
+            if (ev.msg.startsWith(QStringLiteral("添加本群代管")))
             {
                 // 整句只能是「添加本群代管 + 一个 @人 / 32位openid / 数字id」，多一个字当聊天
                 const QString QID = matchAtCmd(ev.msg, QStringLiteral("添加本群代管"), true);
@@ -3087,11 +3087,11 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     id =  db->getOrUpdateUser(QID,text);
                 }
 
-                if(id<=0) return QString("添加的ID：#1 异常 可能从来没记录该用户 请让该用户发言一次").arg(id);
+                if(id<=0) return QStringLiteral("添加的ID：#1 异常 可能从来没记录该用户 请让该用户发言一次").arg(id);
                 for (int i = 0; i < 20; ++i) {
                     if (ev.qid[i] == id) {
 
-                        return QString("该ID:%1 已经添加在代管列表").arg(id);
+                        return QStringLiteral("该ID:%1 已经添加在代管列表").arg(id);
                     }
 
                 }
@@ -3102,13 +3102,13 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     if (ev.qid[i] == 0) {
                         gid.qid[i]=id;
                         db->addGroup(ev.groupId, gid);
-                        return "添加代管成功 该用户目前可以使用机器人 管理员指令";
+                        return QStringLiteral("添加代管成功 该用户目前可以使用机器人 管理员指令");
                     }
 
                 }
-                return "添加代管失败 代管上线20位 已经达到上限制";
+                return QStringLiteral("添加代管失败 代管上线20位 已经达到上限制");
             }
-            if (ev.msg.startsWith("删除本群代管"))
+            if (ev.msg.startsWith(QStringLiteral("删除本群代管")))
             {
                 // 同添加：整句只能是「删除本群代管 + 一个目标」
                 const QString QID = matchAtCmd(ev.msg, QStringLiteral("删除本群代管"), true);
@@ -3121,7 +3121,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     id =  db->getOrUpdateUser(QID,text);
                 }
 
-                if(id<=0) return QString("添加的ID：#1 异常 可能从来没记录该用户 请让该用户发言一次").arg(id);
+                if(id<=0) return QStringLiteral("添加的ID：#1 异常 可能从来没记录该用户 请让该用户发言一次").arg(id);
                 for (int i = 0; i < 20; ++i) {
                     if (ev.qid[i] == id) {
                         auto *db = g_botdb[info->appid_int];
@@ -3129,62 +3129,62 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         db->getGroupInfo(ev.groupId, gid);
                         gid.qid[i]=0;
                         db->addGroup(ev.groupId, gid);
-                        return "删除代管成功";
+                        return QStringLiteral("删除代管成功");
 
                     }
 
                 }
-                return QString("该ID:%1 不存在在代管列表").arg(id);
+                return QStringLiteral("该ID:%1 不存在在代管列表").arg(id);
             }
 
         }else if(ev.member_role==4 || ev.member_role==5)
         {
-            if (ev.msg.startsWith("添加本群代管"))  return "添加本群代管 这个指令只有群主才能使用";
-            if (ev.msg.startsWith("删除本群代管")) return "删除本群代管 这个指令只有群主才能使用";
+            if (ev.msg.startsWith(QStringLiteral("添加本群代管")))  return QStringLiteral("添加本群代管 这个指令只有群主才能使用");
+            if (ev.msg.startsWith(QStringLiteral("删除本群代管"))) return QStringLiteral("删除本群代管 这个指令只有群主才能使用");
             admin =true;
         }
         if (admin) {
-            if (ev.msg == "本群状态")
+            if (ev.msg == QStringLiteral("本群状态"))
             {
                 QString text;
                 text.reserve(256);
-                text.append("已开启状态\n>");
-                text.append(ev.bitmap & BIT_ruqun ? "❌" : "✅"); //这两个 0是开
-                text.append("入群提示\n>");
-                text.append(ev.bitmap & BIT_tuiqun ? "❌" : "✅");
-                text.append("退群提示\n>");
-                text.append(ev.bitmap & BIT_SHUA_P ? "✅" : "❌");
-                text.append("刷屏检测\n>");
-                text.append(ev.bitmap & BIT_Ainiren ? "✅" : "❌");
-                text.append("AI拟人\n>");
-                text.append(ev.bitmap & BIT_AI_BAI ? "❌" : "✅");
-                text.append("AI白名单\n>");
-                text.append(ev.bitmap & BIT_RUQUN_YZ ? "✅" : "❌");
-                text.append("入群验证\n>");
-                text.append(ev.bitmap & BIT_AUTO_JOJN_KG ? "✅" : "❌");
-                text.append("入群申请提示\n>");
+                text.append(QStringLiteral("已开启状态\n>"));
+                text.append(ev.bitmap & BIT_ruqun ? QStringLiteral("❌") : QStringLiteral("✅")); //这两个 0是开
+                text.append(QStringLiteral("入群提示\n>"));
+                text.append(ev.bitmap & BIT_tuiqun ? QStringLiteral("❌") : QStringLiteral("✅"));
+                text.append(QStringLiteral("退群提示\n>"));
+                text.append(ev.bitmap & BIT_SHUA_P ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("刷屏检测\n>"));
+                text.append(ev.bitmap & BIT_Ainiren ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("AI拟人\n>"));
+                text.append(ev.bitmap & BIT_AI_BAI ? QStringLiteral("❌") : QStringLiteral("✅"));
+                text.append(QStringLiteral("AI白名单\n>"));
+                text.append(ev.bitmap & BIT_RUQUN_YZ ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("入群验证\n>"));
+                text.append(ev.bitmap & BIT_AUTO_JOJN_KG ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("入群申请提示\n>"));
                 // 自动撤回：每群自定义百分比优先；否则两位挡位（0=未设 1=全部 2=75% 3=50%）
                 const int rcPct = recallCustomPercent(ev.bitmap);
                 const int reclv = recallLevelFromBitmap(ev.bitmap);
                 const int rcShow = rcPct > 0 ? qMin(rcPct, 100)
                                              : (reclv > 0 ? recallLevelPercent(reclv) : 0);
-                text.append(rcShow > 0 ? "✅" : "❌");
-                text.append("自动撤回");
-                if (rcShow > 0) text.append(QString("(%1%)").arg(rcShow));
-                text.append("\n>");
-                text.append(ev.bitmap & BIT_AUTO_JOJN ? "✅" : "❌");
-                text.append("自动同意入群..");
+                text.append(rcShow > 0 ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("自动撤回"));
+                if (rcShow > 0) text.append(QStringLiteral("(%1%)").arg(rcShow));
+                text.append(QStringLiteral("\n>"));
+                text.append(ev.bitmap & BIT_AUTO_JOJN ? QStringLiteral("✅") : QStringLiteral("❌"));
+                text.append(QStringLiteral("自动同意入群.."));
                 if(g_botdb.contains(ev.appid)){
                     auto *db = g_botdb[ev.appid];
                     GroupRecord2 gid;
                     db->getGroupInfo(ev.groupId,gid);
                     text.append(QString::number(gid.autoref.size()));
                 }
-                text.append("\n\n关键词撤回 不在计划内");
+                text.append(QStringLiteral("\n\n关键词撤回 不在计划内"));
                 return text;
             }
 
-            if (ev.msg == "获取加群列表")
+            if (ev.msg == QStringLiteral("获取加群列表"))
             {
                 if(!ev.bot_admin) return wuqx;
                 auto *c = m_botClients[ev.appid];
@@ -3193,44 +3193,44 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 QJsonParseError parseError;
                 QJsonDocument doc = QJsonDocument::fromJson(js.toUtf8(), &parseError);
                 if (parseError.error != QJsonParseError::NoError) {
-                    return "❌ 获取加群列表失败，可能接口超过调用频率";
+                    return QStringLiteral("❌ 获取加群列表失败，可能接口超过调用频率");
                 }
 
                 QJsonObject root = doc.object();
-                QJsonArray list = root["list"].toArray();
+                QJsonArray list = root[QStringLiteral("list")].toArray();
                 int count = list.size();
 
                 // 构建回复文本（预分配空间）
                 QString text;
 
                 text.reserve(100 + count * 100);
-                if(count == 0 && js.contains("admin"))
+                if(count == 0 && js.contains(QStringLiteral("admin")))
                 {
-                    text = "📋 **加群申请列表**\n非管理员无法获取 或 频率超限 .."+js;
+                    text = QStringLiteral("📋 **加群申请列表**\n非管理员无法获取 或 频率超限 ..")+js;
                 }
                 else if (count == 0) {
-                    text = "📋 **加群申请列表**\n当前暂无加群申请。";
+                    text = QStringLiteral("📋 **加群申请列表**\n当前暂无加群申请。");
                 } else {
-                    text += "📋 **加群申请列表**\n";
+                    text += QStringLiteral("📋 **加群申请列表**\n");
                     for (int i = 0; i < count; ++i) {
                         QJsonObject item = list[i].toObject();
-                        QString username = item["member_openid"].toString();
-                        QString applyAt = item["apply_at"].toString();
+                        QString username = item[QStringLiteral("member_openid")].toString();
+                        QString applyAt = item[QStringLiteral("apply_at")].toString();
                         //QString id = item["join_request_id"].toString();
-                        text += QString("> **%1** 申请时间：`%2`\n")
+                        text += QStringLiteral("> **%1** 申请时间：`%2`\n")
                                     .arg(username, applyAt);
                     }
                     // 可选：添加下一页游标（如果需要）
-                    text.append("\n[一键同意](一键同意加群) 每次处理30个");
-                    QString nextCursor = root["next_cursor"].toString();
+                    text.append(QStringLiteral("\n[一键同意](一键同意加群) 每次处理30个"));
+                    QString nextCursor = root[QStringLiteral("next_cursor")].toString();
                     if (!nextCursor.isEmpty()) {
-                        text += QString("\n📌 下一页游标：`%1`").arg(nextCursor);
+                        text += QStringLiteral("\n📌 下一页游标：`%1`").arg(nextCursor);
                     }
                 }
 
                 return text;
             }
-            if (ev.msg == "一键同意加群")
+            if (ev.msg == QStringLiteral("一键同意加群"))
             {
                 if(!ev.bot_admin) return wuqx;
                 auto *c = m_botClients[ev.appid];
@@ -3240,54 +3240,54 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 QJsonParseError parseError;
                 QJsonDocument doc = QJsonDocument::fromJson(js.toUtf8(), &parseError);
                 if (parseError.error != QJsonParseError::NoError) {
-                    return "❌ 获取加群列表失败，可能接口超过调用频率";
+                    return QStringLiteral("❌ 获取加群列表失败，可能接口超过调用频率");
                 }
 
                 QJsonObject root = doc.object();
-                QJsonArray list = root["list"].toArray();
+                QJsonArray list = root[QStringLiteral("list")].toArray();
                 int count = list.size();
-                if(count == 0 && js.contains("admin"))
+                if(count == 0 && js.contains(QStringLiteral("admin")))
                 {
-                    return "📋 **加群申请列表**\n非管理员无法获取 或 频率超限";
+                    return QStringLiteral("📋 **加群申请列表**\n非管理员无法获取 或 频率超限");
                 }
                 if (count == 0) {
-                    return "📋 当前没有待处理的加群申请。";
+                    return QStringLiteral("📋 当前没有待处理的加群申请。");
                 }
                 // 遍历所有申请，逐个同意
                 for (const QJsonValue &val : std::as_const(list)) {
                     QJsonObject item = val.toObject();
-                    QString joinRequestId = item["join_request_id"].toString();
-                    QString memberOpenid = item["member_openid"].toString();
-                    QString username = item["username"].toString();
+                    QString joinRequestId = item[QStringLiteral("join_request_id")].toString();
+                    QString memberOpenid = item[QStringLiteral("member_openid")].toString();
+                    QString username = item[QStringLiteral("username")].toString();
                     c->approveGroupJoinRequest(ev.groupId,memberOpenid,true,joinRequestId,QString(),false,[](auto, auto){ return; });
                 }
 
                 // 立即回复用户，表示开始处理
-                return QString("✅ 共 %1 条加群申请，已开始逐一同处理，如果没处理代表 接口频率限制 每分钟只处理60个").arg(count);
+                return QStringLiteral("✅ 共 %1 条加群申请，已开始逐一同处理，如果没处理代表 接口频率限制 每分钟只处理60个").arg(count);
             }
-            if (ev.msg.startsWith("同意加群"))
+            if (ev.msg.startsWith(QStringLiteral("同意加群")))
             {
                 if(!ev.bot_admin) return wuqx;
                 QString QID,joinRequestId;
                 QString text = ev.msg;
-                text.remove("同意加群");
+                text.remove(QStringLiteral("同意加群"));
                 text = text.trimmed();
-                QStringList list = text.split(" ");
+                QStringList list = text.split(QStringLiteral(" "));
 
-                if(list.size()<2) return "参数不满足 指令 同意加群 userid RequestId";
+                if(list.size()<2) return QStringLiteral("参数不满足 指令 同意加群 userid RequestId");
                 auto *c = m_botClients[ev.appid];
                  c->approveGroupJoinRequest(ev.groupId,list[0],true,list[1],QString(),false,[c,ev](const QString &resp, auto){
-                    if(resp!="{}"){
+                    if(resp!=QStringLiteral("{}")){
                         QString text = resp;
-                        c->send_messages(ev.type,ev.groupId,"[同意加群]",text,ev.msgId);
+                        c->send_messages(ev.type,ev.groupId,QStringLiteral("[同意加群]"),text,ev.msgId);
                         return ;
                     }
-                    QString text = "同意加群成功";
-                    c->send_messages(ev.type,ev.groupId,"[同意加群]",text,ev.msgId);
+                    QString text = QStringLiteral("同意加群成功");
+                    c->send_messages(ev.type,ev.groupId,QStringLiteral("[同意加群]"),text,ev.msgId);
                     return ;
                 });
             }
-            if (ev.msg == "禁言列表")
+            if (ev.msg == QStringLiteral("禁言列表"))
             {
                  if(!ev.bot_admin) return wuqx;
                 auto *c = m_botClients[ev.appid];
@@ -3296,33 +3296,33 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 QJsonDocument doc = QJsonDocument::fromJson(js.toUtf8(), &parseError);
                 if (parseError.error != QJsonParseError::NoError) {
 
-                    return "❌ 获取禁言列表失败，可能接口超过调用频率";
+                    return QStringLiteral("❌ 获取禁言列表失败，可能接口超过调用频率");
                 }
                 QJsonObject root = doc.object();
-                QJsonObject globalRule = root["global_rule"].toObject();
-                QString mode = globalRule["mode"].toString();
-                const QJsonArray members = root["members"].toArray();
+                QJsonObject globalRule = root[QStringLiteral("global_rule")].toObject();
+                QString mode = globalRule[QStringLiteral("mode")].toString();
+                const QJsonArray members = root[QStringLiteral("members")].toArray();
                 int memberCount = members.size();
                 int estimatedSize = 100 + memberCount * 80;
                 QString reply;
                 reply.reserve(estimatedSize);
 
                 // 3. 构建回复文本（不用数组容器）
-                reply += "📋 **禁言列表**\n";
+                reply += QStringLiteral("📋 **禁言列表**\n");
 
                 if (memberCount == 0) {
-                    reply += "当前群组没有禁言成员，也未开启全局禁言。";
+                    reply += QStringLiteral("当前群组没有禁言成员，也未开启全局禁言。");
                 } else if(memberCount == 0 ){
-                    if (mode != "none") {
-                        reply += "🔒 **全局禁言模式**：`" + mode + "`\n";
+                    if (mode != QStringLiteral("none")) {
+                        reply += QStringLiteral("🔒 **全局禁言模式**：`") + mode + QStringLiteral("`\n");
                     }
                     if (memberCount > 0) {
-                        reply += "📌 **被禁言成员**：";
+                        reply += QStringLiteral("📌 **被禁言成员**：");
                         for (const QJsonValue &val : members) {
                             QJsonObject member = val.toObject();
-                            QString member_openid = member["member_openid"].toString();
-                            QString expireAt = member["mute_expire_at"].toString();
-                            reply += "\n>**"+expireAt+"**\n><@"+member_openid+"> | [解禁](解禁 "+member_openid+")";
+                            QString member_openid = member[QStringLiteral("member_openid")].toString();
+                            QString expireAt = member[QStringLiteral("mute_expire_at")].toString();
+                            reply += QStringLiteral("\n>**")+expireAt+QStringLiteral("**\n><@")+member_openid+QStringLiteral("> | [解禁](解禁 ")+member_openid+QStringLiteral(")");
                         }
                     }
                 }
@@ -3330,39 +3330,39 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             }
             // 只认整句：「踢 <@某人>」/「<@某人> 踢」/「踢 32位id」。
             // 聊天里带个「踢」字、或者后面多写一个字都不算（matchAtCmd 里两条正则都带 ^…$）。
-            if (ev.msg.contains("踢")) {
+            if (ev.msg.contains(QStringLiteral("踢"))) {
 
                 const QString QID = matchAtCmd(ev.msg, QStringLiteral("踢"));
                 if (QID.isEmpty()) return QString();      // 不是命令 → 当聊天放过去，别插嘴
                 if (!ev.bot_admin) {
                     return wuqx;
                 }
-                return QString("确认移除该成员 发送 [确认移除](#确认移除%1) 移除该成员").arg(QID);
+                return QStringLiteral("确认移除该成员 发送 [确认移除](#确认移除%1) 移除该成员").arg(QID);
             }
             // ---------- #确认移除 命令处理 ----------
-            if (ev.msg.startsWith("#确认移除")) {
+            if (ev.msg.startsWith(QStringLiteral("#确认移除"))) {
 
                 if (!ev.bot_admin) {
                     return wuqx;
                 }
                 QString trimmed = ev.msg.trimmed();
-                static const QRegularExpression re("^#确认移除\\s*([0-9a-fA-F]{32})$");
+                static const QRegularExpression re(QStringLiteral("^#确认移除\\s*([0-9a-fA-F]{32})$"));
                 QRegularExpressionMatch match = re.match(trimmed);
                 if (!match.hasMatch()) {
-                    return "确认移除命令格式错误：请使用“#确认移除”+32位十六进制ID，例如“#确认移除 a1b2c3d4...”";
+                    return QStringLiteral("确认移除命令格式错误：请使用“#确认移除”+32位十六进制ID，例如“#确认移除 a1b2c3d4...”");
                 }
                 QString QID = match.captured(1);
                 auto *c = m_botClients[ev.appid];
                 c->del_members(ev.groupId,QID,false,[c,ev](const QString &resp,auto){
-                    QString text = "移除成功";
-                    if(!resp.contains("success")) text = "移除失败 结果:"+resp;
+                    QString text = QStringLiteral("移除成功");
+                    if(!resp.contains(QStringLiteral("success"))) text = QStringLiteral("移除失败 结果:")+resp;
 
-                    c->send_msgAsync(ev.type,ev.groupId,"[纯白铃]",text,ev.msgId);
+                    c->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[纯白铃]"),text,ev.msgId);
                 });
-                return "*";
+                return QStringLiteral("*");
             }
 
-            if (ev.msg.contains("禁言")) {
+            if (ev.msg.contains(QStringLiteral("禁言"))) {
                 // ⚠ 先解析再判权限：反过来的话，机器人不是管理员时，管理员在群里
                 //    聊到「禁言」两个字（「禁言是什么意思」）就会被糊一句无权限。
                 auto [QID, sj] = parseBanCommand(ev.msg);
@@ -3372,23 +3372,23 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 }
                 if(!ev.bot_admin) return wuqx;
                 if (sj == -2) {
-                    return "[禁言] 未知的时间单位，支持：秒、分钟、月";
+                    return QStringLiteral("[禁言] 未知的时间单位，支持：秒、分钟、月");
                 }
 
                 auto *c = m_botClients[ev.appid];
                 QString res = c->setGroupRestrictChatSetting(ev.groupId, QID, sj,[c,ev](const QString resp,QNetworkReply::NetworkError err){
-                    QString text = (resp == "{}" ? "禁言成功" : "禁言失败，可能无权限.." + resp);
-                    c->send_msgAsync(ev.type,ev.groupId,"[禁言某人]",text,ev.msgId);
+                    QString text = (resp == QStringLiteral("{}") ? QStringLiteral("禁言成功") : QStringLiteral("禁言失败，可能无权限..") + resp);
+                    c->send_msgAsync(ev.type,ev.groupId,QStringLiteral("[禁言某人]"),text,ev.msgId);
 
                 });
-                return "*"; //异步 这里不返回消息
+                return QStringLiteral("*"); //异步 这里不返回消息
             }
-            if (ev.msg.startsWith("免验证")) {
+            if (ev.msg.startsWith(QStringLiteral("免验证"))) {
                 // 整句必须是「免验证 + @某人 / 32位id」，后面多写一个字就当聊天
                 const QString qid = matchAtCmd(ev.msg, QStringLiteral("免验证"));
                 if (qid.isEmpty()) return QString();
                 if (qid.size()!=32) {
-                    return "错误的 id 不是 32字节hex";
+                    return QStringLiteral("错误的 id 不是 32字节hex");
                 }
                 auto *db = g_botdb[info->appid_int];
                 GroupRecord2 gid;
@@ -3405,12 +3405,12 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         auto *c = m_botClients[ev.appid];
                         c->setGroupRestrictChatSetting(ev.groupId,qid,0,[](auto,auto){});
 
-                        return "免验证成功";
+                        return QStringLiteral("免验证成功");
                     }
                 }
-                return "免验证失败 该用户不再验证列表 如果需要解除禁言 发送 [解禁]() + 艾特 指令";
+                return QStringLiteral("免验证失败 该用户不再验证列表 如果需要解除禁言 发送 [解禁]() + 艾特 指令");
             }
-            if (ev.msg.contains("解禁"))
+            if (ev.msg.contains(QStringLiteral("解禁")))
             {
                 // 整句必须是「解禁 + @某人 / 32位id」。用 matchAtCmd 锚定开头，聊天里带个「解禁」
                 // 不会再拿一串聊天文字去调解禁接口；「一键解禁」也不在这（它下面有 == 分支）。
@@ -3419,59 +3419,59 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 if(!ev.bot_admin) return wuqx;
                 auto *c = m_botClients[ev.appid];
                 QString res = c->setGroupRestrictChatSetting(ev.groupId,QID,0);
-                if(res=="{}")
+                if(res==QStringLiteral("{}"))
                 {
-                    return "解除成功";
+                    return QStringLiteral("解除成功");
                 }
-                return "解除失败可能无权限.."+res;
+                return QStringLiteral("解除失败可能无权限..")+res;
             }
-            if (ev.msg == "一键解禁")
+            if (ev.msg == QStringLiteral("一键解禁"))
             {
                 if(!ev.bot_admin) return wuqx;
                 auto *c = m_botClients[ev.appid];
-                QString immediateReply = "⏳ 正在执行一键解禁，请稍候...";
+                QString immediateReply = QStringLiteral("⏳ 正在执行一键解禁，请稍候...");
                 c->getGroupRestrictChatSetting(ev.groupId, [=](const QString& jsonStr, QNetworkReply::NetworkError err) {
                     if (err != QNetworkReply::NoError) {
-                        QString text = "❌ 获取禁言列表失败（网络错误）";
-                        c->send_msgAsync(ev.type, ev.groupId, "[私有指令]", text, ev.msgId);
+                        QString text = QStringLiteral("❌ 获取禁言列表失败（网络错误）");
+                        c->send_msgAsync(ev.type, ev.groupId, QStringLiteral("[私有指令]"), text, ev.msgId);
                         return;
                     }
                     QJsonParseError parseError;
                     QJsonDocument doc = QJsonDocument::fromJson(jsonStr.toUtf8(), &parseError);
                     if (parseError.error != QJsonParseError::NoError) {
-                        QString text = "❌ 解析禁言列表失败";
-                        c->send_msgAsync(ev.type, ev.groupId, "[私有指令]", text, ev.msgId);
+                        QString text = QStringLiteral("❌ 解析禁言列表失败");
+                        c->send_msgAsync(ev.type, ev.groupId, QStringLiteral("[私有指令]"), text, ev.msgId);
                         return;
                     }
                     QJsonObject root = doc.object();
-                    QJsonArray members = root["members"].toArray();
+                    QJsonArray members = root[QStringLiteral("members")].toArray();
                     if (members.isEmpty()) {
-                        QString text = "✅ 当前没有需要解禁的成员";
-                        c->send_msgAsync(ev.type, ev.groupId, "[私有指令]", text, ev.msgId);
+                        QString text = QStringLiteral("✅ 当前没有需要解禁的成员");
+                        c->send_msgAsync(ev.type, ev.groupId, QStringLiteral("[私有指令]"), text, ev.msgId);
                         return;
                     }
                     // 构造批量解禁的 JSON 数组
                     QJsonArray delMembers;
                     for (const QJsonValue &val : std::as_const(members)) {
                         QJsonObject member = val.toObject();
-                        QString openid = member["member_openid"].toString();
+                        QString openid = member[QStringLiteral("member_openid")].toString();
                         QJsonObject delItem;
-                        delItem["member_openid"] = openid;
-                        delItem["op"] = "del";
+                        delItem[QStringLiteral("member_openid")] = openid;
+                        delItem[QStringLiteral("op")] = QStringLiteral("del");
                         delMembers.append(delItem);
                     }
                     // 异步调用批量解禁接口
                     c->setGroupRestrictChatSetting(ev.groupId, delMembers, [=](const QString& resJson, QNetworkReply::NetworkError err2) {
                         QString text;
                         if (err2 != QNetworkReply::NoError) {
-                            text = "❌ 一键解禁失败（网络错误）";
-                        } else if (resJson == "{}") {
-                            text = "✅ 一键解禁成功，已解除 " + QString::number(delMembers.size()) + " 名成员的禁言";
+                            text = QStringLiteral("❌ 一键解禁失败（网络错误）");
+                        } else if (resJson == QStringLiteral("{}")) {
+                            text = QStringLiteral("✅ 一键解禁成功，已解除 ") + QString::number(delMembers.size()) + QStringLiteral(" 名成员的禁言");
 
                         } else {
-                            text = "❌ 一键解禁失败，可能无权限或接口错误: " + resJson;
+                            text = QStringLiteral("❌ 一键解禁失败，可能无权限或接口错误: ") + resJson;
                         }
-                        c->send_msgAsync(ev.type, ev.groupId, "[私有指令]", text, ev.msgId);
+                        c->send_msgAsync(ev.type, ev.groupId, QStringLiteral("[私有指令]"), text, ev.msgId);
                     });
                 });
 
@@ -3512,13 +3512,13 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         if (m.user != targetId) continue;
                         if (deleted < 3) {
                             QString res = c->delete_messages(0, ev.groupId, m.ch);
-                            if (res.contains("权限")) {
-                                return "[撤回] 无撤回权限，请确认是管理员或机器人有管理员权限";
+                            if (res.contains(QStringLiteral("权限"))) {
+                                return QStringLiteral("[撤回] 无撤回权限，请确认是管理员或机器人有管理员权限");
                             }
-                            if (res != "{}") {
+                            if (res != QStringLiteral("{}")) {
                                 failed++;
                                 if (failed >= 3) {
-                                    return "[撤回] 撤回完成，但失败次数超过3次，自动终止";
+                                    return QStringLiteral("[撤回] 撤回完成，但失败次数超过3次，自动终止");
                                 }
                             }
                         } else {
@@ -3527,10 +3527,10 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
 
                         deleted++;
                         if (deleted >= count) {
-                            return QString("[撤回] 已撤回 %1 条 %2 的消息").arg(deleted).arg(targetId);
+                            return QStringLiteral("[撤回] 已撤回 %1 条 %2 的消息").arg(deleted).arg(targetId);
                         }
                     }
-                    return QString("[撤回] 撤回完成，但可能未达到指定数量（已撤回 %1 条）").arg(deleted);
+                    return QStringLiteral("[撤回] 撤回完成，但可能未达到指定数量（已撤回 %1 条）").arg(deleted);
                 }
             }
             // 自动撤回：群级开关 + 每群可单独设置撤回概率（百分比）；真正撤多少秒看电脑端「自动撤回(秒)」
@@ -3541,12 +3541,12 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             //     · 群没设置 → 电脑端「概率撤回(%)」兜底
             //   数字写法：阿拉伯数字或中文（五十 / 七十五 / 一百 / 全部）
             // ⚠ 故意不判 ev.bot_admin：撤的是机器人自己发的消息，不需要机器人是管理员
-            if (ev.msg.startsWith("开自动撤回")) {
+            if (ev.msg.startsWith(QStringLiteral("开自动撤回"))) {
                 const QString tail = ev.msg.mid(QStringLiteral("开自动撤回").size()).trimmed();
                 int pct = 100;                                 // 不带数字 = 全部撤回
-                if (tail.contains("一百") || tail.contains("全部")) pct = 100;
-                else if (tail.contains("七十五")) pct = 75;
-                else if (tail.contains("五十"))   pct = 50;
+                if (tail.contains(QStringLiteral("一百")) || tail.contains(QStringLiteral("全部"))) pct = 100;
+                else if (tail.contains(QStringLiteral("七十五"))) pct = 75;
+                else if (tail.contains(QStringLiteral("五十")))   pct = 50;
                 else {
                     static const QRegularExpression rePct(QStringLiteral("(\\d{1,3})"));
                     const auto pm = rePct.match(tail);
@@ -3555,7 +3555,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                 pct = qBound(1, pct, 100);
 
                 auto git = g_botdb.find(info->appid_int);
-                if (git == g_botdb.end() || !git.value()) return "开启失败：本地没有该机器人的群数据库";
+                if (git == g_botdb.end() || !git.value()) return QStringLiteral("开启失败：本地没有该机器人的群数据库");
                 auto *db = git.value();
 
                 // updateGroup 在写事务内基于库里最新 bitmap 改，避免并发开关互相整份覆盖；
@@ -3575,15 +3575,15 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                         gid.bitmap = recallSetCustomPercent(gid.bitmap, pct);   // 本群自定义百分比
                     }
                 });
-                if (!okWrite) return "开启失败：群数据库写入失败（配置未保存，请稍后重试）";
+                if (!okWrite) return QStringLiteral("开启失败：群数据库写入失败（配置未保存，请稍后重试）");
                 if (alreadySame)
-                    return QString("本群已经开启 自动撤回（%1%）").arg(pct);
-                return QString("开启自动撤回成功（%1%） 撤回秒数在电脑端 机器人管理 页的「自动撤回(秒)」设置")
+                    return QStringLiteral("本群已经开启 自动撤回（%1%）").arg(pct);
+                return QStringLiteral("开启自动撤回成功（%1%） 撤回秒数在电脑端 机器人管理 页的「自动撤回(秒)」设置")
                         .arg(pct);
             }
-            if (ev.msg == "关自动撤回") {
+            if (ev.msg == QStringLiteral("关自动撤回")) {
                 auto git = g_botdb.find(info->appid_int);
-                if (git == g_botdb.end() || !git.value()) return "关闭失败：本地没有该机器人的群数据库";
+                if (git == g_botdb.end() || !git.value()) return QStringLiteral("关闭失败：本地没有该机器人的群数据库");
                 auto *db = git.value();
                 bool wasOff = false;
                 const bool okWrite = db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
@@ -3594,59 +3594,59 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                     gid.bitmap &= ~(BIT_AUTO_RECALL | BIT_AUTO_RECALL_LV);
                     gid.bitmap = recallSetCustomPercent(gid.bitmap, 0);
                 });
-                if (!okWrite) return "关闭失败：群数据库写入失败，请稍后重试";
-                if (wasOff) return "本群已经关闭 自动撤回";
-                return "关闭自动撤回成功";
+                if (!okWrite) return QStringLiteral("关闭失败：群数据库写入失败，请稍后重试");
+                if (wasOff) return QStringLiteral("本群已经关闭 自动撤回");
+                return QStringLiteral("关闭自动撤回成功");
             }
             // 以下群开关统一走 db->updateGroup 原子读-改-写：判重、改位都在写事务里基于最新 bitmap 做，
             // 避免并发执行「开自动撤回」和别的开关时互相拿旧快照整份覆盖。
-            if (ev.msg == "设置刷屏检测" || ev.msg == "取消刷屏检测") {
+            if (ev.msg == QStringLiteral("设置刷屏检测") || ev.msg == QStringLiteral("取消刷屏检测")) {
                 if(!ev.bot_admin) return wuqx;
-                const bool turnOn = (ev.msg == "设置刷屏检测");
+                const bool turnOn = (ev.msg == QStringLiteral("设置刷屏检测"));
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         already = turnOn ? bool(gid.bitmap & BIT_SHUA_P) : !bool(gid.bitmap & BIT_SHUA_P);
                         if (already) return;
                         if (turnOn) gid.bitmap |= BIT_SHUA_P; else gid.bitmap &= ~BIT_SHUA_P;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (already) return turnOn ? "当前已经开启 刷屏检测" : "当前已经关闭 刷屏检测";
-                return turnOn ? "设置刷屏检测成功" : "关闭刷屏检测成功";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (already) return turnOn ? QStringLiteral("当前已经开启 刷屏检测") : QStringLiteral("当前已经关闭 刷屏检测");
+                return turnOn ? QStringLiteral("设置刷屏检测成功") : QStringLiteral("关闭刷屏检测成功");
             }
-            if (ev.msg == "开申请加群提示" || ev.msg == "关申请加群提示") {
-                const bool turnOn = (ev.msg == "开申请加群提示");
+            if (ev.msg == QStringLiteral("开申请加群提示") || ev.msg == QStringLiteral("关申请加群提示")) {
+                const bool turnOn = (ev.msg == QStringLiteral("开申请加群提示"));
                 if (turnOn && !ev.bot_admin) return wuqx;
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         already = turnOn ? bool(gid.bitmap & BIT_AUTO_JOJN_KG) : !bool(gid.bitmap & BIT_AUTO_JOJN_KG);
                         if (already) return;
                         if (turnOn) gid.bitmap |= BIT_AUTO_JOJN_KG; else gid.bitmap &= ~BIT_AUTO_JOJN_KG;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (already) return turnOn ? "当前已经开启 申请加群提示" : "当前已经关闭 申请加群提示";
-                return turnOn ? "设置申请加群提示成功" : "关闭申请加群提示成功";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (already) return turnOn ? QStringLiteral("当前已经开启 申请加群提示") : QStringLiteral("当前已经关闭 申请加群提示");
+                return turnOn ? QStringLiteral("设置申请加群提示成功") : QStringLiteral("关闭申请加群提示成功");
             }
-            if (ev.msg == "开违禁词检测" || ev.msg == "关违禁词检测") {
-                const bool turnOn = (ev.msg == "开违禁词检测");
+            if (ev.msg == QStringLiteral("开违禁词检测") || ev.msg == QStringLiteral("关违禁词检测")) {
+                const bool turnOn = (ev.msg == QStringLiteral("开违禁词检测"));
                 if (turnOn && !ev.bot_admin) return wuqx;
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         already = turnOn ? bool(gid.bitmap & BIT_PUNISH) : !bool(gid.bitmap & BIT_PUNISH);
                         if (already) return;
                         if (turnOn) gid.bitmap |= BIT_PUNISH; else gid.bitmap &= ~BIT_PUNISH;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (already) return turnOn ? "当前已经开启 违禁词检测" : "当前已经关闭 违禁词检测";
-                return turnOn ? "设置违禁词检测成功" : "关闭违禁词检测成功";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (already) return turnOn ? QStringLiteral("当前已经开启 违禁词检测") : QStringLiteral("当前已经关闭 违禁词检测");
+                return turnOn ? QStringLiteral("设置违禁词检测成功") : QStringLiteral("关闭违禁词检测成功");
             }
-            if (ev.msg == "开自动同意加群" || ev.msg == "关自动同意加群") {
-                const bool turnOn = (ev.msg == "开自动同意加群");
+            if (ev.msg == QStringLiteral("开自动同意加群") || ev.msg == QStringLiteral("关自动同意加群")) {
+                const bool turnOn = (ev.msg == QStringLiteral("开自动同意加群"));
                 if (turnOn && !ev.bot_admin) return wuqx;
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 int autorefLen = 0;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
@@ -3655,78 +3655,78 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
                             if (turnOn) gid.bitmap |= BIT_AUTO_JOJN; else gid.bitmap &= ~BIT_AUTO_JOJN;
                         }
                         autorefLen = gid.autoref.size();
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
                 if (turnOn) {
-                    if (already) return "当前已经开启 自动同意加群";
-                    return "设置自动同意加群成功 请使用 [设置自动同意加群答案]() <关键词> 来设置自动同意关键词\n"
-                    "如果没设置就全部同意..当前设置的关键词长度(由于并不能查看关键词 请重新设置覆盖).." + QString::number(autorefLen);
+                    if (already) return QStringLiteral("当前已经开启 自动同意加群");
+                    return QStringLiteral("设置自动同意加群成功 请使用 [设置自动同意加群答案]() <关键词> 来设置自动同意关键词\n"
+                    "如果没设置就全部同意..当前设置的关键词长度(由于并不能查看关键词 请重新设置覆盖)..") + QString::number(autorefLen);
                 }
-                return already ? "当前已经关闭 自动同意加群" : "关闭自动同意加群成功";
+                return already ? QStringLiteral("当前已经关闭 自动同意加群") : QStringLiteral("关闭自动同意加群成功");
             }
-            if (ev.msg == "开入群验证" || ev.msg == "关入群验证") {
-                const bool turnOn = (ev.msg == "开入群验证");
+            if (ev.msg == QStringLiteral("开入群验证") || ev.msg == QStringLiteral("关入群验证")) {
+                const bool turnOn = (ev.msg == QStringLiteral("开入群验证"));
                 if (turnOn && !ev.bot_admin) return wuqx;
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         already = turnOn ? bool(gid.bitmap & BIT_RUQUN_YZ) : !bool(gid.bitmap & BIT_RUQUN_YZ);
                         if (already) return;
                         if (turnOn) gid.bitmap |= BIT_RUQUN_YZ; else gid.bitmap &= ~BIT_RUQUN_YZ;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (already) return turnOn ? "当前已经开启 入群验证" : "当前已经关闭 入群验证";
-                return turnOn ? QString("开入群验证成功，开启后 有人入群将会限时5分钟验证 直到 单击验证按钮 否则踢出 \n")
-                              : QString("关入群验证成功成功");
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (already) return turnOn ? QStringLiteral("当前已经开启 入群验证") : QStringLiteral("当前已经关闭 入群验证");
+                return turnOn ? QStringLiteral("开入群验证成功，开启后 有人入群将会限时5分钟验证 直到 单击验证按钮 否则踢出 \n")
+                              : QStringLiteral("关入群验证成功成功");
             }
 
 
-            if (ev.msg.startsWith("设置自动同意加群答案")) {
+            if (ev.msg.startsWith(QStringLiteral("设置自动同意加群答案"))) {
                 QString text;
-                int cnt = extractParams(ev.msg, "设置自动同意加群答案", 0, text);
-                if (cnt == -1) return "[设置自动同意加群答案] 缺少关键词";
+                int cnt = extractParams(ev.msg, QStringLiteral("设置自动同意加群答案"), 0, text);
+                if (cnt == -1) return QStringLiteral("[设置自动同意加群答案] 缺少关键词");
 
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "设置失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("设置失败：本地没有该机器人的群数据库");
                 QByteArray utf8 = text.toUtf8();
-                if(utf8.size()>=128) return QString("设置的关键词长度不能超128字节 当前%1字节").arg(utf8.size());
+                if(utf8.size()>=128) return QStringLiteral("设置的关键词长度不能超128字节 当前%1字节").arg(utf8.size());
                 // 截断与 '\0' 终止由 toGroupRecord 按 UTF-8 字节数安全处理；
                 // 删掉旧的 gid.autoref[utf8.size()]='\0'（中文时 utf8.size() > QString 长度，越界写）。
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) { gid.autoref = text; }))
-                    return "设置失败：群数据库写入失败，请稍后重试";
-                return "设置自动同意加群答案 完成 这里是不显示答案的 最长128直接 相当于42个中文 使用（,） 英文逗号分割多个关键词 可以不设置关键词 会全部通过 然后 没处理可能是 接口跳用超频率";
+                    return QStringLiteral("设置失败：群数据库写入失败，请稍后重试");
+                return QStringLiteral("设置自动同意加群答案 完成 这里是不显示答案的 最长128直接 相当于42个中文 使用（,） 英文逗号分割多个关键词 可以不设置关键词 会全部通过 然后 没处理可能是 接口跳用超频率");
             }
-            if (ev.msg == "设置入群提示" || ev.msg == "取消入群提示") {
-                const bool turnOn = (ev.msg == "设置入群提示");
+            if (ev.msg == QStringLiteral("设置入群提示") || ev.msg == QStringLiteral("取消入群提示")) {
+                const bool turnOn = (ev.msg == QStringLiteral("设置入群提示"));
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         // BIT_ruqun 0=开 1=关
                         already = turnOn ? !(gid.bitmap & BIT_ruqun) : bool(gid.bitmap & BIT_ruqun);
                         if (already) return;
                         if (turnOn) gid.bitmap &= ~BIT_ruqun; else gid.bitmap |= BIT_ruqun;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (turnOn) return already ? "当前已经设置 入群提示" : "设置入群提示成功";
-                return already ? "当前没有设置 入群提示" : "取消入群提示成功 如需打开 请发送 [设置入群提示]()";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (turnOn) return already ? QStringLiteral("当前已经设置 入群提示") : QStringLiteral("设置入群提示成功");
+                return already ? QStringLiteral("当前没有设置 入群提示") : QStringLiteral("取消入群提示成功 如需打开 请发送 [设置入群提示]()");
             }
-            if (ev.msg == "设置退群提示" || ev.msg == "取消退群提示") {
-                const bool turnOn = (ev.msg == "设置退群提示");
+            if (ev.msg == QStringLiteral("设置退群提示") || ev.msg == QStringLiteral("取消退群提示")) {
+                const bool turnOn = (ev.msg == QStringLiteral("设置退群提示"));
                 auto *db = g_botdb.value(info->appid_int, nullptr);
-                if (!db) return "操作失败：本地没有该机器人的群数据库";
+                if (!db) return QStringLiteral("操作失败：本地没有该机器人的群数据库");
                 bool already = false;
                 if (!db->updateGroup(ev.groupId, [&](GroupRecord2 &gid) {
                         // BIT_tuiqun 0=开 1=关
                         already = turnOn ? !(gid.bitmap & BIT_tuiqun) : bool(gid.bitmap & BIT_tuiqun);
                         if (already) return;
                         if (turnOn) gid.bitmap &= ~BIT_tuiqun; else gid.bitmap |= BIT_tuiqun;
-                    })) return "操作失败：群数据库写入失败，请稍后重试";
-                if (turnOn) return already ? "当前已经设置 退群提示" : "设置退群提示成功";
-                return already ? "当前没有设置 退群提示" : "取消退群提示成功 如需打开 请发送 [设置退群提示]()";
+                    })) return QStringLiteral("操作失败：群数据库写入失败，请稍后重试");
+                if (turnOn) return already ? QStringLiteral("当前已经设置 退群提示") : QStringLiteral("设置退群提示成功");
+                return already ? QStringLiteral("当前没有设置 退群提示") : QStringLiteral("取消退群提示成功 如需打开 请发送 [设置退群提示]()");
             }
             // 其他管理命令不处理，继续往下
         }else{
             // 没权限的（role 6）在 ruqunhy 开头就拦掉了，这里只剩关键词处罚
-            if(keyword_Punish->match(ev)) return "!!!!";
+            if(keyword_Punish->match(ev)) return QStringLiteral("!!!!");
         }
     }
     // ---------- 入群事件（缓存起来，等待主线程合并发送） ----------
@@ -3745,7 +3745,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
             {
                 // 走到这里 = 库里是「关」，但事件的 bitmap 没带上这一位（就是上面说的没回填）
                 if (!(ev.bitmap & BIT_ruqun))
-                    AppendEventLog(QString("[入群提示] 库里已关闭但 ev.bitmap 未回填 ev=%1 db=%2 群:%3")
+                    AppendEventLog(QStringLiteral("[入群提示] 库里已关闭但 ev.bitmap 未回填 ev=%1 db=%2 群:%3")
                                        .arg(ev.bitmap).arg(gsw.bitmap).arg(ev.groupId), 0xff);
                 return QString(); // 已关闭入群提示（以群记录为准）
             }
@@ -3769,7 +3769,7 @@ QString ruqunhy(AccountInfo *info, const MessageEvent &ev)
         if(info->rq_ychf==0)
         {
             QString sentText;
-            if(info->rqhy.contains("#python"))
+            if(info->rqhy.contains(QStringLiteral("#python")))
                 return   python_code4(info->rqhy,ev.appid,QStringList() << ev.user,QStringList() << ev.nickname);
             PendingGroupEvent ext;
             ext.gname = ev.groupname;

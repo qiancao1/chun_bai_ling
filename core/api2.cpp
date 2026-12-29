@@ -854,16 +854,16 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
                                             const QString &msgid,int is_wakeup,int seq_index,const MessageLogContext ctx,bool noref)
 {
     QJsonObject json;
-    json["msg_type"] = 2;
-    json["markdown"] = QJsonObject{{"content", markdown}};
-    json["noref"] = noref;
+    json[QStringLiteral("msg_type")] = 2;
+    json[QStringLiteral("markdown")] = QJsonObject{{QStringLiteral("content"), markdown}};
+    json[QStringLiteral("noref")] = noref;
     bool reward = (is_wakeup == 2);
     if(!reward){
         if (keyboard.isArray()) {
             QJsonArray arr = keyboard.toArray();
             if(arr.size()!=0){
-                json["keyboard"] = QJsonObject{
-                    {"content", QJsonObject{{"rows", arr}}}
+                json[QStringLiteral("keyboard")] = QJsonObject{
+                    {QStringLiteral("content"), QJsonObject{{QStringLiteral("rows"), arr}}}
 
                 };
 
@@ -872,38 +872,38 @@ QString QQBotClient::send_messages_markdown(int type, const QString &openid,cons
 
         else if (keyboard.isObject()) {
             QJsonObject obj = keyboard.toObject();
-            if (obj.contains("keyboard")) {
-                json["keyboard"] = obj["keyboard"];
-            } else if (obj.contains("content")) {
-                json["keyboard"] = obj;
-            } else if (obj.contains("rows")) {
-                json["keyboard"] = QJsonObject{{"content", obj}};
-            } else if (obj.contains("buttons")) {
+            if (obj.contains(QStringLiteral("keyboard"))) {
+                json[QStringLiteral("keyboard")] = obj[QStringLiteral("keyboard")];
+            } else if (obj.contains(QStringLiteral("content"))) {
+                json[QStringLiteral("keyboard")] = obj;
+            } else if (obj.contains(QStringLiteral("rows"))) {
+                json[QStringLiteral("keyboard")] = QJsonObject{{QStringLiteral("content"), obj}};
+            } else if (obj.contains(QStringLiteral("buttons"))) {
 
 
-                json["keyboard"] = QJsonObject{
-                    {"content", QJsonObject{{"rows", QJsonArray() << obj}}}
+                json[QStringLiteral("keyboard")] = QJsonObject{
+                    {QStringLiteral("content"), QJsonObject{{QStringLiteral("rows"), QJsonArray() << obj}}}
                 };
             } else {
 
-                json["keyboard"] = obj;
+                json[QStringLiteral("keyboard")] = obj;
             }
 
         }
     }
     initjgt(type,json,prompt_keyboard,message_reference,msgid,is_wakeup,seq_index,ctx.index);
     QString url;
-    url = get_url(type,openid, "messages");
+    url = get_url(type,openid, QStringLiteral("messages"));
 
     if(ctx.openid.isEmpty()) {
         return  PostSync(url, json,QString(), 30000);
     }
     QList<CosPutPoolEntry> cosPending = takeCosPutPending();   // 异步：pending 转交回调，HTTP 真正完成后才回池
     if(reward){
-        json["reward_data"] = ".";
+        json[QStringLiteral("reward_data")] = QStringLiteral(".");
     }
 
-    PostAsync(url, json, "", 30000,
+    PostAsync(url, json, QStringLiteral(""), 30000,
               [this, ctx, cosPending, type, openid](const QString &resp, QNetworkReply::NetworkError err) {
                   flushCosPutList(cosPending);   // 响应已回 = 服务器已收下消息，此时覆盖 COS 才安全
                   addmsglog(resp, ctx.index, ctx.pname, ctx.jsonString,

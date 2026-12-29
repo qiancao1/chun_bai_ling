@@ -3939,7 +3939,7 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
         {
             QString role;
             QString mode = ai_fujia->fujia_jy(f,role);
-            if(mode.isEmpty()) return "触发附加ai指令 但是 ui界面与 设置不一致";
+            if(mode.isEmpty()) return QStringLiteral("触发附加ai指令 但是 ui界面与 设置不一致");
 
             if(ev.log>0) {
                 bool ok = false;
@@ -3956,7 +3956,7 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
                     QQBotClient *bot = m_botClients.value(appid);
 
                     QString rep = reply;
-                    bot->send_msgAsync(ev.type, ev.groupId, "[Ai]", rep, ev.msgId);
+                    bot->send_msgAsync(ev.type, ev.groupId, QStringLiteral("[Ai]"), rep, ev.msgId);
                 });
             return QString();   // 异步链路负责发回，这里不再返回内容
         }
@@ -3967,20 +3967,20 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
     else if(info->pplx == 2 && ev.msg.startsWith(info->Ai_nickname)){}
     else if(info->niren){}
     else return QString();
-    if (ev.msg == "清除记忆") {
+    if (ev.msg == QStringLiteral("清除记忆")) {
         if(ev.member_role<=5){
             QString openid;
             switch (ev.type) {
             case 0: openid = info->enableGroupPersonal ? ev.user : ev.groupId; break;
             case 1: openid = info->enableChannelPersonal ? ev.user : ev.groupId; break;
             case 2: openid = ev.groupId; break;
-            default: return "不支持Ai指令  请在 群 私聊 频道 发送本指令";
+            default: return QStringLiteral("不支持Ai指令  请在 群 私聊 频道 发送本指令");
             }
-            aidb->put(info->appid+":"+openid, "{}");
-            return "清空记忆完成 如果开启的是拟人将清除拟人上下文 如果对话未完成可能清理失败";
+            aidb->put(info->appid+QStringLiteral(":")+openid, QStringLiteral("{}"));
+            return QStringLiteral("清空记忆完成 如果开启的是拟人将清除拟人上下文 如果对话未完成可能清理失败");
         }
-        aidb->put(info->appid+":"+ev.user, "{}");
-        return "清空个人上下文完成 如果对话未完成可能清理失败";
+        aidb->put(info->appid+QStringLiteral(":")+ev.user, QStringLiteral("{}"));
+        return QStringLiteral("清空个人上下文完成 如果对话未完成可能清理失败");
     }
 
 
@@ -3994,9 +3994,9 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
         }
     }
     if (index == -1)
-        return "触发AI:" + info->Ai_nickname + " 但是设置的模型【" + info->model + "】 在模型列表不存在";
+        return QStringLiteral("触发AI:") + info->Ai_nickname + QStringLiteral(" 但是设置的模型【") + info->model + QStringLiteral("】 在模型列表不存在");
     if (modelList[index].enabledInterfaceIndices.isEmpty())
-        return "触发AI:" + info->Ai_nickname + " 但是设置的模型【" + info->model + "】 未设置接口";
+        return QStringLiteral("触发AI:") + info->Ai_nickname + QStringLiteral(" 但是设置的模型【") + info->model + QStringLiteral("】 未设置接口");
 
     if(ev.type==2 || ev.type==3)
     {
@@ -4367,52 +4367,52 @@ QString AiWidget::Ai_qx(AccountInfo *info,const MessageEvent &ev)
         if(!info->admin .contains(ev.user)) return QString();
     }
     QString prefix;
-    if (ev.msg.startsWith("同意")) {
-        prefix = "同意";
-    } else if (ev.msg.startsWith("拒绝")) {
-        prefix = "拒绝";
+    if (ev.msg.startsWith(QStringLiteral("同意"))) {
+        prefix = QStringLiteral("同意");
+    } else if (ev.msg.startsWith(QStringLiteral("拒绝"))) {
+        prefix = QStringLiteral("拒绝");
     } else {
         return QString(); // 未知指令
     }
 
     QString userID = ev.msg.mid(prefix.length());
     QJsonObject sxw = buildBaseContext(info,ev.groupId, userID,ev.type,ev.bot_admin);
-    if (sxw.contains("messages") && sxw["messages"].isArray()) {
-        QJsonArray msgs = sxw["messages"].toArray();
+    if (sxw.contains(QStringLiteral("messages")) && sxw[QStringLiteral("messages")].isArray()) {
+        QJsonArray msgs = sxw[QStringLiteral("messages")].toArray();
         for (int i = msgs.size() - 1; i >= 0; --i) {
             QJsonValue value = msgs[i];
-            if(!value.isObject()) return "解析上下文出现异常 请清除记忆 来解决或者联系管理员？";
+            if(!value.isObject()) return QStringLiteral("解析上下文出现异常 请清除记忆 来解决或者联系管理员？");
             QJsonObject obj = value.toObject();
-            QString role = obj["role"].toString();
-            if(role != "tool") return "上下文已经变动 本次处理无效";
-            if(!obj.contains("pycode")) return "上下文已经变动 本次处理无效";
-            QString res="python代码执行被用户拒绝";
-            if(prefix == "同意")
+            QString role = obj[QStringLiteral("role")].toString();
+            if(role != QStringLiteral("tool")) return QStringLiteral("上下文已经变动 本次处理无效");
+            if(!obj.contains(QStringLiteral("pycode"))) return QStringLiteral("上下文已经变动 本次处理无效");
+            QString res=QStringLiteral("python代码执行被用户拒绝");
+            if(prefix == QStringLiteral("同意"))
             {
-                QJsonObject pycode = obj["pycode"].toObject();
+                QJsonObject pycode = obj[QStringLiteral("pycode")].toObject();
 
-                QString args = pycode["arguments"].toString();
+                QString args = pycode[QStringLiteral("arguments")].toString();
                 QJsonParseError error;
                 QJsonDocument doc = QJsonDocument::fromJson(args.toUtf8(), &error);
                 if (error.error != QJsonParseError::NoError) {
-                    return "解析Ai 工具函数json失败";
+                    return QStringLiteral("解析Ai 工具函数json失败");
                 }
                 QJsonObject obj2=doc.object();
-                QString code = obj2["p1"].toString();
-                res = _tools(code,"{}",ev,sxw["model"].toString());
-                if(res.isEmpty()) res = "python执行 成功 未返回数据";
+                QString code = obj2[QStringLiteral("p1")].toString();
+                res = _tools(code,QStringLiteral("{}"),ev,sxw[QStringLiteral("model")].toString());
+                if(res.isEmpty()) res = QStringLiteral("python执行 成功 未返回数据");
             }
-            obj.remove("pycode");
-            obj["content"] = res;
+            obj.remove(QStringLiteral("pycode"));
+            obj[QStringLiteral("content")] = res;
             msgs[i] = obj;
-            sxw["messages"] = msgs;
-            aidb->put(info->appid+":"+userID, QJsonDocument(sxw).toJson(QJsonDocument::Compact));
+            sxw[QStringLiteral("messages")] = msgs;
+            aidb->put(info->appid+QStringLiteral(":")+userID, QJsonDocument(sxw).toJson(QJsonDocument::Compact));
             emit newMessageArrived(info, ev,true,true);
-            return "*"; // 立即返回 让本条指令不执行ai
+            return QStringLiteral("*"); // 立即返回 让本条指令不执行ai
         }
     }
 
-    return "处理失败 指定用户上下文不存在"; // 立即返回
+    return QStringLiteral("处理失败 指定用户上下文不存在"); // 立即返回
 
 }
 

@@ -705,16 +705,16 @@ QString KeywordMatchConfigWidget::match(int appid, const QString &msg) {
                 if (!remaining.contains(ri.keywords[i])) { allSubHit = false; break; }
             }
             if (allSubHit){
-                if(ri.replyContent.contains("[参数1]"))
+                if(ri.replyContent.contains(QStringLiteral("[参数1]")))
                 {
                     QString reply=ri.replyContent;
-                    QStringList list = remaining.split(" ");
+                    QStringList list = remaining.split(QStringLiteral(" "));
                     if(ri.cans>list.size()) return ri.err;
                     int i=0;
                     for(const auto & text :std::as_const(list))
                     {
                         i++;
-                        reply.replace(QString("[参数%1]").arg(i),text);
+                        reply.replace(QStringLiteral("[参数%1]").arg(i),text);
                     }
                     return reply;
                 }

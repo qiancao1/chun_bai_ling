@@ -3331,19 +3331,19 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
                         int w = (ri.width > 0) ? ri.width : 0;
                         int h = (ri.height > 0) ? ri.height : 0;
                         if (w > 0 || h > 0)
-                            markdownImg = QString("![%1 #%2px #%3px](%4)").arg(ri.coreText).arg(w).arg(h).arg(ri.newUrl);
+                            markdownImg = QStringLiteral("![%1 #%2px #%3px](%4)").arg(ri.coreText).arg(w).arg(h).arg(ri.newUrl);
                         else
-                            markdownImg = QString("![%1 #1000px #0px](%2)").arg(ri.coreText, ri.newUrl);
+                            markdownImg = QStringLiteral("![%1 #1000px #0px](%2)").arg(ri.coreText, ri.newUrl);
                     } else {
-                        markdownImg = QString("![%1](%2)").arg(ri.alt, ri.newUrl);
+                        markdownImg = QStringLiteral("![%1](%2)").arg(ri.alt, ri.newUrl);
                     }
                 } else {
                     int w = (ri.width > 0) ? ri.width : 1000;
                     int h = ri.height;
                     if (h > 0)
-                        markdownImg = QString("![#%1px #%2px](%3)").arg(w).arg(h).arg(ri.newUrl);
+                        markdownImg = QStringLiteral("![#%1px #%2px](%3)").arg(w).arg(h).arg(ri.newUrl);
                     else
-                        markdownImg = QString("![#1000px #0px](%2)").arg(ri.newUrl);
+                        markdownImg = QStringLiteral("![#1000px #0px](%2)").arg(ri.newUrl);
                 }
                 text.replace(ri.start, ri.length, markdownImg);
             }
@@ -3384,7 +3384,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
                         putValueCacheVer(ri.pluginCacheKey, uploadedUrl, expire, QString(), QString());
                     QString ck, cver;
                     splitFileFp(ri.fileFp, ck, cver);
-                    putValueCacheVer(c->m_info->appid + ":imageB_" + ck, uploadedUrl, expire, cver, ck);
+                    putValueCacheVer(c->m_info->appid + QStringLiteral(":imageB_") + ck, uploadedUrl, expire, cver, ck);
                 }
             } else {
                 // 上传失败，保留原路径
@@ -3403,7 +3403,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
     normalizePassThroughImageSizes(text);
     // 异步版只服务 type==1（markdown），走「放行版」正则
     const QRegularExpression &mdImgRe = mdImageRegexPassThrough();
-    static const QRegularExpression sizeRe(R"(#(\d+)px)");
+    static const QRegularExpression sizeRe(QStringLiteral(R"(#(\d+)px)"));
 
     struct ImgTag {
         int start;
@@ -3497,7 +3497,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             needPadding = true;
             hasUserSize = false;
         } else if (count == 1) {
-            modifiedAlt = alt.trimmed() + " #0px";
+            modifiedAlt = alt.trimmed() + QStringLiteral(" #0px");
             needPadding = false;
             userWidth = sizes[0];
             userHeight = 0;
@@ -3558,7 +3558,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             if (!localPath.isEmpty()) continue;                      // 有路径 → 上传覆盖
             const QString key = QStringLiteral("plugin:") + name;
             if (missing.contains(key)) continue;                     // 同一个 key 只报一次
-            if (!cachedUrlIfFresh(m_info->appid + ":plugin:" + name).isEmpty()) continue;
+            if (!cachedUrlIfFresh(m_info->appid + QStringLiteral(":plugin:") + name).isEmpty()) continue;
             missing.append(key);
         }
         if (!missing.isEmpty()) {
@@ -3580,7 +3580,7 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         if (allowPluginKey && !isPassThrough) {
             QString name;
             if (parsePluginImageTag(newUrl, &name, &pluginLocalPath))
-                pluginCacheKey = m_info->appid + ":plugin:" + name;
+                pluginCacheKey = m_info->appid + QStringLiteral(":plugin:") + name;
         }
 
         // 写法①：只有键 → 纯查缓存（阶段0 已确认命中），不上传、不读文件
@@ -3639,13 +3639,13 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
             // ⚠ key 只带路径，指纹在值里校验（见 splitFileFp / cachedValueIfFreshVer）。
             QString ck, cver;
             splitFileFp(fileFp, ck, cver);
-            QString cacheKey = m_info->appid + ":imageB_" + ck;
+            QString cacheKey = m_info->appid + QStringLiteral(":imageB_") + ck;
             bool cacheValid = false;
             QString cachedUrl;
             if (pluginCacheKey.isEmpty() && cache_db && !ck.isEmpty()) {
                 QString cached = cachedValueIfFreshVer(cacheKey, cver);
                 if (!cached.isEmpty()) {
-                    int sepIdx = cached.lastIndexOf("||||");
+                    int sepIdx = cached.lastIndexOf(QStringLiteral("||||"));
                     if (sepIdx != -1) {
                         qint64 expireTime = cached.left(sepIdx).toLongLong();
                         cachedUrl = cached.mid(sepIdx + 4);
@@ -5817,9 +5817,9 @@ void QQBotClient::mediaChainStep(std::shared_ptr<MediaSendChain> st)
 
     // 规范化类型
     QString mediaType;
-    if (m.type == "f" || m.type == "file" || m.type == "flie") mediaType = "file";
-    else if (m.type == "a" || m.type == "audio") mediaType = "audio";
-    else if (m.type == "v" || m.type == "video") mediaType = "video";
+    if (m.type == QStringLiteral("f") || m.type == QStringLiteral("file") || m.type == QStringLiteral("flie")) mediaType = QStringLiteral("file");
+    else if (m.type == QStringLiteral("a") || m.type == QStringLiteral("audio")) mediaType = QStringLiteral("audio");
+    else if (m.type == QStringLiteral("v") || m.type == QStringLiteral("video")) mediaType = QStringLiteral("video");
     else {                                   // 认不出的类型：直接摘掉，推进
         st->text.remove(m.start, m.length);
         st->idx -= 1;
@@ -5838,11 +5838,11 @@ void QQBotClient::mediaChainStep(std::shared_ptr<MediaSendChain> st)
         mediaChainStep(st);
         return;
     }
-    if (!urlArg.isEmpty() && urlArg.startsWith("http")) pathArg = urlArg;
+    if (!urlArg.isEmpty() && urlArg.startsWith(QStringLiteral("http"))) pathArg = urlArg;
 
     auto tc = std::make_shared<MediaTagCtx>();
     tc->mediaType = mediaType;
-    tc->fileType  = (mediaType == "video") ? 2 : (mediaType == "audio") ? 3 : 4;
+    tc->fileType  = (mediaType == "video") ? 2 : (mediaType == QStringLiteral("audio")) ? 3 : 4;
     tc->srcPath   = pathArg;
     tc->filePath  = pathArg;
 
@@ -5980,11 +5980,7 @@ void QQBotClient::mediaChainUploadAndSend(std::shared_ptr<MediaSendChain> st, st
         //   （契约「恰好一次」；回调只报正文成没成功，媒体成败不影响）。
         for (int i = 0; i < infos.size(); ++i) {
             const bool last = (i + 1 == infos.size());
-            // ⚠ multiPart：这一批是「同一轮的多段媒体」。send_Media 里 setBuffer_250 只对**第一条**
-            //   返回 ok=true（它把该消息从「未处理」翻成 250），第 2 条起一律 ok=false；noref 时原本
-            //   会直接 return "{}" 把 2..N 段吞掉。多段必须传 true 绕过该去重（见 send_Media）。
-            //   st->hasText 时同样要给 true：正文是**并行**发的，它很可能比媒体先一步占掉那个 250，
-            //   不绕过的话整条媒体的第一条就被 noref 吞了（正文发出去了、语音没了）。
+
             st->response = send_Media(st->type, st->openid, st->pname, infos[i],
                                       st->now_us, st->msgid, st->is_wakeup, st->noref,
                                       (!st->hasText && last) ? st->ctx : ctxNoCb(st->ctx), tc->fileType,
@@ -6551,35 +6547,35 @@ void QQBotClient::initjgt(int type,QJsonObject &json,const QJsonArray &prompt_ke
 {
     if (!message_reference.isEmpty()) {
         QJsonObject refObj;
-        refObj["message_id"] = message_reference;
-        refObj["ignore_get_message_error"] = false;
-        json["message_reference"] = refObj;
+        refObj[QStringLiteral("message_id")] = message_reference;
+        refObj[QStringLiteral("ignore_get_message_error")] = false;
+        json[QStringLiteral("message_reference")] = refObj;
     }
     if(logindex!=1){
-        json["msg_seq"] = QRandomGenerator::global()->bounded(1,1000);
+        json[QStringLiteral("msg_seq")] = QRandomGenerator::global()->bounded(1,1000);
 
     }
 
     if(is_wakeup == 1) // 0=false/空，1=true，2=非 true/false 的其他值（如 32 位目标用户 openid，见 send_messages_markdown 的 reward）
-        json["is_wakeup"] = true;
-    else if (msgid.startsWith("ROBOT")|| !msgid.contains(":"))
-        json["msg_id"] = msgid;
+        json[QStringLiteral("is_wakeup")] = true;
+    else if (msgid.startsWith(QStringLiteral("ROBOT"))|| !msgid.contains(QStringLiteral(":")))
+        json[QStringLiteral("msg_id")] = msgid;
     else
-        json["event_id"] = msgid;
+        json[QStringLiteral("event_id")] = msgid;
     if (!prompt_keyboard.isEmpty()) {
         // 统一按新格式：suggest_prompt = [{"text": "..."}, ...]（建议回复，用户点一下直接发出）
         // 源头 bianl 里已经按这个格式组装好了，这里不再按 type 分流，也不再转换。
-        json["suggest_prompt"] = prompt_keyboard;
+        json[QStringLiteral("suggest_prompt")] = prompt_keyboard;
     }
     if(m_info->action_button){
         QJsonObject js;
         //js["template_id"]=0;
-        js["callback_data"]= QString::number(index);
-        js["feedback"]=true;
-        js["tts"]=true;
-        js["re_generate"]=true;
-        js["stop_generate"]=true;
-        json["action_button"]=js;
+        js[QStringLiteral("callback_data")]= QString::number(index);
+        js[QStringLiteral("feedback")]=true;
+        js[QStringLiteral("tts")]=true;
+        js[QStringLiteral("re_generate")]=true;
+        js[QStringLiteral("stop_generate")]=true;
+        json[QStringLiteral("action_button")]=js;
     }
     if(logPage->wanzjson) logPage->onNewLogAdded(QJsonDocument(json).toJson());
 }
@@ -6625,80 +6621,80 @@ QJsonObject parseLabelsToKeyboard(const QString &labelsText) {
 
             // render_data
             QJsonObject renderData;
-            renderData["label"] = label;
-            renderData["visited_label"] = label;   // 与原逻辑一致，通常相同
+            renderData[QStringLiteral("label")] = label;
+            renderData[QStringLiteral("visited_label")] = label;   // 与原逻辑一致，通常相同
             if (style == 9999) {
                 QJsonObject styleObj;
-                styleObj["font_size"] = "small";
-                renderData["style"] = styleObj;
+                styleObj[QStringLiteral("font_size")] = QStringLiteral("small");
+                renderData[QStringLiteral("style")] = styleObj;
             } else {
-                renderData["style"] = style;
+                renderData[QStringLiteral("style")] = style;
             }
-            buttonObj["render_data"] = renderData;
+            buttonObj[QStringLiteral("render_data")] = renderData;
 
             // action
             QJsonObject action;
-            action["type"] = actionType;
-            action["data"] = actionData;
-            action["unsupport_tips"] = "当前版本不支持该按钮";
-            if (reply) action["reply"] = reply;   // 引用
-            if (enter) action["enter"] = enter;   // 立即发送
+            action[QStringLiteral("type")] = actionType;
+            action[QStringLiteral("data")] = actionData;
+            action[QStringLiteral("unsupport_tips")] = "当前版本不支持该按钮";
+            if (reply) action[QStringLiteral("reply")] = reply;   // 引用
+            if (enter) action[QStringLiteral("enter")] = enter;   // 立即发送
             // anchor 默认不设置
 
             // permission (默认所有人可用)
             QJsonObject permission;
-            permission["type"] =2;
-            action["permission"] = permission;
+            permission[QStringLiteral("type")] =2;
+            action[QStringLiteral("permission")] = permission;
 
             // modal（仅当弹出内容非空时添加）
             if (!modalContent.isEmpty()) {
                 QJsonObject modal;
-                modal["content"] = modalContent;
-                if (!modalConfirm.isEmpty()) modal["confirm_text"] = modalConfirm;
-                if (!modalCancel.isEmpty()) modal["cancel_text"] = modalCancel;
-                action["modal"] = modal;
+                modal[QStringLiteral("content")] = modalContent;
+                if (!modalConfirm.isEmpty()) modal[QStringLiteral("confirm_text")] = modalConfirm;
+                if (!modalCancel.isEmpty()) modal[QStringLiteral("cancel_text")] = modalCancel;
+                action[QStringLiteral("modal")] = modal;
             }
 
             // subscribe_data 本例暂不处理
-            buttonObj["action"] = action;
+            buttonObj[QStringLiteral("action")] = action;
 
             buttonsArray.append(buttonObj);
         }
 
         if (!buttonsArray.isEmpty()) {
             QJsonObject rowObj;
-            rowObj["buttons"] = buttonsArray;
+            rowObj[QStringLiteral("buttons")] = buttonsArray;
             rowsArray.append(rowObj);
         }
     }
 
     QJsonObject result;
-    result["rows"] = rowsArray;
+    result[QStringLiteral("rows")] = rowsArray;
     return result;
 }
 void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJsonArray &prompt_keyboard,const QString &openid,QString &mb)
 {
-    QString keyboard_data = extractBetween(text,"#b:#","#b:#");
+    QString keyboard_data = extractBetween(text,QStringLiteral("#b:#"),QStringLiteral("#b:#"));
     if(!keyboard_data.isEmpty())
-        text=replaceBetweenAll(text,"#b:#","#b:#","");
-    mb = extractBetween(text,"#mb:#","#mb:#");
+        text=replaceBetweenAll(text,QStringLiteral("#b:#"),QStringLiteral("#b:#"),QStringLiteral(""));
+    mb = extractBetween(text,QStringLiteral("#mb:#"),QStringLiteral("#mb:#"));
     if(!mb.isEmpty())
-        text=replaceBetweenAll(text,"#mb:#","#mb:#","");
+        text=replaceBetweenAll(text,QStringLiteral("#mb:#"),QStringLiteral("#mb:#"),QStringLiteral(""));
 
     // #sp:#aaa|||bbb|||ccc#sp:#：显式指定 suggest_prompt（建议回复，每项 {"text": "..."}）。
     // 日常直接用 ||| 分隔纯文本即可，不用手组 JSON；也兼容 JSON 数组写法
     // （[{"text":"..."}] 或 ["..."]）。最多保留 3 条（与候选词随机取 3 个的上限一致）。
     QJsonArray spTag;
     {
-        const QString sp_data = extractBetween(text, "#sp:#", "#sp:#");
+        const QString sp_data = extractBetween(text,QStringLiteral( "#sp:#"), QStringLiteral("#sp:#"));
         if (!sp_data.isEmpty())
         {
-            text = replaceBetweenAll(text, "#sp:#", "#sp:#", "");
+            text = replaceBetweenAll(text, QStringLiteral("#sp:#"), QStringLiteral("#sp:#"), QStringLiteral(""));
             auto appendSpText = [&spTag](const QString &raw) {
                 if (spTag.size() >= 3) return;
                 const QString t = raw.trimmed();
                 if (t.isEmpty()) return;
-                spTag.append(QJsonObject{{"text", t}});
+                spTag.append(QJsonObject{{QStringLiteral("text"), t}});
             };
             const QString trimmed = sp_data.trimmed();
             bool parsedJson = false;
@@ -6709,14 +6705,14 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
                     parsedJson = true;
                     for (const QJsonValue &v : spDoc.array()) {
                         if (v.isObject())
-                            appendSpText(v.toObject().value("text").toString());
+                            appendSpText(v.toObject().value(QStringLiteral("text")).toString());
                         else if (v.isString())
                             appendSpText(v.toString());
                     }
                 }
             }
             if (!parsedJson) {
-                for (const QString &part : trimmed.split("|||"))
+                for (const QString &part : trimmed.split(QStringLiteral("|||")))
                     appendSpText(part);
             }
         }
@@ -6782,7 +6778,7 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
                 // suggest_prompt 新格式：每项就是 {"text": "..."}（见 initjgt）
                 const QString hxcText = bt.hxc[idx].trimmed();
                 if (hxcText.isEmpty()) continue;
-                prompt_keyboard.append(QJsonObject{{"text", hxcText}});
+                prompt_keyboard.append(QJsonObject{{QStringLiteral("text"), hxcText}});
             }
             keyboard = bt.btnjson;
             isok=true;
@@ -6870,7 +6866,7 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
             if(!w.data.isEmpty())  
             {
                 QString data = w.data;
-                data.replace("【*】",text);
+                data.replace(QStringLiteral("【*】"),text);
                 text = data;
             }
             isok=true;
@@ -6882,25 +6878,25 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
     }
 
 
-    if(text.contains("{{name}}"))
+    if(text.contains(QStringLiteral("{{name}}")))
     {
         if(g_botdb.contains(m_info->appid_int))  {
             auto *db = g_botdb [m_info->appid_int];
             QString username;
             db->getOrUpdateUser(openid,username);
-            text.replace("{{name}}", username);
+            text.replace(QStringLiteral("{{name}}"), username);
         }
 
     }
 
 
-    text.replace("{{appid}}", m_info->appid);
-    text.replace("{{botname}}", m_info->nickname);
-    text.replace("{{group}}", openid);
-    text.replace("{{user}}", log2.user);
-    text.replace("{{msg}}", log2.msg);
-    text.replace("{{昵称}}", log2.name);
-    text.replace("{{msgid}}", log2.ch);
+    text.replace(QStringLiteral("{{appid}}"), m_info->appid);
+    text.replace(QStringLiteral("{{botname}}"), m_info->nickname);
+    text.replace(QStringLiteral("{{group}}"), openid);
+    text.replace(QStringLiteral("{{user}}"), log2.user);
+    text.replace(QStringLiteral("{{msg}}"), log2.msg);
+    text.replace(QStringLiteral("{{昵称}}"), log2.name);
+    text.replace(QStringLiteral("{{msgid}}"), log2.ch);
     static QRegularExpression re("\\{\\{([^}]+)\\}\\}");
     QRegularExpressionMatchIterator it = re.globalMatch(text);
 
@@ -6922,7 +6918,7 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
         QString keyword = parts[0].trimmed();
         QString replacement;
 
-        if (keyword == "随机数") {
+        if (keyword == QStringLiteral("随机数")) {
             int minVal = 0, maxVal = 100;   // 默认范围
             if (parts.size() >= 3) {
                 minVal = parts[1].trimmed().toInt();
@@ -6934,7 +6930,7 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
             int random = QRandomGenerator::global()->bounded(minVal, maxVal + 1);
             replacement = QString::number(random);
         }
-        else if (keyword == "选择") {
+        else if (keyword == QStringLiteral("选择")) {
             // 从第2个参数开始均为选项
             if (parts.size() < 2) {
                 replacement = match.captured(0);  // 参数不足则保留原样
@@ -6947,8 +6943,8 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
                 replacement = options[idx];
             }
         }
-        else if (keyword == "日期") {
-            QString format = "yyyy-MM-dd hh:mm:ss";   // 默认格式
+        else if (keyword == QStringLiteral("日期")) {
+            QString format = QStringLiteral("yyyy-MM-dd hh:mm:ss");   // 默认格式
             if (parts.size() >= 2) {
                 format = parts[1].trimmed();
             }
@@ -7006,15 +7002,7 @@ QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString
     if(recallSec==1) recallSec=2;
     if(type<0 || type >3 ) return R"({"msg":"发送类型错误 不在0-3之间"})";
 
-    // ── 签到聚合（2026-11-17）──
-    //   用户发一句「签到」，几个插件各回各的会刷屏 → 改成一整条「#签到结果」发出去。
-    //   收消息时（qqbotclient.cpp 的 parseMessageEvent）已经把交给插件的 msgid 打成了
-    //   "|S<token>|<真实msgid>"；插件照着回传时在这里认出 token，正文**扣下来**、当发送成功返回。
-    //   · 只收**插件发的**：插件侧 pname 是**裸 uuid**，框架自己的回复一律以 '[' 开头（"[签到]"、
-    //     "[私有指令]"…）→ 那些照常立刻发，一个字都不改；本机制自己拼的合并消息 pname 是
-    //     "[签到结果]"（也带 '['）→ 不会被自己二次吞。
-    //   · 3 秒后由 QQBotClient 的定时器统一拼发（见 qqbotclient.h 的 signAggBegin）。
-    //   · token 过期 / 已结算 → signAggIntercept 返回 false → 消息照常发出去（绝不吞消息）。
+
     if (msgid.contains(QLatin1Char('|')) && !pname.startsWith(QLatin1Char('['))) {
         const int signAggTok = QQBotClient::signAggTokenFromMsgId(msgid);
         if (signAggTok > 0 && signAggIntercept(signAggTok, pname, text)) {
@@ -7036,7 +7024,7 @@ QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString
     QString newtext;
     if(m_info->xxwb.isEmpty())
         newtext = text;
-    else if(!text.startsWith("[audio,path=") && !text.startsWith("[video,path=") && !text.startsWith("[file,path=")) {
+    else if(!text.startsWith(QStringLiteral("[audio,path=")) && !text.startsWith(QStringLiteral("[video,path=")) && !text.startsWith(QStringLiteral("[file,path="))) {
 
         newtext = text + m_info->xxwb;
     }else{
@@ -7051,7 +7039,7 @@ QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString
         ev.type = type;
         newtext =python_code(text,ev);
     }
-    if(text.contains("[get url") || text.contains("[post url")){
+    if(text.contains(QStringLiteral("[get url")) || text.contains(QStringLiteral("[post url"))){
         auto [index, realMsgId] = splitWrappedMsgId(msgid, type);
         QJsonValue keyboard;
         QJsonArray prompt_keyboard;
@@ -7253,15 +7241,15 @@ QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, cons
                                           const QJsonValue &kbIn, int recallSec)
 {
 
-    if(openid.isEmpty()) return "欲发送的对象为空(群id 或 私聊id为空) openid";
-    if(text.isEmpty()) return "发送内容为空";
+    if(openid.isEmpty()) return QStringLiteral("欲发送的对象为空(群id 或 私聊id为空) openid");
+    if(text.isEmpty()) return QStringLiteral("发送内容为空");
 
     CosPutPendingGuard _cosPutPoolGuard;   // 发送完成后（含异常路径）把本次用过的 put 链接立即回池
     // 耗时统计账本（开关关掉时全程空转）：挂到 ctx 上（见下面的 ctxT），由 addmsglog 收尾结算。
     auto st = std::make_shared<MsgTimeStat>();
 
     QString newtext = text;
-    if(!preParsed && text.contains("#python"))
+    if(!preParsed && text.contains(QStringLiteral("#python")))
     {
         MessageEvent ev;
         ev.appid = m_info->appid_int;
@@ -7314,10 +7302,7 @@ QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, cons
     const int indexCopy = index;
     const QString mbCopy = mb;
 
-    // batchPart：这次正文是「同一条消息拆成的多部分之一」（同一轮还并行发了媒体）。
-    //   ⚠ 影响只有一处：媒体那边可能先把消息标成 250，导致这里 setBuffer_250 拿到 ok=false ——
-    //   带 noref 时以前会**直接不发并回调 "{}"**（正文悄悄丢掉）。既然是同一条消息的另一半，
-    //   必须照发（与 send_Media 的 multiPart 同一套语义）。
+
     auto sendTextPart = [this, type, openid, prompt_keyboard, keyboard, msgIdCopy, indexCopy, mbCopy,
                          is_wakeup, mode, sendType, noref, ctx, st](const QString &textB, const QString &mediaResp,
                                                                      bool batchPart) {

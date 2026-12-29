@@ -410,7 +410,7 @@ void doRichMediaUpload(const QByteArray &fileData, const ImgUploadCtx &up,
         // 调用方再 parkCosPutEntry 落回自己的 thread_local，等消息发完统一回池
         r.parked = takeCosPutPending();
         if (ok && !outurl.isEmpty())
-            r.url = outurl + "&response-content-type=image%2Fpng";
+            r.url = outurl + QStringLiteral("&response-content-type=image%2Fpng");
         onDone(r);
         return;
     }
@@ -422,7 +422,7 @@ void doRichMediaUpload(const QByteArray &fileData, const ImgUploadCtx &up,
             ImgUploadResult r;
             r.parked = takeCosPutPending();     // 成败都收：条目留在本线程就等于丢了
             if (ok && !outurl.isEmpty())
-                r.url = outurl + "&response-content-type=image%2Fpng";
+                r.url = outurl + QStringLiteral("&response-content-type=image%2Fpng");
             onDone(r);
         });
 }

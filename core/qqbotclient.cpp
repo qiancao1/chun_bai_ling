@@ -880,59 +880,59 @@ static QString escapeTagValue(const QString &v)
 void tiqfuj(const QJsonObject &d ,QString &msg){
     QString extraInfo;
 
-    const QJsonArray attachments = d["attachments"].toArray();
+    const QJsonArray attachments = d[QStringLiteral("attachments")].toArray();
 
 
     int i = 0;
     for (const QJsonValue &attVal : attachments) {
         QJsonObject att = attVal.toObject();
-        QString contentType = att["content_type"].toString();
-        QString filename = escapeTagValue(att["filename"].toString());   // 文件名可能带 ']'
-        int size = att["size"].toDouble();
-        QString url = att["url"].toString();
+        QString contentType = att[QStringLiteral("content_type")].toString();
+        QString filename = escapeTagValue(att[QStringLiteral("filename")].toString());   // 文件名可能带 ']'
+        int size = att[QStringLiteral("size")].toDouble();
+        QString url = att[QStringLiteral("url")].toString();
 
         // 构建前缀部分（不变）
         QString prefix,asr_refer_text;
-        if (contentType.contains("image")) {
-            int height = att["height"].toDouble();
-            int width = att["width"].toDouble();
-            prefix = QString("[image,height=%1,width=%2,name=").arg(height).arg(width);
-        } else if (contentType.contains("file")) {
-            prefix = "[file,name=";
-        } else if (contentType.contains("voice")) {
-            asr_refer_text = escapeTagValue(att["asr_refer_text"].toString());   // 识别文本同样可能带 ']'
-            QString url2 = att["voice_wav_url"].toString();
+        if (contentType.contains(QStringLiteral("image"))) {
+            int height = att[QStringLiteral("height")].toDouble();
+            int width = att[QStringLiteral("width")].toDouble();
+            prefix = QStringLiteral("[image,height=%1,width=%2,name=").arg(height).arg(width);
+        } else if (contentType.contains(QStringLiteral("file"))) {
+            prefix = QStringLiteral("[file,name=");
+        } else if (contentType.contains(QStringLiteral("voice"))) {
+            asr_refer_text = escapeTagValue(att[QStringLiteral("asr_refer_text")].toString());   // 识别文本同样可能带 ']'
+            QString url2 = att[QStringLiteral("voice_wav_url")].toString();
             if(!url2.isEmpty())
             {
                 url = url2;
             }
-            prefix = "[audio,name=";
-        } else if (contentType.contains("video")) {
-            prefix = "[video,name=";
+            prefix = QStringLiteral("[audio,name=");
+        } else if (contentType.contains(QStringLiteral("video"))) {
+            prefix = QStringLiteral("[video,name=");
         } else {
-            prefix = "[unknown,name=";
+            prefix = QStringLiteral("[unknown,name=");
         }
 
         // ---- 高效提取 ext 中的 text ----
         QString text;
         // 构建当前 i 对应的标记前缀（固定格式，无需正则）
-        QString markerPrefix = QString("<faceType=6,faceId=\"%1\",ext=\"").arg(i);
+        QString markerPrefix = QStringLiteral("<faceType=6,faceId=\"%1\",ext=\"").arg(i);
         int startPos = msg.indexOf(markerPrefix);
         if (startPos != -1) {
             int extStart = startPos + markerPrefix.length();           // ext 值的起始位置
-            int extEnd = msg.indexOf("\">", extStart);             // 找到结束的 ">
+            int extEnd = msg.indexOf(QStringLiteral("\">"), extStart);             // 找到结束的 ">
             if (extEnd != -1) {
                 QString extBase64 = msg.mid(extStart, extEnd - extStart);
                 QByteArray decoded = QByteArray::fromBase64(extBase64.toUtf8());
                 QJsonDocument doc = QJsonDocument::fromJson(decoded);
                 if (!doc.isNull() && doc.isObject()) {
                     QJsonObject obj = doc.object();
-                    text = escapeTagValue(obj["text"].toString());   // 表情说明同样可能带 ']'
+                    text = escapeTagValue(obj[QStringLiteral("text")].toString());   // 表情说明同样可能带 ']'
                 }
 
 
                 QString extraInfo = prefix + filename +
-                                    QString(",type=%1,text=%2,size=%3,url=%4]")
+                                    QStringLiteral(",type=%1,text=%2,size=%3,url=%4]")
                                         .arg(contentType,text)
                                         .arg(size)
                                         .arg(url);
@@ -942,7 +942,7 @@ void tiqfuj(const QJsonObject &d ,QString &msg){
                 i++;  // 只有成功替换后才递增
             }else{
                 QString extraInfo = prefix + filename +
-                                    QString(",type=%1,size=%2,url=%3]")
+                                    QStringLiteral(",type=%1,size=%2,url=%3]")
                                         .arg(contentType)
                                         .arg(size)
                                         .arg(url);
@@ -952,14 +952,14 @@ void tiqfuj(const QJsonObject &d ,QString &msg){
             if(!asr_refer_text.isEmpty())
             {
                 QString extraInfo = prefix + filename +
-                                    QString(",type=%1,size=%2,text=%3,url=%4]")
+                                    QStringLiteral(",type=%1,size=%2,text=%3,url=%4]")
                                         .arg(contentType)
                                         .arg(size).arg(asr_refer_text,url);
 
                 msg+=extraInfo;
             }else{
                 QString extraInfo = prefix + filename +
-                                    QString(",type=%1,size=%2,url=%3]")
+                                    QStringLiteral(",type=%1,size=%2,url=%3]")
                                         .arg(contentType)
                                         .arg(size)
                                         .arg(url);
@@ -1511,57 +1511,57 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
 {
     MessageEvent ev;
     ev.raw = text;
-    ev.seq = payload.value("s").toVariant().toLongLong();
-    ev.msgType = payload.value("t").toString();
-    QJsonObject d = payload.value("d").toObject();
+    ev.seq = payload.value(QStringLiteral("s")).toVariant().toLongLong();
+    ev.msgType = payload.value(QStringLiteral("t")).toString();
+    QJsonObject d = payload.value(QStringLiteral("d")).toObject();
 
-    ev.groupId = d.value("group_openid").toString();
-    if(ev.groupId.isEmpty()) ev.groupId = payload.value("group_openid").toString();
+    ev.groupId = d.value(QStringLiteral("group_openid")).toString();
+    if(ev.groupId.isEmpty()) ev.groupId = payload.value(QStringLiteral("group_openid")).toString();
     // 默认值
     ev.type = -1;
     ev.subType = 0;
     ev.fullType = 0;
     ev.callbackType = 0;
     ev.appid = m_info->appid_int;
-    QJsonObject obj2 = d.value("message_scene").toObject();
-    QJsonArray arr= obj2["ext"].toArray();
+    QJsonObject obj2 = d.value(QStringLiteral("message_scene")).toObject();
+    QJsonArray arr= obj2[QStringLiteral("ext")].toArray();
     if (!arr.isEmpty()) {
         ev.replyTo = arr[0].toString();
-        ev.replyTo = "[ref," + ev.replyTo + "]";   // 即使是空字符串也会变成 "[ref,]"
+        ev.replyTo = QStringLiteral("[ref,") + ev.replyTo + QStringLiteral("]");   // 即使是空字符串也会变成 "[ref,]"
     }
 
     // ========== 1. 消息类事件（已有） ==========
-    if (ev.msgType == "GROUP_AT_MESSAGE_CREATE" || ev.msgType == "GROUP_MESSAGE_CREATE") {
+    if (ev.msgType == QStringLiteral("GROUP_AT_MESSAGE_CREATE") || ev.msgType == QStringLiteral("GROUP_MESSAGE_CREATE")) {
         ev.type = 0;   // 群
-        ev.fullType = (ev.msgType == "GROUP_MESSAGE_CREATE");
+        ev.fullType = (ev.msgType == QStringLiteral("GROUP_MESSAGE_CREATE"));
         ev.at_you = !ev.fullType;
-        QJsonObject author = d.value("author").toObject();
-        ev.user = author.value("union_openid").toString();
-        if (ev.user.isEmpty()) ev.user = author.value("id").toString();
-        QString role= author.value("member_role").toString();
-        if(role == "owner")
+        QJsonObject author = d.value(QStringLiteral("author")).toObject();
+        ev.user = author.value(QStringLiteral("union_openid")).toString();
+        if (ev.user.isEmpty()) ev.user = author.value(QStringLiteral("id")).toString();
+        QString role= author.value(QStringLiteral("member_role")).toString();
+        if(role == QStringLiteral("owner"))
             ev.member_role = 3;
-        else if(role=="admin")
+        else if(role==QStringLiteral("admin"))
             ev.member_role = 4;
         else
             ev.member_role = 6;
-        ev.nickname = author.value("username").toString();
-        ev.bot = author.value("bot").toBool();
-        ev.msgId = d.value("id").toString();
-        ev.msg = d.value("content").toString();
+        ev.nickname = author.value(QStringLiteral("username")).toString();
+        ev.bot = author.value(QStringLiteral("bot")).toBool();
+        ev.msgId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
 
-        const QJsonArray array = d["mentions"].toArray();
+        const QJsonArray array = d[QStringLiteral("mentions")].toArray();
         if(m_info->unid.isEmpty()){ //获取部分机器没有的unid
             for (const QJsonValue &a : array)
             {
                 if(a.isObject())
                 {
                     QJsonObject arronj = a.toObject();
-                    if(!arronj["is_you"].toBool()) continue;
+                    if(!arronj[QStringLiteral("is_you")].toBool()) continue;
                     ev.at_you = true;
-                    ev.bot_admin = (arronj["member_role"].toString() == "admin");
-                    m_info->unid = arronj["id"].toString();
-                    m_info->atid ="<@"+m_info->unid+">";
+                    ev.bot_admin = (arronj[QStringLiteral("member_role")].toString() == QStringLiteral("admin"));
+                    m_info->unid = arronj[QStringLiteral("id")].toString();
+                    m_info->atid =QStringLiteral("<@")+m_info->unid+QStringLiteral(">");
                 }
                 break;
             }
@@ -1576,189 +1576,189 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
                 if(a.isObject())
                 {
                     QJsonObject arronj = a.toObject();
-                    if(!arronj["is_you"].toBool()) continue;
-                    ev.bot_admin = (arronj["member_role"].toString() == "admin");
+                    if(!arronj[QStringLiteral("is_you")].toBool()) continue;
+                    ev.bot_admin = (arronj[QStringLiteral("member_role")].toString() == QStringLiteral("admin"));
 
                 }
                 break;
             }
         }
-        if(d.value("message_type").toInt()==104) ev.at_you=false;
+        if(d.value(QStringLiteral("message_type")).toInt()==104) ev.at_you=false;
     }
-    else if (ev.msgType == "C2C_MESSAGE_CREATE") {
+    else if (ev.msgType == QStringLiteral("C2C_MESSAGE_CREATE")) {
         ev.type = 2;   // 私聊
-        QJsonObject author = d.value("author").toObject();
-        ev.user = author.value("union_openid").toString();
-        if (ev.user.isEmpty()) ev.user = author.value("id").toString();
-        ev.groupId =  author.value("id").toString(); //unid不支持发送消息
-        ev.nickname = author.value("username").toString();
-        ev.msgId = d.value("id").toString();
-        ev.msg = d.value("content").toString();
+        QJsonObject author = d.value(QStringLiteral("author")).toObject();
+        ev.user = author.value(QStringLiteral("union_openid")).toString();
+        if (ev.user.isEmpty()) ev.user = author.value(QStringLiteral("id")).toString();
+        ev.groupId =  author.value(QStringLiteral("id")).toString(); //unid不支持发送消息
+        ev.nickname = author.value(QStringLiteral("username")).toString();
+        ev.msgId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
 
         ev.member_role = 3;
 
-        if(d.value("message_type").toInt()!=104) ev.at_you=true;
+        if(d.value(QStringLiteral("message_type")).toInt()!=104) ev.at_you=true;
     }
-    else if (ev.msgType == "AT_MESSAGE_CREATE" || ev.msgType == "MESSAGE_CREATE") {
+    else if (ev.msgType == QStringLiteral("AT_MESSAGE_CREATE") || ev.msgType == QStringLiteral("MESSAGE_CREATE")) {
         ev.type = 1;   // 频道
-        ev.fullType = (ev.msgType == "MESSAGE_CREATE");
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        QJsonObject author = d.value("author").toObject();
-        ev.user = author.value("union_openid").toString();
-        if (ev.user.isEmpty()) ev.user = author.value("id").toString();
-        ev.nickname = author.value("username").toString();
-        ev.msgId = d.value("id").toString();
-        ev.msg = d.value("content").toString();
+        ev.fullType = (ev.msgType == QStringLiteral("MESSAGE_CREATE"));
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        QJsonObject author = d.value(QStringLiteral("author")).toObject();
+        ev.user = author.value(QStringLiteral("union_openid")).toString();
+        if (ev.user.isEmpty()) ev.user = author.value(QStringLiteral("id")).toString();
+        ev.nickname = author.value(QStringLiteral("username")).toString();
+        ev.msgId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
         ev.member_role = 6;
         if(ev.msg.contains(m_info->pduid))
         {
             ev.at_you = true;
-            ev.msg.remove("<@!"+m_info->pduid+">");
+            ev.msg.remove(QStringLiteral("<@!")+m_info->pduid+QStringLiteral(">"));
 
         }
     }
-    else if (ev.msgType == "DIRECT_MESSAGE_CREATE") {
+    else if (ev.msgType == QStringLiteral("DIRECT_MESSAGE_CREATE")) {
         ev.type = 3;   // 频道私聊
-        ev.guildId = d.value("guild_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
 
-        QJsonObject author = d.value("author").toObject();
-        ev.user = author.value("union_openid").toString();
-        ev.groupId = d.value("guild_id").toString();
+        QJsonObject author = d.value(QStringLiteral("author")).toObject();
+        ev.user = author.value(QStringLiteral("union_openid")).toString();
+        ev.groupId = d.value(QStringLiteral("guild_id")).toString();
         if (ev.user.isEmpty()) ev.user = ev.groupId;
-        ev.nickname = author.value("username").toString();
-        ev.msgId = d.value("id").toString();
-        ev.msg = d.value("content").toString();
+        ev.nickname = author.value(QStringLiteral("username")).toString();
+        ev.msgId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
         ev.at_you=true;
     }
     // ========== 2. 群/好友管理事件 ==========
-    else if (ev.msgType == "GROUP_ADD_ROBOT") {//被邀请进新群
+    else if (ev.msgType == QStringLiteral("GROUP_ADD_ROBOT")) {//被邀请进新群
         ev.type = 0; ev.subType = 4;
 
-        ev.user = d.value("scene_param").toString();
-        if (ev.user.isEmpty()) ev.user = d.value("op_member_openid").toString();
-        ev.msg = "机器人被邀请加群";
+        ev.user = d.value(QStringLiteral("scene_param")).toString();
+        if (ev.user.isEmpty()) ev.user = d.value(QStringLiteral("op_member_openid")).toString();
+        ev.msg = QStringLiteral("机器人被邀请加群");
         m_info->今日加群数量++;
         m_info->加群本次++;
     }
-    else if (ev.msgType == "GROUP_DEL_ROBOT") { //被踢出群
+    else if (ev.msgType == QStringLiteral("GROUP_DEL_ROBOT")) { //被踢出群
         ev.type = 0; ev.subType = 5;
-        ev.user = d.value("op_member_openid").toString();
-        ev.msg = "机器人被移除出群聊";
+        ev.user = d.value(QStringLiteral("op_member_openid")).toString();
+        ev.msg = QStringLiteral("机器人被移除出群聊");
         m_info->今日退群数量++;
         m_info->退群本次++;
     }
-    else if (ev.msgType == "FRIEND_ADD") { //好友增加
+    else if (ev.msgType == QStringLiteral("FRIEND_ADD")) { //好友增加
         ev.type = 2; ev.subType = 6;
-        ev.msg = "机器人被添加好友";
+        ev.msg = QStringLiteral("机器人被添加好友");
         m_info->今日好友数量++;
         m_info->好友本次++;
-        ev.user = d.value("openid").toString();
+        ev.user = d.value(QStringLiteral("openid")).toString();
 
     }
-    else if (ev.msgType == "FRIEND_DEL") { //好友删除
+    else if (ev.msgType == QStringLiteral("FRIEND_DEL")) { //好友删除
         ev.type = 2; ev.subType = 7;
-        ev.user = d.value("openid").toString();
-        ev.msg = "机器人被删除好友";
+        ev.user = d.value(QStringLiteral("openid")).toString();
+        ev.msg = QStringLiteral("机器人被删除好友");
         m_info->今日删除好友数量++;
         m_info->删好友本次++;
     }
-    else if (ev.msgType == "C2C_MSG_REJECT") {
+    else if (ev.msgType == QStringLiteral("C2C_MSG_REJECT")) {
         ev.type = 5; ev.subType = 8;
-        ev.user = d.value("openid").toString();
-        ev.msg="私聊主动消息被拒绝";
+        ev.user = d.value(QStringLiteral("openid")).toString();
+        ev.msg=QStringLiteral("私聊主动消息被拒绝");
     }
-    else if (ev.msgType == "C2C_MSG_RECEIVE") {
+    else if (ev.msgType == QStringLiteral("C2C_MSG_RECEIVE")) {
         ev.type = 5; ev.subType = 9;
-        ev.user = d.value("openid").toString();
-        ev.msg="私聊主动消息被同意";
+        ev.user = d.value(QStringLiteral("openid")).toString();
+        ev.msg=QStringLiteral("私聊主动消息被同意");
     }
 
     // ========== 3. 频道 Guild 事件 ==========
-    else if (ev.msgType == "GUILD_CREATE") {
+    else if (ev.msgType == QStringLiteral("GUILD_CREATE")) {
         ev.type = 11; ev.subType = 1;
-        ev.guildId = d.value("id").toString();
-        ev.user = d.value("op_user_id").toString();
-        ev.msg = d.value("name").toString();
+        ev.guildId = d.value(QStringLiteral("id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
+        ev.msg = d.value(QStringLiteral("name")).toString();
         m_info->今日频道数量++;
     }
-    else if (ev.msgType == "GUILD_UPDATE") {
+    else if (ev.msgType == QStringLiteral("GUILD_UPDATE")) {
         ev.type = 11; ev.subType = 2;
-        ev.guildId = d.value("id").toString();
-        ev.msg = d.value("name").toString();
+        ev.guildId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("name")).toString();
     }
-    else if (ev.msgType == "GUILD_DELETE") {
+    else if (ev.msgType == QStringLiteral("GUILD_DELETE")) {
         ev.type = 11; ev.subType = 3;
-        ev.guildId = d.value("id").toString();
-        ev.user = d.value("op_user_id").toString();
+        ev.guildId = d.value(QStringLiteral("id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
         m_info->今日退出频道数量++;
     }
     // ========== 4. 子频道事件 ==========
-    else if (ev.msgType == "CHANNEL_CREATE") {
+    else if (ev.msgType == QStringLiteral("CHANNEL_CREATE")) {
         ev.type = 12; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("id").toString();
-        ev.msg = d.value("name").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("name")).toString();
     }
-    else if (ev.msgType == "CHANNEL_UPDATE") {
+    else if (ev.msgType == QStringLiteral("CHANNEL_UPDATE")) {
         ev.type = 12; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("id").toString();
-        ev.msg = d.value("name").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("id")).toString();
+        ev.msg = d.value(QStringLiteral("name")).toString();
     }
-    else if (ev.msgType == "CHANNEL_DELETE") {
+    else if (ev.msgType == QStringLiteral("CHANNEL_DELETE")) {
         ev.type = 12; ev.subType = 3;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("id")).toString();
     }
     // ========== 5. 频道成员事件 ==========
-    else if (ev.msgType == "GUILD_MEMBER_ADD") {
+    else if (ev.msgType == QStringLiteral("GUILD_MEMBER_ADD")) {
         ev.type = 13; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.user = d.value("op_user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
     }
-    else if (ev.msgType == "GUILD_MEMBER_UPDATE") {
+    else if (ev.msgType == QStringLiteral("GUILD_MEMBER_UPDATE")) {
         ev.type = 13; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.user = d.value("op_user_id").toString();
-        ev.nickname = d.value("nick").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
+        ev.nickname = d.value(QStringLiteral("nick")).toString();
     }
-    else if (ev.msgType == "GUILD_MEMBER_REMOVE") {
+    else if (ev.msgType == QStringLiteral("GUILD_MEMBER_REMOVE")) {
         ev.type = 13; ev.subType = 3;
-        ev.guildId = d.value("guild_id").toString();
-        ev.user = d.value("op_user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
     }
 
     // ========== 8. 互动回调事件 ==========
-    else if (ev.msgType == "INTERACTION_CREATE") {
+    else if (ev.msgType == QStringLiteral("INTERACTION_CREATE")) {
         ev.subType = 1;
-        ev.callbackId = d.value("id").toString();
-        ev.callbackType = d.value("chat_type").toInt();
-        QJsonObject resolved = d.value("data").toObject().value("resolved").toObject();
-        ev.msg = resolved.value("button_data").toString();
-        int type = d.value("type").toInt(); //13为点赞
+        ev.callbackId = d.value(QStringLiteral("id")).toString();
+        ev.callbackType = d.value(QStringLiteral("chat_type")).toInt();
+        QJsonObject resolved = d.value(QStringLiteral("data")).toObject().value(QStringLiteral("resolved")).toObject();
+        ev.msg = resolved.value(QStringLiteral("button_data")).toString();
+        int type = d.value(QStringLiteral("type")).toInt(); //13为点赞
 
         if (ev.callbackType == 0)
         {
             ev.type = 1;
-            ev.guildId = d.value("guild_id").toString();
-            ev.groupId = d.value("channel_id").toString();
-            ev.user = resolved.value("user_id").toString();
+            ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+            ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+            ev.user = resolved.value(QStringLiteral("user_id")).toString();
         }else if (ev.callbackType == 1) {
             ev.type = 0;
 
-            ev.user = d.value("group_member_openid").toString();
+            ev.user = d.value(QStringLiteral("group_member_openid")).toString();
         } else if (ev.callbackType == 2){
             ev.type = 2;
-            ev.groupId = d.value("union_openid").toString();
+            ev.groupId = d.value(QStringLiteral("union_openid")).toString();
             if(ev.groupId.isEmpty())
-                ev.groupId = d.value("user_openid").toString();
+                ev.groupId = d.value(QStringLiteral("user_openid")).toString();
             ev.user = ev.groupId;
         } //频道私聊没按钮
         if(type==13)
         {
-            QString feedback_opt = resolved.value("feedback_opt").toString();
-            if(feedback_opt=="REGENERATE")
+            QString feedback_opt = resolved.value(QStringLiteral("feedback_opt")).toString();
+            if(feedback_opt==QStringLiteral("REGENERATE"))
             {
                 int logindex = ev.msg.toInt();
                 if(logindex >0)
@@ -1769,202 +1769,202 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
                     ev.at_you = true;
                 }
             }
-            int checked =(resolved.value("checked").toInt()==1);
-            if(feedback_opt=="LIKE")
+            int checked =(resolved.value(QStringLiteral("checked")).toInt()==1);
+            if(feedback_opt==QStringLiteral("LIKE"))
             {
-                ev.msg =QString("%1:%2").arg(checked?"消息点赞👍":"取消点赞👍",ev.msg) ;
+                ev.msg =QStringLiteral("%1:%2").arg(checked?QStringLiteral("消息点赞👍"):QStringLiteral("取消点赞👍"),ev.msg) ;
             }
-            if(feedback_opt=="UNLIKE")
+            if(feedback_opt==QStringLiteral("UNLIKE"))
             {
-                ev.msg =QString("%1:%2").arg(checked?"消息差评👎":"取消差评👎",ev.msg) ;
+                ev.msg =QStringLiteral("%1:%2").arg(checked?QStringLiteral("消息差评👎"):QStringLiteral("取消差评👎"),ev.msg) ;
             }
         }
     }
-    else if (ev.msgType == "GROUP_MSG_REJECT") {
+    else if (ev.msgType == QStringLiteral("GROUP_MSG_REJECT")) {
         ev.type = 4; ev.subType = 10;
-        ev.user = payload.value("op_member_openid").toString();
-        ev.msg="群主动消息被拒绝";
+        ev.user = payload.value(QStringLiteral("op_member_openid")).toString();
+        ev.msg=QStringLiteral("群主动消息被拒绝");
     }
-    else if (ev.msgType == "GROUP_BOT_PROACTIVE_MSG_CHANGE") {
+    else if (ev.msgType == QStringLiteral("GROUP_BOT_PROACTIVE_MSG_CHANGE")) {
         ev.type = 4; ev.subType = 11;
-        ev.user = payload.value("op_member_openid").toString();
-        ev.msg="群主动消息被同意";
+        ev.user = payload.value(QStringLiteral("op_member_openid")).toString();
+        ev.msg=QStringLiteral("群主动消息被同意");
     }
      // ========== 6. 消息删除事件 ==========
-    else if (ev.msgType == "MESSAGE_DELETE") {
+    else if (ev.msgType == QStringLiteral("MESSAGE_DELETE")) {
         ev.type = 14; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.msgId = payload.value("id").toString();
-        ev.user = d.value("op_user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.msgId = payload.value(QStringLiteral("id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
     }
-    else if (ev.msgType == "PUBLIC_MESSAGE_DELETE") {
+    else if (ev.msgType == QStringLiteral("PUBLIC_MESSAGE_DELETE")) {
         ev.type = 14; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.msgId = payload.value("id").toString();
-        ev.user = d.value("op_user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.msgId = payload.value(QStringLiteral("id")).toString();
+        ev.user = d.value(QStringLiteral("op_user_id")).toString();
     }
-    else if (ev.msgType == "DIRECT_MESSAGE_DELETE") {
+    else if (ev.msgType == QStringLiteral("DIRECT_MESSAGE_DELETE")) {
         ev.type = 14; ev.subType = 3;
-        ev.guildId = d.value("guild_id").toString();
-        ev.msgId = payload.value("id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.msgId = payload.value(QStringLiteral("id")).toString();
     }
     // ========== 7. 表情表态事件 ==========
-    else if (ev.msgType == "MESSAGE_REACTION_ADD") {
+    else if (ev.msgType == QStringLiteral("MESSAGE_REACTION_ADD")) {
         ev.type = 15; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.msgId = d.value("message_id").toString();
-        ev.user = d.value("user_id").toString();
-        ev.msg = d.value("emoji").toObject().value("name").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.msgId = d.value(QStringLiteral("message_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
+        ev.msg = d.value(QStringLiteral("emoji")).toObject().value(QStringLiteral("name")).toString();
     }
-    else if (ev.msgType == "MESSAGE_REACTION_REMOVE") {
+    else if (ev.msgType == QStringLiteral("MESSAGE_REACTION_REMOVE")) {
         ev.type = 15; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.msgId = d.value("message_id").toString();
-        ev.user = d.value("user_id").toString();
-        ev.msg = d.value("emoji").toObject().value("name").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.msgId = d.value(QStringLiteral("message_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
+        ev.msg = d.value(QStringLiteral("emoji")).toObject().value(QStringLiteral("name")).toString();
     }
     // ========== 9. 消息审核事件 ==========
-    else if (ev.msgType == "MESSAGE_AUDIT_PASS") {
+    else if (ev.msgType == QStringLiteral("MESSAGE_AUDIT_PASS")) {
         ev.type = 8; ev.subType = 1;
-        ev.msgId = d.value("message_id").toString();
+        ev.msgId = d.value(QStringLiteral("message_id")).toString();
     }
-    else if (ev.msgType == "MESSAGE_AUDIT_REJECT") {
+    else if (ev.msgType == QStringLiteral("MESSAGE_AUDIT_REJECT")) {
         ev.type = 8; ev.subType = 2;
-        ev.msgId = d.value("message_id").toString();
-        ev.msg = d.value("reason").toString();
+        ev.msgId = d.value(QStringLiteral("message_id")).toString();
+        ev.msg = d.value(QStringLiteral("reason")).toString();
     }
     // ========== 10. 论坛事件 ==========
-    else if (ev.msgType == "FORUM_THREAD_CREATE") {
+    else if (ev.msgType == QStringLiteral("FORUM_THREAD_CREATE")) {
         ev.type = 16; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("author_id").toString();
-        ev.msg = d.value("thread_name").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("author_id")).toString();
+        ev.msg = d.value(QStringLiteral("thread_name")).toString();
     }
-    else if (ev.msgType == "FORUM_THREAD_UPDATE") {
+    else if (ev.msgType == QStringLiteral("FORUM_THREAD_UPDATE")) {
         ev.type = 16; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("author_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("author_id")).toString();
     }
-    else if (ev.msgType == "FORUM_THREAD_DELETE") {
+    else if (ev.msgType == QStringLiteral("FORUM_THREAD_DELETE")) {
         ev.type = 16; ev.subType = 3;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
     }
-    else if (ev.msgType == "FORUM_POST_CREATE") {
+    else if (ev.msgType == QStringLiteral("FORUM_POST_CREATE")) {
         ev.type = 16; ev.subType = 4;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("author_id").toString();
-        ev.msg = d.value("content").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("author_id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
     }
-    else if (ev.msgType == "FORUM_POST_DELETE") {
+    else if (ev.msgType == QStringLiteral("FORUM_POST_DELETE")) {
         ev.type = 16; ev.subType = 5;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
     }
-    else if (ev.msgType == "FORUM_REPLY_CREATE") {
+    else if (ev.msgType == QStringLiteral("FORUM_REPLY_CREATE")) {
         ev.type = 16; ev.subType = 6;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("author_id").toString();
-        ev.msg = d.value("content").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("author_id")).toString();
+        ev.msg = d.value(QStringLiteral("content")).toString();
     }
-    else if (ev.msgType == "FORUM_REPLY_DELETE") {
+    else if (ev.msgType == QStringLiteral("FORUM_REPLY_DELETE")) {
         ev.type = 16; ev.subType = 7;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
     }
-    else if (ev.msgType == "FORUM_PUBLISH_AUDIT_RESULT") {
+    else if (ev.msgType == QStringLiteral("FORUM_PUBLISH_AUDIT_RESULT")) {
         ev.type = 16; ev.subType = 8;
-        ev.msgId = d.value("publish_id").toString();
-        ev.msg = d.value("result").toString();
+        ev.msgId = d.value(QStringLiteral("publish_id")).toString();
+        ev.msg = d.value(QStringLiteral("result")).toString();
     }
 
     // ========== 11. 音频事件 ==========
-    else if (ev.msgType == "AUDIO_START") {
+    else if (ev.msgType == QStringLiteral("AUDIO_START")) {
         ev.type = 17; ev.subType = 1;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
     }
-    else if (ev.msgType == "AUDIO_FINISH") {
+    else if (ev.msgType == QStringLiteral("AUDIO_FINISH")) {
         ev.type = 17; ev.subType = 2;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
     }
-    else if (ev.msgType == "AUDIO_ON_MIC") {
+    else if (ev.msgType == QStringLiteral("AUDIO_ON_MIC")) {
         ev.type = 17; ev.subType = 3;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
     }
-    else if (ev.msgType == "AUDIO_OFF_MIC") {
+    else if (ev.msgType == QStringLiteral("AUDIO_OFF_MIC")) {
         ev.type = 17; ev.subType = 4;
-        ev.guildId = d.value("guild_id").toString();
-        ev.groupId = d.value("channel_id").toString();
-        ev.user = d.value("user_id").toString();
+        ev.guildId = d.value(QStringLiteral("guild_id")).toString();
+        ev.groupId = d.value(QStringLiteral("channel_id")).toString();
+        ev.user = d.value(QStringLiteral("user_id")).toString();
     }
-    else if (ev.msgType == "GROUP_MEMBER_ADD") {
+    else if (ev.msgType == QStringLiteral("GROUP_MEMBER_ADD")) {
         ev.type = 0; ev.subType = 2;
-         ev.user = d.value("member_openid").toString();
-        ev.msg = "该成员加入本群...";
+         ev.user = d.value(QStringLiteral("member_openid")).toString();
+        ev.msg = QStringLiteral("该成员加入本群...");
     }
-    else if (ev.msgType == "GROUP_MEMBER_REMOVE") {
+    else if (ev.msgType == QStringLiteral("GROUP_MEMBER_REMOVE")) {
         ev.type = 0; ev.subType = 3;
-         ev.user = d.value("member_openid").toString();
-        ev.msg = "群成员退群...";
+         ev.user = d.value(QStringLiteral("member_openid")).toString();
+        ev.msg = QStringLiteral("群成员退群...");
     }
-    else if (ev.msgType == "GROUP_JOIN_REQUEST") {
+    else if (ev.msgType == QStringLiteral("GROUP_JOIN_REQUEST")) {
         ev.type = 18; ev.subType = 0;
-        ev.user = d.value("member_openid").toString();
-        ev.callbackId = d.value("join_request_id").toString();
-        ev.nickname =d.value("username").toString();
-        ev.user2 =d.value("invited_by").toString();
+        ev.user = d.value(QStringLiteral("member_openid")).toString();
+        ev.callbackId = d.value(QStringLiteral("join_request_id")).toString();
+        ev.nickname =d.value(QStringLiteral("username")).toString();
+        ev.user2 =d.value(QStringLiteral("invited_by")).toString();
         if(!ev.user2.isEmpty())
             ev.subType = 1;
-        QJsonObject o2=d["verify_info"].toObject();
-        QJsonArray arr=o2["review_qa_list"].toArray();
+        QJsonObject o2=d[QStringLiteral("verify_info")].toObject();
+        QJsonArray arr=o2[QStringLiteral("review_qa_list")].toArray();
         if(arr.size()>0)
         {
             QJsonObject o3 = arr.at(0).toObject();
-            ev.extra ="问题："+ o3["question"].toString()+"\n答案："+o3["answer"].toString();
+            ev.extra =QStringLiteral("问题：")+ o3[QStringLiteral("question")].toString()+QStringLiteral("\n答案：")+o3[QStringLiteral("answer")].toString();
         }
-        ev.msg ="【申请加群】"+ev.extra;
+        ev.msg =QStringLiteral("【申请加群】")+ev.extra;
     }
-    else if (ev.msgType == "REWARDED_AD_COMPLETE") {
-        ev.type = (d.value("chat_type").toString()=="c2c")?2:0;
+    else if (ev.msgType == QStringLiteral("REWARDED_AD_COMPLETE")) {
+        ev.type = (d.value(QStringLiteral("chat_type")).toString()==QStringLiteral("c2c"))?2:0;
         ev.subType = 5;
-        ev.msg = "用户广告完成通知";
+        ev.msg = QStringLiteral("用户广告完成通知");
         //不加锁 这个统计无所谓
         m_info->ad_watched_total++;
         m_info->ad_watched++;
         m_info->ad_watched_day++;
     }
-    else if (ev.msgType == "GROUP_BOT_PERMISSION_CHANGE") {
-        ev.user = payload.value("op_member_openid").toString();
-        ev.msg = "机器人群管权限调整";
+    else if (ev.msgType == QStringLiteral("GROUP_BOT_PERMISSION_CHANGE")) {
+        ev.user = payload.value(QStringLiteral("op_member_openid")).toString();
+        ev.msg = QStringLiteral("机器人群管权限调整");
         ev.type=20;
     }
-    else if (ev.msgType == "GROUP_MEMBER_ROLE_CHANGE") {
-        ev.user = payload.value("member_openid").toString();
-        QString type = payload.value("member_role").toString();
-        bool admin = (type == "admin");
+    else if (ev.msgType == QStringLiteral("GROUP_MEMBER_ROLE_CHANGE")) {
+        ev.user = payload.value(QStringLiteral("member_openid")).toString();
+        QString type = payload.value(QStringLiteral("member_role")).toString();
+        bool admin = (type == QStringLiteral("admin"));
 
         if(ev.user==m_info->unid)
         {
             ev.bot_admin = admin;
-            if(admin) ev.msg = "机器人被设置为管理";
-            else ev.msg = "机器人被取消管理";
+            if(admin) ev.msg = QStringLiteral("机器人被设置为管理");
+            else ev.msg = QStringLiteral("机器人被取消管理");
         }else{
-            if(admin) ev.msg = "该用户被设置为管理员";
-            else ev.msg = "该用户被取消管理";
+            if(admin) ev.msg = QStringLiteral("该用户被设置为管理员");
+            else ev.msg = QStringLiteral("该用户被取消管理");
         }
 
         ev.type=19;
@@ -1972,12 +1972,12 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     else {
         ev.type = 99;
         ev.extra = text;
-        ev.msg="未解析事件:" + ev.msgType;
+        ev.msg=QStringLiteral("未解析事件:") + ev.msgType;
     }
 
-    if(ev.msgId.isEmpty()) ev.msgId = payload.value("id").toString();
-    if(ev.user.isEmpty()) ev.user = d.value("member_openid").toString();
-    if(ev.user.isEmpty()) ev.user = d.value("user_openid").toString();
+    if(ev.msgId.isEmpty()) ev.msgId = payload.value(QStringLiteral("id")).toString();
+    if(ev.user.isEmpty()) ev.user = d.value(QStringLiteral("member_openid")).toString();
+    if(ev.user.isEmpty()) ev.user = d.value(QStringLiteral("user_openid")).toString();
 
     if(ev.groupId.isEmpty()) ev.groupId = ev.user;
     if(neizev(d,ev)) return; //真是代表被处理 没必要传递下去
@@ -1986,70 +1986,70 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     if (ev.type == 0 && ev.subType == 2 && (ev.bitmap & BIT_RUQUN_YZ))
     {
         setGroupRestrictChatSetting(ev.groupId,ev.user,30*1440*60-1,[this,ev](const QString &resp,auto){
-            if(resp=="{}")
+            if(resp==QStringLiteral("{}"))
             {
                 auto *db = g_botdb[ev.appid];
                 db->addJojiyzRecord(ev.groupId,ev.user_int);
                 QString text = m_info->jojnhf;
                 if(text.isEmpty())
-                    text = QString("<@%1> 请在5分钟内点击下面按钮 完成验证 超时踢出").arg(ev.user);
-                if(text.startsWith("#python")) text =python_code(text,ev);
+                    text = QStringLiteral("<@%1> 请在5分钟内点击下面按钮 完成验证 超时踢出").arg(ev.user);
+                if(text.startsWith(QStringLiteral("#python"))) text =python_code(text,ev);
                 else{
-                    text.replace("{ID}",ev.user);
-                    text.replace("{群昵称}",ev.groupname);
-                    if(text.contains("{头像}"))
-                            text.replace("{头像}", QString(">![#24px #24px](https://thirdqq.qlogo.cn/qqapp/%1/%2/100)").arg(ev.appid).arg(ev.user));
+                    text.replace(QStringLiteral("{ID}"),ev.user);
+                    text.replace(QStringLiteral("{群昵称}"),ev.groupname);
+                    if(text.contains(QStringLiteral("{头像}")))
+                            text.replace(QStringLiteral("{头像}"), QStringLiteral(">![#24px #24px](https://thirdqq.qlogo.cn/qqapp/%1/%2/100)").arg(ev.appid).arg(ev.user));
 
                 }
-                text+=R"(#b:#{"keyboard":{"content":{"rows":[{"buttons":[{"action":{"data":"入群验证","permission":{"type":2},"type":1,"unsupport_tips":"不支持"},"id":"1","render_data":{"label":"点我验证","style":1,"visited_label":"点我验证"}}]},{"buttons":[{"action":{"data":"免验证 %1","permission":{"type":2},"type":2,"unsupport_tips":"不支持"},"id":"2","render_data":{"label":"免验证（需权限） ","style":1,"visited_label":"免验证"}}]}]}}}#b:#)";
+                text+=QStringLiteral(R"(#b:#{"keyboard":{"content":{"rows":[{"buttons":[{"action":{"data":"入群验证","permission":{"type":2},"type":1,"unsupport_tips":"不支持"},"id":"1","render_data":{"label":"点我验证","style":1,"visited_label":"点我验证"}}]},{"buttons":[{"action":{"data":"免验证 %1","permission":{"type":2},"type":2,"unsupport_tips":"不支持"},"id":"2","render_data":{"label":"免验证（需权限） ","style":1,"visited_label":"免验证"}}]}]}}}#b:#)");
                 text=text.arg(ev.user);
-                send_msgAsync(ev.type,ev.groupId,"[入群验证]",text,ev.msgId);
+                send_msgAsync(ev.type,ev.groupId,QStringLiteral("[入群验证]"),text,ev.msgId);
             }
 
         });
 
     }
 
-    if(ev.msg=="广告积分")
+    if(ev.msg==QStringLiteral("广告积分"))
     {
-        QString text = "点击下发按钮查看广告 完成后可获得1000铃铛";
-        send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId,2,false,0,false,[this,ev](const QString &resp,auto){
-            if(resp.contains("message")){
+        QString text = QStringLiteral("点击下发按钮查看广告 完成后可获得1000铃铛");
+        send_msgAsync(ev.type,ev.groupId,QStringLiteral("[广告观看]"),text,ev.msgId,2,false,0,false,[this,ev](const QString &resp,auto){
+            if(resp.contains(QStringLiteral("message"))){
                 QString text = resp;
-                send_msgAsync(ev.type,ev.groupId,"[广告观看]",text,ev.msgId);
+                send_msgAsync(ev.type,ev.groupId,QStringLiteral("[广告观看]"),text,ev.msgId);
             }
         });
         return;
     }
 
-    if(ev.msg=="更新日志" && !m_info->gxrz.isEmpty())
+    if(ev.msg==QStringLiteral("更新日志") && !m_info->gxrz.isEmpty())
     {
-        send_msgAsync(ev.type,ev.groupId,"[私有指令]",m_info->gxrz,ev.msgId);
+        send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有指令]"),m_info->gxrz,ev.msgId);
         return ;
     }
     if (handleLottery(ev)) return;
     int signAggTok = 0;
-    if(ev.msg=="签到")
+    if(ev.msg==QStringLiteral("签到"))
     {
         signAggTok = signAggBegin(ev.type, ev.groupId, ev.msgId);
         handleSignIn(ev, signAggTok);            // 内置那条走聚合（token 失效时它会自己发）
     }
 
-    if(ev.msg=="菜单" && !m_info->caidan.isEmpty())
+    if(ev.msg==QStringLiteral("菜单") && !m_info->caidan.isEmpty())
     {
-        send_msgAsync(ev.type,ev.groupId,"[私有指令]",m_info->caidan,ev.msgId);
+        send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有指令]"),m_info->caidan,ev.msgId);
         return ;
 
-    }else if(ev.msg =="帮助" || ev.msg =="help")
+    }else if(ev.msg ==QStringLiteral("帮助") || ev.msg ==QStringLiteral("help"))
     {
         if(!m_info->help.isEmpty())
         {
-            send_msgAsync(ev.type,ev.groupId,"[私有指令]",m_info->help,ev.msgId);
+            send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有指令]"),m_info->help,ev.msgId);
             return ;
         }
     }else if(ev.msg.isEmpty() && ev.at_you && !m_info->emptyAt.isEmpty())
     {
-        send_msgAsync(ev.type,ev.groupId,"[私有指令]",m_info->emptyAt,ev.msgId);
+        send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有指令]"),m_info->emptyAt,ev.msgId);
         return ;
     }
 
@@ -2072,19 +2072,19 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
     if(signAggTok > 0)
         ev.msgId = QStringLiteral("|S%1|%2").arg(signAggTok).arg(ev.msgId);
 
-    d["content"] = ev.msg;
-    d["id"] = ev.msgId;
-    d["user_openid"] = ev.user;
-    d["group_openid"]=ev.groupId;
-    payload["d"] = d;
-    payload["user_id"] = ev.user_int;
-    payload["appid"]=ev.appid;
+    d[QStringLiteral("content")] = ev.msg;
+    d[QStringLiteral("id")] = ev.msgId;
+    d[QStringLiteral("user_openid")] = ev.user;
+    d[QStringLiteral("group_openid")]=ev.groupId;
+    payload[QStringLiteral("d")] = d;
+    payload[QStringLiteral("user_id")] = ev.user_int;
+    payload[QStringLiteral("appid")]=ev.appid;
 
-    payload["member_role"]=ev.member_role;
-    payload["at_you"]=ev.at_you;
-    payload["type"]=ev.type;
-    payload["GroupName"]=ev.groupname;
-    payload["username"]=ev.nickname2;
+    payload[QStringLiteral("member_role")]=ev.member_role;
+    payload[QStringLiteral("at_you")]=ev.at_you;
+    payload[QStringLiteral("type")]=ev.type;
+    payload[QStringLiteral("GroupName")]=ev.groupname;
+    payload[QStringLiteral("username")]=ev.nickname2;
     ev.raw = QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact));
     if(强制审核昵称)
     {
@@ -2240,12 +2240,12 @@ bool QQBotClient::neizev(const QJsonObject &d,MessageEvent &ev)
 
     if(ev.type==0 && ev.subType ==4  ){
         if(!m_info->welcomeMsg.isEmpty()){
-            send_msgAsync(ev.type,ev.groupId,"[私有欢迎语]",m_info->welcomeMsg,ev.msgId);
+            send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有欢迎语]"),m_info->welcomeMsg,ev.msgId);
             return true;
         }
     }else if( ev.type==2 && ev.subType ==6){
         if(!m_info->welcomeMsg2.isEmpty()){
-            send_msgAsync(ev.type,ev.groupId,"[私有欢迎语]",m_info->welcomeMsg2,ev.msgId);
+            send_msgAsync(ev.type,ev.groupId,QStringLiteral("[私有欢迎语]"),m_info->welcomeMsg2,ev.msgId);
             return true;
         }
     }
