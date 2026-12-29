@@ -12918,6 +12918,7 @@ void AppWindow::qqFlushTools()
     }
 }
 
+
 // 收到 QQ 消息（钩子跑在 bot 线程池里，这里自己切回 GUI 线程）
 bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
                              const QString &sendId, const QString &text,
@@ -12926,43 +12927,23 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     if (type != 0 && type != 2) return false;          // 0=群 2=私聊；频道(1/3)等其它来源不接
     if (appid != m_qqAppid || m_qqAppid <= 0) return false;
 
-    // 指令一律 # 开头：# 后面的才是指令体，其余任何文字（哪怕长得像指令）都当对话内容 ——
-    // 「新对话」这种话在聊天里完全可能出现，不 # 化就会误吞。
-    const QString t = text.trimmed();
-    const bool hashed = t.startsWith(QLatin1Char('#')) || t.startsWith(QChar(0xFF03));   // # 或 ＃
-    const QString c = hashed ? t.mid(1).trimmed() : QString();      // 指令体（非 # 开头 = 空）
-    const bool modeNow = g_config.value(QStringLiteral("ai_qq_mode")).toBool(false);
-    // 入口命令留个宽容：没进对话模式时直接发「切换对话模式」（不带 #）也认，
-    // 那时它不可能是对话内容（没进模式，非 # 消息本来就被放行给内置指令）
-    const bool isToggle = (c == QStringLiteral("切换对话模式"))
-                          || (!modeNow && t == QStringLiteral("切换对话模式"));
-    const bool isExit   = (c == QStringLiteral("退出对话模式") || c == QStringLiteral("结束对话模式"));
-
     // 这条分支里还可能在 bot 线程上：发消息一律投回 GUI 线程
     auto postAny = [this](const QString &s) {
         QMetaObject::invokeMethod(this, [this, s]() { qqSendText(s); }, Qt::QueuedConnection);
     };
 
-    // ── 认人：**只有配置里那个 openid 能触发**（私聊、群都一样） ──
+    // ── 先认人，再解析指令：**只有配置里那个 openid 能触发**（私聊、群都一样） ──
     // 群里和私聊的 ev.user 都是 author.union_openid（见 parseMessageEvent），同一个人是同一个值，
     // 所以不需要另存一套「群成员 openid」。私聊里 ev.groupId 是 author.id，也可能就是配置值。
     const bool sameUser = !m_qqOpenid.isEmpty()
                           && (user.compare(m_qqOpenid, Qt::CaseInsensitive) == 0
                               || sendId.compare(m_qqOpenid, Qt::CaseInsensitive) == 0);
 
-    // ── #设置会话群：只决定「接哪个群」 ──
-    // 发送目标不归它管 —— 哪来的消息就回哪里（见下面刷 m_qqSendType/m_qqSendId），
-    // 所以私聊不需要「设置会话私聊」，群也没有「切回私聊」这回事。
-    const bool wantGroup = (c == QStringLiteral("设置会话群") || c == QStringLiteral("设置群会话")
-                            || c == QStringLiteral("绑定群") || c == QStringLiteral("设置会话 群")
-                            // 没带 # 也认：群里 @我 打「设置会话群」是最自然的写法
-                            || t == QStringLiteral("设置会话群"));
-
     if (!sameUser) {
         // 唯一例外：群里想设置会话群、但配置里的 openid 和群里的 union_openid 对不上
         // （从 WebUI 抄的可能是私聊 author.id）→ 说清楚该填哪个，别让人以为功能坏了。
         // 只在**还没接过群**时提示，已经设过之后别人在别的群发这句就静默交回原逻辑。
-        if (wantGroup && type == 0 && m_qqGroupId.isEmpty()) {
+        if (type == 0 && m_qqGroupId.isEmpty() && text=="#设置会话群") {
             postAny(QStringLiteral("设置没生效：你在群里是 …%1，和设置里填的 openid 对不上。\n"
                                    "把设置弹窗里的 openid 换成上面这个再发一次。")
                     .arg(user.right(8)));
@@ -12970,6 +12951,23 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
         }
         return false;
     }
+
+    // 指令一律 # 开头：# 后面的才是指令体，其余任何文字（哪怕长得像指令）都当对话内容 ——
+    // 「新对话」这种话在聊天里完全可能出现，不 # 化就会误吞。
+    // text 在 qqbotclient 里已经 trim 过，这里不再 trimmed()；指令直接跟 "#xxx" 字面量比，
+    // 全角 ＃ 和「# 后面多打的空格」先归一（cmd 与 text 隐式共享，普通消息不拷正文）。
+    QString cmd = text;
+    if (cmd.startsWith(QChar(0xFF03))) cmd[0] = QLatin1Char('#');
+    if (cmd.size() > 1 && cmd.startsWith(QLatin1Char('#')) && cmd.at(1).isSpace())
+        cmd = QLatin1Char('#') + cmd.mid(1).trimmed();
+    const bool hashed = cmd.startsWith(QLatin1Char('#'));
+    const bool modeNow = g_config.value(QStringLiteral("ai_qq_mode")).toBool(false);
+    // 入口命令留个宽容：没进对话模式时直接发「切换对话模式」（不带 #）也认，
+    // 那时它不可能是对话内容（没进模式，非 # 消息本来就被放行给内置指令）
+    const bool isToggle = (cmd == QStringLiteral("#切换对话模式"))
+                          || (!modeNow && cmd == QStringLiteral("切换对话模式"));
+    const bool isExit   = (cmd == QStringLiteral("#退出对话模式") || cmd == QStringLiteral("#结束对话模式"));
+    const bool wantGroup = (text=="#设置会话群");
 
     if (wantGroup) {
         if (type != 0) {
@@ -13024,8 +13022,8 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
 
     // ── 中断：# 开头所以不会被当成对话内容发下去 ──
     // 审核等待中也认（顺带当成「拒绝」，不然命令线程还要白等 10 分钟）
-    if (c == QStringLiteral("中断") || c == QStringLiteral("停止")
-        || c == QStringLiteral("停止任务")) {
+    if (cmd == QStringLiteral("#中断") || cmd == QStringLiteral("#停止")
+        || cmd == QStringLiteral("#停止任务")) {
         if (qqAskPending()) qqAskReply(false);
         QMetaObject::invokeMethod(this, [this]() {
             if (m_stream) {
@@ -13051,8 +13049,8 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     // ── #ai审核：把正在等的那张卡片再发一遍（通知滑走了 / 消息被删了时用）──
     // 必须放在「审核等待中」判定**之前**：否则它会被人当成一条既非同意也非拒绝的答复，
     // 只会得到「正在等你确认上一句」那句，卡片永远调不出来。
-    if (c == QStringLiteral("ai审核") || c == QStringLiteral("AI审核")
-        || c == QStringLiteral("待审核") || c == QStringLiteral("查看审核")) {
+    if (cmd == QStringLiteral("#ai审核") || cmd == QStringLiteral("#AI审核")
+        || cmd == QStringLiteral("#待审核") || cmd == QStringLiteral("#查看审核")) {
         QString ttl, bdy;
         bool waiting = false;
         {
@@ -13076,7 +13074,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     // ── #审核：在手机上直接改命令审核方式（和右栏那个下拉框同一份配置）──
     // 不带参数 = 看当前是哪种；认「自动 / 不审核 / 每次」这几种说法（也吃 off/auto/ask）。
     // 也放在「审核等待中」之前：#审核 不是答复，不该被那句「正在等你确认」吞掉。
-    QString askCmd = c;
+    QString askCmd = hashed ? cmd.mid(1) : QString();   // # 后面的指令体
     if (askCmd == QStringLiteral("不审核"))          askCmd = QStringLiteral("审核 不审核");
     else if (askCmd == QStringLiteral("自动审核"))   askCmd = QStringLiteral("审核 自动");
     if (askCmd == QStringLiteral("审核") || askCmd.startsWith(QStringLiteral("审核 "))
@@ -13130,7 +13128,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     // **必须在这个位置判**（还没切 GUI 线程）：GUI 线程正卡在等答复里，
     // 这时候再 invokeMethod 过去就谁也等不到谁。答复只动锁里的标量，纯数据，线程安全。
     if (qqAskPending()) {
-        const QString ans = hashed ? c : t;          // #同意 / 同意 都认
+        const QString ans = hashed ? cmd.mid(1) : cmd;          // #同意 / 同意 都认
         if (qqAskIsNo(ans)) {
             qqAskReply(false);
             postAny(QStringLiteral("❌ 已拒绝，这条不执行。"));
@@ -13204,7 +13202,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     // ── 转发内容开关：#屏蔽思考 / #显示思考 / #屏蔽工具 / #显示工具 / #转发设置 ──
     // 只管 QQ 上发不发（电脑端不受影响）；配置存 g_config（ai_qq_show_think / ai_qq_show_tools，默认 true）。
     {
-        const QString k = c.simplified();
+        const QString k = hashed ? cmd.mid(1).simplified() : QString();
         const bool aboutThink = k.contains(QStringLiteral("思考"));
         const bool aboutTools = k.contains(QStringLiteral("工具"));
         const bool statusCmd = (k == QStringLiteral("转发设置") || k == QStringLiteral("显示设置")
@@ -13250,13 +13248,13 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     }
 
     // ── 工作台指令（这几个不弹框，直接做）──
-    // 全部从 c（# 后面那截）里取参数，t 只给「当对话内容」那条路用
-    auto argAfter = [&c](const QString &head) {
-        return c.mid(head.size()).trimmed();
+    // 指令统一跟 "#xxx" 比；head 传不带 # 的指令名，参数取 # + head 之后那截
+    auto argAfter = [&cmd](const QString &head) {
+        return cmd.mid(1 + head.size()).trimmed();
     };
 
-    if (c == QStringLiteral("新对话") || c == QStringLiteral("新会话")
-        || c == QStringLiteral("新建对话")) {
+    if (cmd == QStringLiteral("#新对话") || cmd == QStringLiteral("#新会话")
+        || cmd == QStringLiteral("#新建对话")) {
         if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再开新对话。")); return true; }
         if (m_dir.isEmpty()) { qqSendText(QStringLiteral("⚠ 还没选插件目录，先发 [#指定文件夹 插件名]()")); return true; }
         newChat();
@@ -13267,8 +13265,8 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     // ── 会话：列出来 / 切过去 ──
     // 手机上点不到左栏那棵树，只能给序号；序号按「最近改过的排前面」现算，
     // 所以 [#对话列表]() 里看到的 N 和 [#切换对话 N]() 用的是同一套顺序，不会错位。
-    if (c == QStringLiteral("对话列表") || c == QStringLiteral("会话列表")
-        || c == QStringLiteral("列出对话")) {
+    if (cmd == QStringLiteral("#对话列表") || cmd == QStringLiteral("#会话列表")
+        || cmd == QStringLiteral("#列出对话")) {
         const QVector<QqSessRow> rows = qqSessionRows(sessionsDir(), m_dir, 12);
         if (rows.isEmpty()) {
             qqSendText(m_dir.isEmpty()
@@ -13296,13 +13294,13 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
         return true;
     }
 
-    if (c.startsWith(QStringLiteral("切换对话")) || c.startsWith(QStringLiteral("选对话"))
-        || c.startsWith(QStringLiteral("打开对话"))) {
+    if (cmd.startsWith(QStringLiteral("#切换对话")) || cmd.startsWith(QStringLiteral("#选对话"))
+        || cmd.startsWith(QStringLiteral("#打开对话"))) {
         if (m_stream || m_run || m_drawing) {
             qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再切会话（发 [#中断]() 可以打断）。"));
             return true;
         }
-        QString arg = c;
+        QString arg = cmd.mid(1);
         for (const QString &head : {QStringLiteral("切换对话"), QStringLiteral("选对话"),
                                     QStringLiteral("打开对话")})
             if (arg.startsWith(head)) { arg = arg.mid(head.size()).trimmed(); break; }
@@ -13352,9 +13350,9 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
 
     // ── 文件夹列表 ──
     // 和 [#指定文件夹 N]() 共用同一份清单/同一套顺序（都是 qqPluginDirPaths）。
-    if (c == QStringLiteral("文件夹列表") || c == QStringLiteral("列出文件夹")
-        || c == QStringLiteral("目录列表") || c == QStringLiteral("插件列表")
-        || c == QStringLiteral("文件夹")) {
+    if (cmd == QStringLiteral("#文件夹列表") || cmd == QStringLiteral("#列出文件夹")
+        || cmd == QStringLiteral("#目录列表") || cmd == QStringLiteral("#插件列表")
+        || cmd == QStringLiteral("#文件夹")) {
         const QStringList paths = qqPluginDirPaths(m_dir);
         if (paths.isEmpty()) {
             qqSendText(QStringLiteral("没找到插件文件夹（exe 下的 plugins / plugin 都没有子目录）。\n"
@@ -13377,7 +13375,7 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
         return true;
     }
 
-    if (c.startsWith(QStringLiteral("新建插件"))) {
+    if (cmd.startsWith(QStringLiteral("#新建插件"))) {
         if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再建。")); return true; }
         const QString name = argAfter(QStringLiteral("新建插件"));
         if (name.isEmpty()) {
@@ -13396,13 +13394,13 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
 
     // 三个别名长度不同（4/5/5 字），必须按**真正命中的那个头**去截，否则少一个字就切歪
     QString dirHead;
-    if (c.startsWith(QStringLiteral("指定文件夹")))      dirHead = QStringLiteral("指定文件夹");
-    else if (c.startsWith(QStringLiteral("切换插件")))   dirHead = QStringLiteral("切换插件");
-    else if (c.startsWith(QStringLiteral("打开文件夹"))) dirHead = QStringLiteral("打开文件夹");
+    if (cmd.startsWith(QStringLiteral("#指定文件夹")))      dirHead = QStringLiteral("#指定文件夹");
+    else if (cmd.startsWith(QStringLiteral("#切换插件")))   dirHead = QStringLiteral("#切换插件");
+    else if (cmd.startsWith(QStringLiteral("#打开文件夹"))) dirHead = QStringLiteral("#打开文件夹");
 
     if (!dirHead.isEmpty()) {
         if (m_stream || m_run || m_drawing) { qqSendText(QStringLiteral("⚠ 还在跑，等这一轮结束再切目录。")); return true; }
-        QString name = c.mid(dirHead.size()).trimmed();
+        QString name = cmd.mid(dirHead.size()).trimmed();
         // 给的是序号就按 [#文件夹列表]() 那套顺序取（手机上手打中文太费劲）
         if (!name.isEmpty()) {
             bool okNum = false;
@@ -13448,14 +13446,14 @@ bool AppWindow::qqOnIncoming(int appid, int type, const QString &user,
     if (hashed) {
         qqSendText(QStringLiteral("没这条指令：%1\n"
                                   "（想把这句当对话内容发给 AI，去掉开头的 # 就行）\n\n")
-                       .arg(qqMdSafe(c)) + qqCmdHelp());
+                       .arg(qqMdSafe(cmd.mid(1))) + qqCmdHelp());
         return true;
     }
 
     // ── 其余都当 AI 对话内容 ──
-    if (t.isEmpty()) return true;
+    if (text.isEmpty()) return true;
 
-    QString say = t;
+    QString say = text;
 
     // QQ 发来的文件：[file,name=xx,url=https://...] → 下到 tmp/ai_qq/files/<文件名>。
     // 只发文件（后面没正文）→ 只保存 + 把路径攒进 m_qqPendingFiles，**不触发 AI**；

@@ -1327,12 +1327,7 @@ QString handleMessage(const MessageEvent &ev, AccountInfo *info) {
 //      遇到 <@! 会解析失败（另一个元凶）。
 // ⚠ **不切开头的 at**：框架已经把「@机器人」那个标签过滤掉了，消息里出现的 at 一定是**别人**，
 //   也就是指令目标 —— 群里最自然的写法就是「@某人 踢」。切掉的话目标就没了。
-static QString normalizeCmdMsg(QString msg)
-{
-    msg = msg.trimmed();
-    msg.replace(QLatin1String("<@!"), QLatin1String("<@"));
-    return msg;
-}
+
 
 QString ruqunhy(AccountInfo *info,const MessageEvent &ev);
 QString 内置指令(MessageEvent &ev)
@@ -2593,72 +2588,21 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
 
 //===========================================================================================================================================我猜你在找这个
 void Messages(AccountInfo *info,MessageEvent &ev) {
-
-    // 先归一化（只 trim + 把 <@!id> 折成 <@id>，不切 at —— 见 normalizeCmdMsg 的注释）。
-    ev.msg = normalizeCmdMsg(ev.msg);
-
-    if (QQBotClient *bc = m_botClients.value(info->appid_int, nullptr)) {
-        const QString buid = bc->m_info->unid;
-        if (!buid.isEmpty()) {
-            //ev.msg.remove(QLatin1String("<@!") + buid + QLatin1Char('>'));//这个是频道 频道并不是 unid 所以这个代码是有问题的
-            ev.msg.remove(QLatin1String("<@")  + buid + QLatin1Char('>'));
-            ev.msg = ev.msg.trimmed();
-        }
-    }
-
-
-    const QPair<int, QString> wrMsg = splitWrappedMsgId(ev.msgId, ev.type);
-
-    const bool groupNoAt = (ev.type == 0 && !ev.at_you
-                            && ev.msgType != QLatin1String("GROUP_AT_MESSAGE_CREATE"));
-    if (!groupNoAt && g_aiQqRouter
-        && g_aiQqRouter(info->appid_int, ev.type, ev.user, ev.groupId, ev.msg, wrMsg.second))
+    if (ev.at_you && g_aiQqRouter
+        && g_aiQqRouter(info->appid_int, ev.type, ev.user, ev.groupId, ev.msg, ev.msgId))
     {
-
-        cancelTimer(ev.groupId);
-        if (wrMsg.first >= 0 && ev.type >= 0
-            && ev.type + 1 < static_cast<int>(g_logdb.size()) && g_logdb[ev.type + 1])
-            g_logdb[ev.type + 1]->incrementBufferStatus2(static_cast<uint64_t>(wrMsg.first), 250);
-        return;
+        return ;
     }
-
-    QString ret= 内置指令(ev);
-    if(ret.isEmpty())
-        ret = admin_zl(info,ev); //机器人管理
-    if(ret=="*") return ;
-
-    if(!ret.isEmpty())
-    {
-        QQBotClient *client = m_botClients[info->appid_int];
-
-        client->send_msgAsync(ev.type,ev.groupId,"[私有指令]",ret,ev.msgId);
-        return;
-    }
-
-
     if(Blacklist::contains(info->appid_int, ev.groupId) || Blacklist::contains(info->appid_int, ev.user)) { //黑名单（按账号隔离）
         return;
     }
-    ret =ruqunhy(info,ev);
-
-    if(ret=="!!!!") return ; //命中违禁词处罚了
-
-    if(!ret.isEmpty() && ret!="*")
-    {
-        QQBotClient *client = m_botClients[info->appid_int];
-
-        client->send_msgAsync(ev.type,ev.groupId,"[入群提示]",ret,ev.msgId);
-        return;
-    }
-    QString text;
+    //QElapsedTimer  t;
+    //t.start();
+    QString text,ret;
     ret = keyword->match(info->appid_int,ev.msg);
-    if(ret.isEmpty())
-        ret = schedule->ppzl(ev,text,info);
     if(ret == "*") return;
-
     if(!ret.isEmpty())
     {
-
         if(m_botClients.contains(info->appid_int))
         {
             if(ret.startsWith("#python")) ret = python_code(ret,ev);
@@ -2673,7 +2617,27 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
     }
 
     int outlen= pluginPage->dispatch_message(ev.raw,ev);
-
+    //qDebug() <<"dispatch_message " << t.nsecsElapsed()/1000000.0  <<"ms";
+    ret= 内置指令(ev);
+    if(ret.isEmpty())
+        ret = admin_zl(info,ev); //机器人管理
+    if(ret.isEmpty())
+        ret = schedule->ppzl(ev,text,info);
+    if(ret=="*") return ;
+    if(!ret.isEmpty())
+    {
+        QQBotClient *client = m_botClients[info->appid_int];
+        client->send_msgAsync(ev.type,ev.groupId,"[私有指令]",ret,ev.msgId);
+        return;
+    }
+    ret =ruqunhy(info,ev);
+    if(ret=="!!!!") return ; //命中违禁词处罚了
+    if(!ret.isEmpty() && ret!="*")
+    {
+        QQBotClient *client = m_botClients[info->appid_int];
+        client->send_msgAsync(ev.type,ev.groupId,"[入群提示]",ret,ev.msgId);
+        return;
+    }
     ret = ai_ui->Ai_qx(info,ev);
     if(ret.isEmpty() || !ev.op){
         if(ev.subType ==0 && ev.type<=3){
@@ -2685,8 +2649,8 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
             ret = ai_ui->Ai_post(info,ev,index);
         }
     }
-    if(ret=="*") return;
 
+    if(ret=="*") return;
     if(!ret.isEmpty())
     {
         QQBotClient *client = m_botClients[info->appid_int];
@@ -2694,6 +2658,7 @@ void Messages(AccountInfo *info,MessageEvent &ev) {
         client->send_msgAsync(ev.type,ev.groupId,text,ret,ev.msgId);
         return;
     }
+    // qDebug()<<"其他0:" << t.nsecsElapsed()/1000000.0  <<"ms";
     if(ev.at_you && ev.subType==0)
         botnomsg(ev.appid,ev.type,ev.groupId,ev.msgId,outlen);
 }
@@ -3036,9 +3001,8 @@ static const char *kGroupManageDenied =
 // 否则会出现「管理员能用、普通成员却被当聊天放过去」的漏判。
 static bool isGroupManageCmd(const QString &rawMsg)
 {
-    // 归一化交给 normalizeCmdMsg（trim + <@!id> 折成 <@id>），
-    // 口径和 Messages() 里那次完全一致，否则会出现「判定是命令、执行时却匹配不上」。
-    const QString msg = normalizeCmdMsg(rawMsg);
+
+    const QString msg = rawMsg;
 
     // 1) 整句指令（不带参数）
     //    ⚠ 铃铛商店**不在这**：它是面向全体成员的商店（积分靠看广告来），

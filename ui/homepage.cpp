@@ -1379,6 +1379,13 @@ static QString adMoneyText(double yuan)
     return QStringLiteral("¥%1").arg(yuan, 0, 'f', 2);
 }
 
+// 平台返回的是「预计收入」，腾讯抽成 30% → 到手只剩 70%
+static constexpr double kAdNetRate = 0.70;
+static QString adNetMoneyText(double rawYuan)
+{
+    return adMoneyText(rawYuan * kAdNetRate);
+}
+
 static QString adRangeText(const QDate &start, const QDate &end)
 {
     if (!start.isValid() || !end.isValid()) return QString();
@@ -1418,7 +1425,7 @@ void HomePage::applyAdCardText()
         double sum = 0.0;
         for (auto it = bucket.constBegin(); it != bucket.constEnd(); ++it)
             sum += it.value().income;
-        money = adMoneyText(sum);
+        money = adNetMoneyText(sum);            // 卡片显示到手（已扣 30%）
     } else if (m_adFailDate.isValid() && m_adFailDate == QDate::currentDate()) {
         money = QStringLiteral("¥0");                        // 平台明确拒绝过，当天不再请求
     } else if (m_adFailed.contains(ym)) {
@@ -1756,7 +1763,8 @@ void HomePage::rebuildAdDialog()
             : QStringLiteral("background:#FFF4E8; color:#4A5568; border-radius:8px; padding:3px 9px; font-size:12px;"));
         sumRow->addWidget(l);
     };
-    addChip(QStringLiteral("预计收入 %1").arg(adMoneyText(sumIncome)), true);
+    addChip(QStringLiteral("到手(70%) %1").arg(adNetMoneyText(sumIncome)), true);
+    addChip(QStringLiteral("预计收入 %1").arg(adMoneyText(sumIncome)), false);
     addChip(QStringLiteral("曝光 %1 PV").arg(formatCount(sumExposure)), false);
     addChip(QStringLiteral("有数据 %1 天").arg(bucket.size()), false);
     sumRow->addStretch();
@@ -1816,6 +1824,25 @@ void HomePage::rebuildAdDialog()
     } else {
         QStringList dates = bucket.keys();
         std::sort(dates.begin(), dates.end(), [](const QString &a, const QString &b) { return a > b; });
+
+        // 列表表头：右边两列分别是 平台预计 / 到手(70%)
+        auto *hdr = new QWidget(listHost);
+        auto *hl = new QHBoxLayout(hdr);
+        hl->setContentsMargins(6, 0, 6, 2);
+        hl->setSpacing(8);
+        auto mkHdr = [&](const QString &t, int w, Qt::Alignment al) {
+            auto *l = new QLabel(t, hdr);
+            l->setAlignment(al);
+            l->setStyleSheet("color:#AEB6C2; font-size:11px; background:transparent;");
+            if (w > 0) l->setFixedWidth(w);
+            hl->addWidget(l, w > 0 ? 0 : 1);
+        };
+        mkHdr(QStringLiteral("日期"), 88, Qt::AlignLeft | Qt::AlignVCenter);
+        mkHdr(QString(), 0, Qt::AlignLeft);
+        mkHdr(QStringLiteral("曝光"), 80, Qt::AlignRight | Qt::AlignVCenter);
+        mkHdr(QStringLiteral("预计"), 64, Qt::AlignRight | Qt::AlignVCenter);
+        mkHdr(QStringLiteral("到手"), 72, Qt::AlignRight | Qt::AlignVCenter);
+        listLay->addWidget(hdr);
         for (const QString &date : dates) {
             const AdDayStat st = bucket.value(date);
 
@@ -1845,10 +1872,16 @@ void HomePage::rebuildAdDialog()
             pvLab->setFixedWidth(80);
             rl->addWidget(pvLab);
 
-            auto *moneyLab = new QLabel(adMoneyText(st.income), row);
+            auto *rawLab = new QLabel(adMoneyText(st.income), row);
+            rawLab->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            rawLab->setStyleSheet("color:#AEB6C2; font-size:11px; background:transparent;");
+            rawLab->setFixedWidth(64);
+            rl->addWidget(rawLab);
+
+            auto *moneyLab = new QLabel(adNetMoneyText(st.income), row);
             moneyLab->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
             moneyLab->setStyleSheet("color:#17202A; font-size:12px; font-weight:700; background:transparent;");
-            moneyLab->setFixedWidth(78);
+            moneyLab->setFixedWidth(72);
             rl->addWidget(moneyLab);
 
             listLay->addWidget(row);
@@ -1859,8 +1892,8 @@ void HomePage::rebuildAdDialog()
     m_adDialogLayout->addWidget(scroll, 1);
 
     auto *note = new QLabel(QStringLiteral(
-        "金额为平台每日预计广告收入（元），未扣平台分成、服务费及税务成本，不是实际结算收入；"
-        "多账号已合并，曝光量与金额均为各账号之和。"), m_adDialog);
+        "灰色为平台每日预计广告收入（元），粗体为按腾讯抽成 30% 后的到手金额（×70%，估算值）；"
+        "两者都未扣服务费及税务成本，不是实际结算收入；多账号已合并，曝光量与金额均为各账号之和。"), m_adDialog);
     note->setWordWrap(true);
     note->setStyleSheet("color:#AEB6C2; font-size:11px; background:transparent;");
     m_adDialogLayout->addWidget(note);

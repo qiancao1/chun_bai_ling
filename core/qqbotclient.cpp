@@ -2093,6 +2093,7 @@ void QQBotClient::parseMessageEvent(QJsonObject &payload,const QString &text)
             ev.raw.replace(oldname,escapeJson(ev.nickname));
     }
     if(logPage->wanzjson) logPage->onNewLogAdded(ev.raw);
+
     Messages(m_info, ev);
     if(m_info->type==0 && m_info->autoht && ev.subType== 1 && ev.type<=3) respond_interaction(ev.callbackId,0);
 

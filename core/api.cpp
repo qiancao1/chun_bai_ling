@@ -2222,6 +2222,123 @@ static void normalizePassThroughImageSizes(QString &text)
     }
 }
 
+// 违禁词过滤：把正文里的 "64" 换成 "6_"。
+// 只动纯文本：跳过结构化标签（[image,...] / [file,...] / [audio,...] / [video,...] / [flie,...] / [ref,...] /
+// [get url...] / [post url...]）、markdown 图片整段 ![alt](url)、markdown 链接的 URL 部分以及裸 URL，
+// 否则会破坏 base64 图（data:...;base64,）、#64px 尺寸、带 64 的图片地址/文件名/本地路径。
+static QString filterBannedWord64(const QString &input)
+{
+    if (!input.contains(QLatin1String("64"))) return input;
+    const int n = input.size();
+
+    auto findCloseBracket = [&](int from) -> int {   // from 指向 '[' 后一位，支持嵌套与转义
+        int depth = 1;
+        for (int j = from; j < n; ++j) {
+            const QChar c = input.at(j);
+            if (c == QLatin1Char('\\')) { ++j; continue; }
+            if (c == QLatin1Char('[')) ++depth;
+            else if (c == QLatin1Char(']') && --depth == 0) return j;
+        }
+        return -1;
+    };
+    auto findCloseParen = [&](int from) -> int {
+        int depth = 0;
+        for (int j = from; j < n; ++j) {
+            const QChar c = input.at(j);
+            if (c == QLatin1Char('\\')) { ++j; continue; }
+            if (c == QLatin1Char('(')) ++depth;
+            else if (c == QLatin1Char(')')) { if (depth == 0) return j; --depth; }
+        }
+        return -1;
+    };
+    // 裸 URL：返回结束后的位置；不是 URL 返回 -1
+    auto urlEndAt = [&](int pos) -> int {
+        if (pos > 0) {
+            const QChar p = input.at(pos - 1);
+            // 只把 ASCII 字母数字/下划线算「URL 紧贴在单词里」；中文后面直接跟链接要照常识别
+            if (p.unicode() < 128 && (p.isLetterOrNumber() || p == QLatin1Char('_'))) return -1;
+        }
+        static const char *const kSchemes[] = { "https://", "http://", "data:", "qqbot-media:", "file://" };
+        const QChar first = input.at(pos).toLower();
+        if (first != QLatin1Char('h') && first != QLatin1Char('d')
+            && first != QLatin1Char('q') && first != QLatin1Char('f'))
+            return -1;
+        int len = 0;
+        for (const char *s : kSchemes) {
+            const QLatin1String scheme(s);
+            if (input.mid(pos, scheme.size()).compare(scheme, Qt::CaseInsensitive) == 0) {
+                len = scheme.size();
+                break;
+            }
+        }
+        if (len == 0) return -1;
+        int j = pos + len;
+        while (j < n) {
+            const QChar c = input.at(j);
+            if (c.isSpace() || c == QLatin1Char(')') || c == QLatin1Char(']')
+                || c == QLatin1Char('>') || c == QLatin1Char('<')
+                || c == QLatin1Char('"') || c == QLatin1Char('\''))
+                break;
+            ++j;
+        }
+        return j;
+    };
+
+    QString out;
+    out.reserve(input.size() + 8);
+    int i = 0;
+    while (i < n) {
+        // markdown 图片 ![alt](url)：整段原样保留（含 b64 / 尺寸 / 地址）
+        if (input.at(i) == QLatin1Char('!') && i + 1 < n && input.at(i + 1) == QLatin1Char('[')) {
+            const int rb = findCloseBracket(i + 2);
+            if (rb != -1 && rb + 1 < n && input.at(rb + 1) == QLatin1Char('(')) {
+                const int rp = findCloseParen(rb + 2);
+                if (rp != -1) {
+                    out.append(input.mid(i, rp + 1 - i));
+                    i = rp + 1;
+                    continue;
+                }
+            }
+        }
+        if (input.at(i) == QLatin1Char('[')) {
+            const int rb = findCloseBracket(i + 1);
+            if (rb != -1) {
+                if (rb + 1 < n && input.at(rb + 1) == QLatin1Char('(')) {
+                    // markdown 链接 [text](url)：正文照常过滤，URL 原样保留
+                    out.append(filterBannedWord64(input.mid(i + 1, rb - i - 1)));
+                    const int rp = findCloseParen(rb + 2);
+                    if (rp != -1) {
+                        out.append(input.mid(rb, rp + 1 - rb));
+                        i = rp + 1;
+                    } else {
+                        out.append(input.mid(rb, 1));
+                        i = rb + 1;
+                    }
+                    continue;
+                }
+                // 其余成对 [...] 一律按结构标签处理（[image,...]/[file,...]/[appid,...]/[reply,...] 等），整段跳过
+                out.append(input.mid(i, rb + 1 - i));
+                i = rb + 1;
+                continue;
+            }
+        }
+        const int ue = urlEndAt(i);
+        if (ue > i) {
+            out.append(input.mid(i, ue - i));
+            i = ue;
+            continue;
+        }
+        if (input.at(i) == QLatin1Char('6') && i + 1 < n && input.at(i + 1) == QLatin1Char('4')) {
+            out.append(QLatin1String("6_"));
+            i += 2;
+            continue;
+        }
+        out.append(input.at(i));
+        ++i;
+    }
+    return out;
+}
+
 // 本地图片路径不存在时的默认图：运行目录下的「图片不存在.webp」（程序目录优先，其次工作目录）。
 // 没找到返回空 —— 调用方保持原行为（跳过该标签）。
 static QString missingImagePlaceholderPath()
@@ -2244,6 +2361,8 @@ QString QQBotClient::processImageTags(QString &text, int type, QString &info,
 {
     if (pluginErr) pluginErr->clear();
     get_ref(text, message_reference);
+    // 违禁词过滤：64 → 6_（只替换正文，跳过图片/媒体标签与 URL）
+    text = filterBannedWord64(text);
     // ---------- 纯文本快路（与 processImageTagsAsync 同一判据）----------
     //   正文里既没有旧标签 `[image`、也没有 markdown 图 `![` → 一个要上传/补尺寸的东西都没有，
     //   整条链只剩「markdown 链接转换」，和下面第 4 步的 allTags.isEmpty() 分支逐字节一致。
@@ -2966,6 +3085,56 @@ void flushCosPutList(QList<CosPutPoolEntry> list)
     }
 }
 
+// 清空池：复用链接 put 被 COS 403（如 InvalidAccessKeyId：预签名用的临时 AK 已失效）时，
+// 池里其它同批/更老的链接往往也已失效，整批丢弃，别让后续每张图都先失败一次再兜底。
+void clearCosPutPool()
+{
+    QMutexLocker locker(&g_cosPutPoolMutex);
+    g_cosPutPool.clear();
+}
+
+// 从 presigned_url 的 query 里解析 COS 签名的到期时刻（毫秒）：
+//   q-key-time / q-sign-time = "<start>;<end>"（unix 秒，十/十六进制都兼容）—— COS 预签名格式。
+// 解析不到返回 0（按 COS_POOL_TTL_MS 兜底）。
+// ⚠ 实测复用池链接 put 被 COS 403 InvalidAccessKeyId（临时 AK 已过期/不存在）→ 预签名自身
+//   声明的有效期可能比 58 分钟短，必须按它提前丢弃，不能只靠 58 分钟 TTL。
+static qint64 cosPresignedExpireMs(const QString &url)
+{
+    const int q = url.indexOf(QLatin1Char('?'));
+    if (q < 0) return 0;
+    const QStringList pairs = url.mid(q + 1).split(QLatin1Char('&'));
+    for (const QString &kv : pairs) {
+        const int eq = kv.indexOf(QLatin1Char('='));
+        if (eq <= 0) continue;
+        const QString k = kv.left(eq);
+        if (k != QLatin1String("q-key-time") && k != QLatin1String("q-sign-time")) continue;
+        const QString v = QUrl::fromPercentEncoding(kv.mid(eq + 1).toUtf8());
+        const int semi = v.indexOf(QLatin1Char(';'));
+        if (semi < 0) continue;
+        const QString endStr = v.mid(semi + 1).trimmed();
+        bool okDec = false, okHex = false;
+        const qint64 dec = endStr.toLongLong(&okDec, 10);
+        const qint64 hex = endStr.toLongLong(&okHex, 16);
+        // 兼容十进制 / 十六进制两种写法：只认落在 2020~2100 年之间的 unix 秒
+        auto plausible = [](qint64 s) { return s >= 1577836800LL && s < 4102444800LL; };
+        if (okDec && plausible(dec)) return dec * 1000;
+        if (okHex && plausible(hex)) return hex * 1000;
+    }
+    return 0;
+}
+
+// 池条目的失效时刻：min(当前 + COS_POOL_TTL_MS, 预签名签名到期 - 60 秒余量)
+static qint64 cosPoolExpireAt(const QString &presignedUrl, qint64 nowMs)
+{
+    qint64 exp = nowMs + COS_POOL_TTL_MS;
+    const qint64 sigEnd = cosPresignedExpireMs(presignedUrl);
+    if (sigEnd > 0) {
+        const qint64 safeEnd = sigEnd - 60 * 1000;   // 留 60s（本机时钟偏差 + put 重试耗时）
+        if (safeEnd < exp) exp = safeEnd;
+    }
+    return exp;
+}
+
 // 取走当前线程暂存的全部条目（转移所有权），交给异步发送回调持有
 QList<CosPutPoolEntry> takeCosPutPending()
 {
@@ -3083,6 +3252,8 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
         QString text = textIn;
         QString message_reference;
         get_ref(text, message_reference);
+        // 违禁词过滤：64 → 6_（放在 get_ref 之后，避免动到 [ref,msg_idx=…]）
+        text = filterBannedWord64(text);
         text = (type == 0 || type == 2) ? convertMdLinksKeepHttp(text)
                                         : convertMarkdownLinksToXml(text);
         onDone(text, QString(), message_reference, QString());
@@ -3226,6 +3397,8 @@ void QQBotClient::processImageTagsAsync(const QString &textIn, int type, int tar
     // ---------- 阶段1：解析 + 缓存 + 整理（调用线程同步执行） ----------
     QString &text = st->text;
     get_ref(text, st->message_reference);
+    // 违禁词过滤：64 → 6_（放在 get_ref 之后，只替换正文，跳过图片/媒体标签与 URL）
+    text = filterBannedWord64(text);
     // 异步版只服务 type==1（markdown）：放行的 http / qqbot-media 图先补齐尺寸
     normalizePassThroughImageSizes(text);
     // 异步版只服务 type==1（markdown），走「放行版」正则
@@ -3640,7 +3813,10 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
         entry.partIndex    = part["index"].toInt();
         entry.presignedUrl = part["presigned_url"].toString();
         if (entry.presignedUrl.isEmpty()) return fallbackDirect(QStringLiteral("upload_prepare 未返回 presigned_url"));
-        entry.expireAt = QDateTime::currentMSecsSinceEpoch() + COS_POOL_TTL_MS;  // 55 分钟超时
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        entry.createdAt = nowMs;
+        // 失效时刻按预签名声明有效期收紧（实测池里放久了复用会 403 InvalidAccessKeyId）
+        entry.expireAt = cosPoolExpireAt(entry.presignedUrl, nowMs);
     }
 
     // ---- 3. 把完整文件 put 到 cos（申请 100K 但实际可传任意大小）----
@@ -3668,7 +3844,13 @@ QString QQBotClient::uploadRichMediaPool(int targetType, const QString& openid,i
         }
     }
     if (!putOk) {
-        const QString which = fromPool ? QStringLiteral("pool") : QStringLiteral("new");
+        const qint64 ageSec = entry.createdAt > 0
+            ? (QDateTime::currentMSecsSinceEpoch() - entry.createdAt) / 1000 : -1;
+        const QString which = fromPool ? QStringLiteral("pool age=%1s").arg(ageSec)
+                                       : QStringLiteral("new");
+        // 403（如 InvalidAccessKeyId 临时 AK 失效/请求过期）：池里其它旧链接多半也废了，整批清掉
+        if (fromPool && lastPutErr.contains(QLatin1String("http=403")))
+            clearCosPutPool();
         return fallbackDirect(QStringLiteral("put 文件到 cos 失败(重试3次)：[") + which + "] " + lastPutErr.left(300));
     }
 
@@ -4132,14 +4314,22 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
                     const bool httpOk = (ri.httpStatus == 0 || (ri.httpStatus >= 200 && ri.httpStatus < 300));
                     if (ri.error == QNetworkReply::NoError && httpOk) { afterPut(); return; }
                     stp->lastPutErr = QStringLiteral("[%1] err=%2 http=%3 %4%5")
-                        .arg(stp->fromPool ? QStringLiteral("pool") : QStringLiteral("new"))
+                        .arg(stp->fromPool
+                                 ? QStringLiteral("pool age=%1s").arg(
+                                       stp->entry.createdAt > 0
+                                           ? (QDateTime::currentMSecsSinceEpoch() - stp->entry.createdAt) / 1000
+                                           : -1)
+                                 : QStringLiteral("new"))
                         .arg(static_cast<int>(ri.error))
                         .arg(ri.httpStatus)
                         .arg(ri.errorString.left(120))
                         .arg(ri.body.isEmpty() ? QString()
                                                : QStringLiteral(" body=") + summarizeCosErrorBody(ri.body));
                     stp->retry++;
-                    if (stp->retry < 3) {
+                    const bool perm403 = (ri.httpStatus == 403);   // 签名/AK 失效类：重试同一链接无意义
+                    // 复用链接 403（如 InvalidAccessKeyId 临时 AK 已失效）→ 池里其它旧链接一并清掉
+                    if (stp->fromPool && perm403) clearCosPutPool();
+                    if (stp->retry < 3 && !perm403) {
                         stp->currentTimeout += 10000;
                         if (m_botClients.value(appid)) (*tryPut)();   // 立即重试（回调线程无事件循环）
                     } else {
@@ -4182,7 +4372,10 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
             stp->entry.partIndex    = part["index"].toInt();
             stp->entry.presignedUrl = part["presigned_url"].toString();
             if (stp->entry.presignedUrl.isEmpty()) { fallbackDirect(QStringLiteral("upload_prepare 未返回 presigned_url")); return; }
-            stp->entry.expireAt = QDateTime::currentMSecsSinceEpoch() + COS_POOL_TTL_MS;  // 55 分钟超时
+            const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+            stp->entry.createdAt = nowMs;
+            // 失效时刻按预签名声明有效期收紧（实测池里放久了复用会 403 InvalidAccessKeyId）
+            stp->entry.expireAt = cosPoolExpireAt(stp->entry.presignedUrl, nowMs);
 
             // ⚠ 不再「先占位注册再 put 覆写」：占位后 finish+files 已完成，再往同一链接 put 真实内容
             //   会被平台拒绝（实测连败 3 次 → put 文件到 cos 失败(重试3次)）。
@@ -4198,13 +4391,13 @@ void QQBotClient::uploadRichMediaPoolAsync(int targetType, const QString &openid
 // 所有续写逻辑都经 onMedia() 回到媒体线程，所以整条链只有一条线程在跑，不用加锁。
 // ===========================================================================
 
-// 通用「POST /files 直到拿到 file_info」重试器。
-// 语义：
+// 通用「POST /files 直到拿到 file_info」注册器。
+// 语义（2026-12-28 用户定稿：超时也不再内部重试，统一交「外面」处理/重试）：
 //   · file_info 有值 → 成功；
-//   · 平台说「超时」→ 再 POST（它在后台异步拉素材）；**最多 3 次**（每次 ≈5s，≈15s 上限）；
-//   · 其它业务错误（下载失败 / 频率限制 / 参数错）→ **立刻失败，不重试**；
-//   · 空响应 / 非 JSON（网络层）→ 也重试，同样最多 3 次。
-//   ⚠ 以前是 10 次且「只要不是死文案就一直重试」→ 拉不到的链接会白卡 50 秒。
+//   · 平台业务错误（含「富媒体文件上传超时」「下载失败」/ 频率限制 / 参数错）→ **立刻 onDone(false) 交出去**，
+//     不在 filesRegStep 里循环；外层（如 uploadRichMedia_urlAsync / uploadRichMediaAsync）自行决定重试或改文件上传；
+//   · 空响应 / 非 JSON（网络层没拿到有效回包）→ 内部重试，最多 left 次（默认 3 次）。
+//   ⚠ 以前是超时在内部连打 3 次（同一 url 腾讯那边还在拉/根本拉不到，白等 ≈15s 才抛给外面）。
 struct QQBotClient::FilesRegJob {
     int         appid      = 0;    // ⚠ 按值存下来：回调里靠它反查全局表，绝不回头解引用 this
     int         targetType = 0;
@@ -4330,21 +4523,22 @@ void QQBotClient::filesRegStep(std::shared_ptr<FilesRegJob> job)
                             job->md5, true, r["raw_url"].toString());
                 return;
             }
-            // 平台回了业务错误 → **只有「超时」值得再 POST**：那是它在后台异步拉素材，立刻再打一次有时就能成。
-            // ⚠ 其它一律立刻失败（以前是「只要不是明确业务码就一直重试」的思路，等于什么都重试）：
-            //   · "富媒体文件下载失败"(40093007) = 它拉不到这个 URL（要鉴权的链接永远拉不到），
-            //     重试 10 次结果一模一样，用户看到的就是「卡 50 秒然后失败」；
-            //   · 频率限制 / 参数错 等业务码同理。
-            const QString msg = r["message"].toString();
-            if (msg.contains(QStringLiteral("超时")) && !msg.contains(QStringLiteral("下载失败")) && !msg.contains(QStringLiteral("文件大小")))
-                { retryOrFail(response); return; }
-
-            job->onDone(response, 0, job->md5, false, QString());   // 平台业务错误 → 直接失败
+            // 平台业务错误（**包括「富媒体文件上传超时」**）一律立刻失败交出去，不在 filesRegStep 内部重试：
+            // 「超时」交外面的调用方决定是重试还是改走「下载到本地 + 文件上传」（2026-12-28 用户要求）。
+            // 注意 response 可能带 "\n[Network Error: 302]" 尾巴，原样传出去由外层判错/记录。
+            job->onDone(response, 0, job->md5, false, QString());
         }));
 }
 
+// 定义在本文件后段（原远程音频兜底用的通用「URL 下载到临时文件」函数）
+static void downloadRemoteAudioToTempAsync(const QString &url, qint64 maxBytes,
+                                           std::function<void(const QString &localPath)> onDone);
+
 // uploadRichMedia_url 的异步版：POST /files 注册外链。
 // 出参：result = file_info / 平台错误文本；expireTime 由 ttl 推算；md5、outurl 恒空（外链没有 raw_url）。
+// ⚠ 失败（含「富媒体文件上传超时」850027 / 40034003）**直接原文返回**，不做本机下载重传：
+//   外链注册失败的大多就是链接本身，下载下来重走本地文件上传纯浪费流量（2026-12-28 用户定稿）；
+//   上层（mediaChainSegLoop）会把原文发出去。
 void QQBotClient::uploadRichMedia_urlAsync(int targetType, const QString &openid, int fileType,
                                            const QString &fileurl, MediaUploadDone onDone)
 {
@@ -4355,7 +4549,7 @@ void QQBotClient::uploadRichMedia_urlAsync(int targetType, const QString &openid
     }
     // ⚠ QQ 自己的「文件接口」地址（api-bot.q.qq.com/v2/users/<openid>/files/...）**必须带 Authorization** 才能下，
     //   交给腾讯服务器去拉 → 它永远拉不到，只会一路回「富媒体文件下载失败 / 上传超时」。
-    //   以前这种情况要白重试 10 次（≈50 秒）才报平台原文，现在直接给一句人话。
+    //   这种情况不进 /files，直接给一句人话。
     if (fileurl.contains(QLatin1String("api-bot.q.qq.com")) && fileurl.contains(QLatin1String("/files"))) {
         onDone(QStringLiteral("这个链接是 QQ 的文件接口地址（需要鉴权），平台下载不了；请先把文件下载到本地再发"),
                0, QString(), false, QString());
@@ -4370,10 +4564,8 @@ void QQBotClient::uploadRichMedia_urlAsync(int targetType, const QString &openid
     job->body       = QJsonObject{{"file_type", fileType}, {"url", fileurl},
                                   {"file_name", QStringLiteral("网络文件.bin")}};
     job->timeoutMs  = 300000;
-    // ⚠ 以前是 128ms —— 「富媒体文件上传超时」是平台**还在异步拉外链**，128ms 后立刻重打等于白打。
-    //   现在按用户要求：**不加任何延迟**，失败就紧接着再 POST，共 3 次；3 次都超时就把平台原文交给上层。
     job->backoffMs  = 0;
-    job->left       = 3;        // 最多 POST 3 次，不等待
+    job->left       = 3;        // 只约束空响应 / 非 JSON 的网络层重试；业务错误（含超时）第 1 次就交出去
     job->total      = 3;
     job->onDone     = onDone;
     filesRegStep(job);
@@ -5375,14 +5567,15 @@ static void downloadRemoteAudioToTempAsync(const QString &url, qint64 maxBytes,
     // 永远等不到事件循环去处理，每下漏一份）。
     NetManager::instance()->downloadAsync(
         url, maxBytes, 120000,
-        [url, onDone](const QByteArray &data, bool tooBig, QNetworkReply::NetworkError) {
+        [url, maxBytes, onDone](const QByteArray &data, bool tooBig, QNetworkReply::NetworkError) {
             if (tooBig) {
-                AppendEventLog(QStringLiteral("远程音频超过 50MB，放弃下载：") + url);
+                AppendEventLog(QStringLiteral("远程文件超过大小上限（%1MB），放弃下载：")
+                               .arg(maxBytes / 1024 / 1024) + url);
                 onDone(QString());
                 return;
             }
             if (data.isEmpty()) {
-                AppendEventLog(QStringLiteral("远程音频下载失败：") + url);
+                AppendEventLog(QStringLiteral("远程文件下载失败：") + url);
                 onDone(QString());
                 return;
             }

@@ -272,6 +272,25 @@ struct MdImageSpan {
     QString url;
 };
 
+// 找「紧跟着 [ 的同一个 ]」：必须紧贴 '('，中间不能夹换行或未转义的 '['。
+// ⚠ 旧写法用 s.indexOf("](", lb + 1) 随便往后找 —— 当正文先有一个普通方括号
+//   （如 QQ 昵称 / 坏掉的艾特链接 `[@龍\.]`，它的 ']' 后面没有 '('），
+//   lb 会跨行配对到后面 `![头像 #70px #70px](https://…)` 的 `](`：
+//   alt 里混进了 `#70px` → sized=true → 把两段合成一张图，还会和真正的图片 span 重叠；
+//   随后逆序 remove 时前一段删掉后后一段索引失效，直接删穿后面的文字和图片语法。
+static int findBracketLinkClose(const QString &s, int lb, int &outRb, int &outRp)
+{
+    const int rb = s.indexOf(QLatin1Char(']'), lb + 1);
+    if (rb < 0 || rb + 1 >= s.size() || s.at(rb + 1) != QLatin1Char('(')) return -1;
+    // alt 里再出现 '['（含 '![...'）说明 lb 这个 '[' 根本不是这组语法的起点
+    if (s.mid(lb + 1, rb - lb - 1).contains(QLatin1Char('['))) return -1;
+    const int rp = s.indexOf(QLatin1Char(')'), rb + 2);
+    if (rp < 0) return -1;
+    outRb = rb;
+    outRp = rp;
+    return 0;
+}
+
 static QList<MdImageSpan> findMarkdownImages(const QString &s)
 {
     QList<MdImageSpan> out;
@@ -279,10 +298,11 @@ static QList<MdImageSpan> findMarkdownImages(const QString &s)
     while (from < s.size()) {
         const int lb = s.indexOf(QLatin1Char('['), from);
         if (lb < 0) break;
-        const int rb = s.indexOf(QLatin1String("]("), lb + 1);
-        if (rb < 0) break;
-        const int rp = s.indexOf(QLatin1Char(')'), rb + 2);
-        if (rp < 0) break;
+        // 转义的 \[ 不当语法起点
+        if (lb > 0 && s.at(lb - 1) == QLatin1Char('\\')) { from = lb + 1; continue; }
+
+        int rb = -1, rp = -1;
+        if (findBracketLinkClose(s, lb, rb, rp) != 0) { from = lb + 1; continue; }
 
         const QString alt  = s.mid(lb + 1, rb - lb - 1);
         const QString link = s.mid(rb + 2, rp - rb - 2).trimmed();
@@ -291,15 +311,18 @@ static QList<MdImageSpan> findMarkdownImages(const QString &s)
         const bool named = alt.startsWith(QLatin1String("Img"));
         const bool http  = link.startsWith(QLatin1String("http://"))
                         || link.startsWith(QLatin1String("https://"));
+        const bool noNewline = !link.contains(QLatin1Char('\n')) && !link.contains(QLatin1Char('\r'));
 
-        if (http && (bang || sized || named)) {
+        if (http && noNewline && (bang || sized || named)) {
             MdImageSpan sp;
             sp.start = bang ? lb - 1 : lb;
             sp.end   = rp;
             sp.url   = link;
             out.append(sp);
+            from = rp + 1;   // 已整段消费，跳过内部，保证 span 互不重叠
+        } else {
+            from = lb + 1;
         }
-        from = lb + 1;
     }
     return out;
 }
@@ -334,10 +357,9 @@ static QString simplifyCommandLinks(const QString &content)
     while (from < out.size()) {
         const int lb = out.indexOf(QLatin1Char('['), from);
         if (lb < 0) break;
-        const int rb = out.indexOf(QLatin1String("]("), lb + 1);
-        if (rb < 0) break;
-        const int rp = out.indexOf(QLatin1Char(')'), rb + 2);
-        if (rp < 0) break;
+        if (lb > 0 && out.at(lb - 1) == QLatin1Char('\\')) { from = lb + 1; continue; }
+        int rb = -1, rp = -1;
+        if (findBracketLinkClose(out, lb, rb, rp) != 0) { from = lb + 1; continue; }
 
         const QString text = out.mid(lb + 1, rb - lb - 1);
         const QString link = out.mid(rb + 2, rp - rb - 2).trimmed();
@@ -918,20 +940,110 @@ MessageListModel::MessageListModel(QObject *parent)
 {
 }
 
+// 聊天文本清洗：去掉会把排版/光标/换行搞乱的隐形控制符、双向控制符和孤立代理项。
+// 注意：只修「显示异常」，不把正常的中文、emoji（含 ZWJ 序列）或 % 文本改坏。
+// keepNewlines=false 时把换行压成空格（用于单行昵称 / 行内拼接）。
+static QString cleanChatDisplayText(const QString &input, bool keepNewlines = true)
+{
+    QString out;
+    out.reserve(input.size());
+    for (int i = 0; i < input.size(); ++i) {
+        const QChar ch = input.at(i);
+        const ushort u = ch.unicode();
+
+        // 成对代理项（emoji、生僻字）整对保留；落单的半个代理项换成 U+FFFD，避免 Qt 布局错乱
+        if (ch.isHighSurrogate()) {
+            if (i + 1 < input.size() && input.at(i + 1).isLowSurrogate()) {
+                out.append(ch);
+                out.append(input.at(++i));
+            } else {
+                out.append(QChar(QChar::ReplacementCharacter));
+            }
+            continue;
+        }
+        if (ch.isLowSurrogate()) {
+            out.append(QChar(QChar::ReplacementCharacter));
+            continue;
+        }
+
+        // Unicode noncharacter（U+FFFE/U+FFFF/U+FDD0..FDEF 及各平面末尾 FFFE/FFFF）
+        if ((u >= 0xFDD0 && u <= 0xFDEF) || (u & 0xFFFE) == 0xFFFE) {
+            out.append(QChar(QChar::ReplacementCharacter));
+            continue;
+        }
+
+        if (u == '\n') {
+            out.append(keepNewlines ? QChar(QLatin1Char('\n')) : QChar(QLatin1Char(' ')));
+            continue;
+        }
+        // Tab 的 QFontMetrics 量测宽度与绘制展开宽度不一致，统一换成普通空格
+        if (u == '\t') {
+            out.append(QLatin1Char(' '));
+            continue;
+        }
+        // C0 / DEL / C1 控制符（乱码最常见来源，含 NEL U+0085）、U+2028 行分隔、U+2029 段分隔：
+        // 换成普通空格 —— 既不产生看不见的换行，也不会把 Markdown 链接 / 图片语法从中间劈开
+        if (u < 0x20 || (u >= 0x7F && u <= 0x9F) || u == 0x2028 || u == 0x2029) {
+            out.append(QLatin1Char(' '));
+            continue;
+        }
+        // 格式控制符：剥掉双向重排（U+202A~E、U+2066~9 等）、软连字符、零宽空格、BOM 等；
+        // 保留 emoji 组合必需的 ZWJ(U+200D) / ZWNJ(U+200C)
+        if (ch.category() == QChar::Other_Format) {
+            if (u == 0x200C || u == 0x200D) out.append(ch);
+            continue;
+        }
+        // U+FFFC 是富文本图片对象占位符，纯文本里残留会让光标位置与字宽对不上
+        if (u == 0xFFFC) continue;
+
+        out.append(ch);
+    }
+    return out;
+}
+
+// 只解码「连续 %XX 序列拼起来恰好是合法 UTF-8」的片段。
+// 直接 QUrl::fromPercentEncoding 会把 %C1%FA 这类非 UTF-8 编码（GBK 昵称等）解成一堆 U+FFFD 乱码。
+static QString decodePercentUtf8Safe(const QString &text)
+{
+    if (!text.contains(QLatin1Char('%'))) return text;
+    auto hexVal = [](QChar c) -> int {
+        if (c >= QLatin1Char('0') && c <= QLatin1Char('9')) return c.unicode() - '0';
+        if (c >= QLatin1Char('a') && c <= QLatin1Char('f')) return c.unicode() - 'a' + 10;
+        if (c >= QLatin1Char('A') && c <= QLatin1Char('F')) return c.unicode() - 'A' + 10;
+        return -1;
+    };
+    QString out;
+    out.reserve(text.size());
+    int i = 0;
+    while (i < text.size()) {
+        if (text.at(i) == QLatin1Char('%') && i + 2 < text.size()
+                && hexVal(text.at(i + 1)) >= 0 && hexVal(text.at(i + 2)) >= 0) {
+            const int start = i;
+            QByteArray bytes;
+            while (i + 2 < text.size() && text.at(i) == QLatin1Char('%')) {
+                const int hi = hexVal(text.at(i + 1));
+                const int lo = hexVal(text.at(i + 2));
+                if (hi < 0 || lo < 0) break;
+                bytes.append(char((hi << 4) | lo));
+                i += 3;
+            }
+            const QString run = text.mid(start, i - start);
+            // 合法 UTF-8 经 fromUtf8→toUtf8 往返后字节不变；非法序列会变成 U+FFFD 导致不相等
+            if (!bytes.isEmpty() && QString::fromUtf8(bytes.constData(), bytes.size()).toUtf8() == bytes)
+                out += QUrl::fromPercentEncoding(run.toLatin1());
+            else
+                out += run;   // 不是合法 UTF-8（如 GBK 百分号编码）→ 原样保留 %XX，不制造乱码
+        } else {
+            out.append(text.at(i++));
+        }
+    }
+    return out;
+}
+
 // 放在全局工具类或 MessageListModel 中
 static QString sanitizeText(const QString &input, const QString &defaultValue = "?") {
     if (input.isEmpty()) return defaultValue;
-
-    QString output;
-    output.reserve(input.size());
-    for (const QChar &ch : input) {
-        if (ch.isPrint() || ch.isSpace()) {
-            if (ch != QChar::ReplacementCharacter &&
-                (ch.category() != QChar::Other_Control || ch == '\n' || ch == '\r')) {
-                output.append(ch);
-            }
-        }
-    }
+    const QString output = cleanChatDisplayText(input, false);
     if (output.trimmed().isEmpty()) {
         return defaultValue;
     }
@@ -1159,6 +1271,13 @@ static QStringList wrapTextByMetrics(const QFontMetrics &fm, const QString &text
                     hi = mid - 1;
                 }
             }
+            // 不能在 UTF-16 代理对（emoji / 补充平面汉字）中间切行，否则两半都会变成乱码方块
+            if (best < remaining.size()
+                    && remaining.at(best - 1).isHighSurrogate()
+                    && remaining.at(best).isLowSurrogate()) {
+                --best;
+                if (best == 0) best = qMin(2, remaining.size());
+            }
             out.append(remaining.left(best));
             remaining = remaining.mid(best);
         }
@@ -1251,6 +1370,7 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     //    只 split('\n') 的话整条会被挤成一行
     content.replace(QLatin1String("\r\n"), QLatin1String("\n"));
     content.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    content = cleanChatDisplayText(content, true);
 
     // 1. 提取图片信息（可能有多张）——这里只做解析，绝不下载、不发请求
     const QList<QPair<bool, QString>> imgSrcs = extractImageInfos(content);
@@ -1287,8 +1407,10 @@ BubbleDelegate::CachedData BubbleDelegate::prepareMessageData(const QString &raw
     // QQ 表情标签 <faceType=…,ext="base64"> → <表情:说明>
     content = simplifyFaceTags(content);
 
-    // 剩下文本里的百分号编码转回可读文字（%E5%AE%98%E7%BD%91 → 官网）
-    content = QUrl::fromPercentEncoding(content.toUtf8());
+    // 剩下文本里的百分号编码转回可读文字（%E5%AE%98%E7%BD%91 → 官网）；
+    // 非 UTF-8 的 %XX（如 GBK 字节）不强行解，避免变成 U+FFFD 乱码
+    content = decodePercentUtf8Safe(content);
+    content = cleanChatDisplayText(content, true);
 
     // <@openid> 艾特标签 → @昵称（上下文/库里查不到昵称就保留 <@openid> 原文）
     content = simplifyAtTags(content, chatPage ? chatPage->m_appid : 0);
@@ -2277,6 +2399,13 @@ void ChatPage::initUI()
     inputEdit = new QTextEdit;
     inputEdit->setObjectName("chatInput");
     inputEdit->setPlaceholderText("输入消息(ctrl+回车键)发送...");
+    // 输入框只按纯文本处理：乱码 / <faceType…> / <@…> 等带 '<' 的文本一旦触发富文本解析，
+    // QTextEdit 会把片段当标签吞掉、把链接变成锚点，粘贴和 setText 后显示就会异常。
+    // 本地插图仍由 insertHtml(<img…>) 程序化插入（不受 acceptRichText 影响）。
+    inputEdit->setAcceptRichText(false);
+    inputEdit->setLineWrapMode(QTextEdit::WidgetWidth);
+    inputEdit->setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    inputEdit->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     inputEdit->setMaximumHeight(90);
     inputEdit->installEventFilter(this);
     containerLayout->addWidget(inputEdit);
@@ -2821,6 +2950,18 @@ bool ChatPage::eventFilter(QObject *obj, QEvent *event) {
         if (keyEvent->key() == Qt::Key_V
             && (keyEvent->modifiers() & ~Qt::KeypadModifier) == Qt::ControlModifier) {
             if (pasteClipboardImageInto(inputEdit)) return true;
+            // 纯文本粘贴：清掉孤立代理项 / 双向控制符 / C1 乱码控制符，统一换行后按纯文本插入
+            const QMimeData *md = QApplication::clipboard()->mimeData();
+            if (md && md->hasText()) {
+                QString t = md->text();
+                t.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+                t.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+                t.replace(QChar(0x2028), QLatin1Char('\n'));
+                t.replace(QChar(0x2029), QLatin1Char('\n'));
+                t.replace(QChar(0x0085), QLatin1Char('\n'));
+                inputEdit->insertPlainText(cleanChatDisplayText(t, true));
+                return true;
+            }
         }
         if (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter) {
             if (keyEvent->modifiers() == Qt::ControlModifier) {
@@ -3640,12 +3781,12 @@ void ChatPage::showMessageContextMenu(const QPoint &pos)
    } else if (selectedAction == at) {
         QString content = index.data(MessageListModel::SenderRole).toString();
         QString text = inputEdit->toPlainText().trimmed();
-        inputEdit->setText("<@"+content+">"+text);
+        inputEdit->setPlainText("<@"+content+">"+text);
 
    } else if (selectedAction == hf) {
         QString content = index.data(MessageListModel::hf).toString();
         QString text = inputEdit->toPlainText().trimmed();
-        inputEdit->setText(content+text);
+        inputEdit->setPlainText(cleanChatDisplayText(content, true)+text);
 
 
    } else if (selectedAction == ch) {
@@ -4203,7 +4344,7 @@ void ChatPage::onSendmsg(QString &text)
         QMessageBox::warning(this, "提示", QString("群来源机器人未在线 appid:%1 昵称：%2 请登录机器人后再试试").arg(appid).arg(client->m_info->nickname));
         return;
     }
-    chatPage->inputEdit->setText("正在发送...请勿输入内容会被清空");
+    chatPage->inputEdit->setPlainText("正在发送...请勿输入内容会被清空");
 
 
     QString resp = client->send_msgAsync(msgType,currentContactId,"[聊天室]", text, m_msgid,0,true ,聊天发送模式,false,[this,client,msgType,text](const QString &resp,auto){

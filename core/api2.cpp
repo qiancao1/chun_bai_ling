@@ -682,15 +682,7 @@ QString QQBotClient::uploadSmallVideo(int targetType, const QString& openid,
     }
     return filesResp; // 重试耗尽，返回最后的错误
 }
-// 拆「包装后的 msgid」。当前格式（qqbotclient.cpp 收消息时拼的）是
-//     "<type>|<log>|<真实msgid>"      type = 消息来源(0群/1频道/2私聊/3/18进群申请)，log = 该条在 g_logdb 里的 seq
-// 另有两种**框架内部标记**，第 1 段是空的（不是消息来源，不参与下面的 type 校验）：
-//     "|-<token>|<真实msgid>"   toolGateMsgId（AI 调插件时拦截发送）
-//     "|T<seq>|<真实msgid>"     pluginTestMsgId（插件页「测试插件」）
-// ⚠ expectType = 这次发送/操作自己用的 type。解析出来的 type 跟它对不上 → 这条 msgid 不属于当前上下文，
-//   **下标记成 -1**（否则会拿 A 标签页的日志序号去改 B 标签页那条记录），但真实 msgid 照样拆出来返回，
-//   不然回复就发不出去了。
-//   传 -1 = 不校验（只取真实 msgid、根本不用下标的调用方，比如撤回）。
+
 QPair<int, QString> splitWrappedMsgId(const QString &wrapped, int expectType) {
     if (wrapped.isEmpty()) return qMakePair(-1, QString());
     int firstBar = wrapped.indexOf('|');
@@ -1392,19 +1384,6 @@ QString QQBotClient::updatePanelTarget(const QString& panelId, const QJsonObject
     return put2("https://api.bot.qq.com/v2/panels/" + panelId + "/target", QJsonDocument(targetData).toJson(QJsonDocument::Compact), QString(), 10000, callbacks);
 }
 
-// ==================== 素材管理（Markdown 图片素材） ====================
-// 文档：https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/material-management.html
-//
-// 平台那套「素材」= 预上传的图片，成功后拿到 qqbot-media://image/v1/<token>，
-// 直接写进 msg_type=2 的 markdown.content（![说明 #宽px #高px](qqbot-media://…)），
-// 发送时平台自动转存，不依赖任何外网图床。
-//
-// 三步走：POST /v2/media-images/prepare → PUT <presigned_url> → POST /v2/media-images/complete
-//
-// ⚠ 素材**按机器人隔离**：配额（默认 100 张）、滑动有效期（90 天）、引用链接各自独立，
-//   所以这些函数必须是 QQBotClient 的成员 —— token / X-Union-Appid 都跟着当前账号。
-// ⚠ 与富媒体上传（uploadRichMedia*）是**两套东西**：那套是发消息用的 file_info，
-//   这套是 Markdown 里长期引用的图片，返回值/有效期/配额全不通用。
 
 namespace {
 

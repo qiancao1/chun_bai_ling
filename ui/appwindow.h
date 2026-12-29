@@ -243,6 +243,7 @@ private:
     QLineEdit   *qqOpenidEdit = nullptr;    // 对方 openid
     QLabel      *qqStateLabel = nullptr;    // 状态小字：对话模式开/关、目标 id
     int          m_qqAppid = 0;             // 绑定的机器人号（打开开关时落定）
+    bool m_modeNow=false;
     QString      m_qqOpenid;                // 绑定的用户（union_openid 或私聊 author.id，任一都认）
     QString      m_qqSendId;                // 这一轮的发送目标（群=group_openid，私聊=user openid）
     int          m_qqSendType = 2;          // 跟着消息来源走：0=群 2=私聊（哪来的回哪去）
