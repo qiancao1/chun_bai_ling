@@ -420,12 +420,12 @@ __result__ = "返回的内容"
     else if(fieldName=="defaultButtons")
     {
         // 这里给的是「最完整的一种写法」；发送端各种形态都能摆平，写简单点也行
-        ui->textEdit->setPlaceholderText(R"(默认按钮(JSON)：机器人发消息时，如果这条消息**自己没带按钮**，就用这里的按钮补上
-· 只有 markdown 消息能挂按钮；消息自带 #b:#{...}#b:# 或命中「md 按钮规则」时不会被替换
-· 留空 = 不启用；保存时会校验 JSON，写错了不让存
+        ui->textEdit->setPlaceholderText(R"(默认按钮(JSON)：你在框架里配的按钮，优先级最高 —— 配了就覆盖消息自带的 #b:# 和插件默认按钮
+· 只有 markdown 消息能挂按钮；留空 = 不启用；保存时会校验 JSON，写错了不让存
 · 下面任一种写法都行（发送时自动整理成 QQ 要的 keyboard 结构）
 {"keyboard":{"content":{"rows":[{"buttons":[{"id":"1","render_data":{"label":"点我","visited_label":"已点击","style":1},"action":{"type":2,"data":"帮助","enter":true,"permission":{"type":2},"unsupport_tips":"不支持"}}]}]}}
 也可以只写 {"content":{"rows":[...]}} 或 {"rows":[...]} 或 [{"buttons":[...]}]，或整段粘 #b:#{...}#b:#
+· 优先级（低 → 高）：插件默认按钮(插件 get_plugin_info 的 buttons 字段) < 消息自带 #b:# < 这里配的默认按钮 / md 按钮规则
 )");
     }
     else if(fieldName=="fallbackReply")

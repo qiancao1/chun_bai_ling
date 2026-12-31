@@ -1619,6 +1619,92 @@ QString pluginPnameText(const QString &uuid)
     return QString();
 }
 
+// ---- 插件 manifest 的默认按钮（get_plugin_info 里的 "buttons" 字段）----
+// 可接受的写法：
+//   · JSON 字符串：{"keyboard":{...}} / {"content":{...}} / {"rows":[...]} /
+//     {"buttons":[...]} / [{"buttons":[...]}]（和消息里 #b:# 那套完全一样）
+//   · 上面整段包在 #b:#...#b:# 里
+//   · 简化写法（一行一排按钮：[文字,数据,类型,...]，见 parseLabelsToKeyboard）
+//   · 直接就是 JSON 对象 / 数组（Python 的 dict/list、JS 的对象、易语言「不转义」直接嵌入）
+// 解析不了 / 空 → Undefined（当没配）。
+static QJsonValue parsePluginButtonsValue(const QJsonValue &v)
+{
+    if (v.isObject()) {
+        const QJsonObject o = v.toObject();
+        return o.isEmpty() ? QJsonValue(QJsonValue::Undefined) : QJsonValue(o);
+    }
+    if (v.isArray()) {
+        const QJsonArray arr = v.toArray();
+        return arr.isEmpty() ? QJsonValue(QJsonValue::Undefined) : QJsonValue(arr);
+    }
+    if (!v.isString()) return QJsonValue(QJsonValue::Undefined);
+
+    QString s = v.toString();
+    s.remove(QChar(0xFEFF));
+    s = s.trimmed();
+    // 有的插件会把消息里那套 #b:#...#b:# 整段塞进 buttons（例如 #b:#{...}#b:#）：
+    // 以 #b:# 开头 → 先摘掉这个标签（结尾也带 #b:# 就一起摘掉；只写开头一个也认）。
+    // 不在开头、前面还带说明文字 → 从第一个 #b:# 截到最后一个 #b:#（旧行为不变）。
+    if (s.startsWith(QStringLiteral("#b:#"))) {
+        s.remove(0, 4);
+        const int endTag = s.lastIndexOf(QStringLiteral("#b:#"));
+        if (endTag >= 0) s.truncate(endTag);
+    } else {
+        const int a = s.indexOf(QStringLiteral("#b:#"));
+        if (a >= 0) {
+            const int b = s.lastIndexOf(QStringLiteral("#b:#"));
+            s = (b > a) ? s.mid(a + 4, b - a - 4) : s.mid(a + 4);
+        }
+    }
+    s = s.trimmed();
+    if (s.isEmpty()) return QJsonValue(QJsonValue::Undefined);
+
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(s.toUtf8(), &err);
+    if (err.error == QJsonParseError::NoError) {
+        if (doc.isObject()) {
+            const QJsonObject o = doc.object();
+            return o.isEmpty() ? QJsonValue(QJsonValue::Undefined) : QJsonValue(o);
+        }
+        if (doc.isArray()) {
+            const QJsonArray arr = doc.array();
+            return arr.isEmpty() ? QJsonValue(QJsonValue::Undefined) : QJsonValue(arr);
+        }
+        return QJsonValue(QJsonValue::Undefined);
+    }
+
+    // 不是 JSON → 当简化写法（#b:# 里那套 [文字,数据,类型,enter,reply,style,...]）解析
+    QString labels = s;
+    labels.replace(QStringLiteral("\r\n"), QStringLiteral("\r"));
+    labels.replace(QLatin1Char('\n'), QLatin1Char('\r'));
+    const QJsonObject kb = parseLabelsToKeyboard(labels);
+    if (kb.value(QStringLiteral("rows")).toArray().isEmpty())
+        return QJsonValue(QJsonValue::Undefined);
+    return QJsonValue(kb);
+}
+
+// 写进 PluginInfo：解析结果 + 写错了记一条 loadNotes（插件详情 / 加载工具能看到）
+static void applyPluginButtonsField(PluginInfo &info, const QJsonValue &v)
+{
+    info.defaultButtonsKb = parsePluginButtonsValue(v);
+    if (info.defaultButtonsKb.isUndefined()) {
+        const QString raw = v.isString() ? v.toString().trimmed() : QString();
+        if (!raw.isEmpty())
+            info.loadNotes << QStringLiteral("get_plugin_info 的 buttons 不是合法的按钮 JSON / 写法，已忽略");
+    }
+}
+
+// 按插件 uuid 取 manifest 里的默认按钮（消息没带 #b:# 且用户没在框架里覆盖时兜底用）
+QJsonValue pluginDefaultButtonKeyboard(const QString &uuid)
+{
+    if (uuid.isEmpty()) return QJsonValue(QJsonValue::Undefined);
+    for (const PluginInfo &p : std::as_const(m_pluginList)) {
+        if (p.uuid != uuid) continue;
+        return p.defaultButtonsKb;
+    }
+    return QJsonValue(QJsonValue::Undefined);
+}
+
 QString redirectPluginCmdsMarkdown(const QString &input, const QString &uuid, int appid)
 {
     if (input.isEmpty() || uuid.isEmpty()) return input;
@@ -6391,6 +6477,8 @@ void PluginPage::npmJSpk(const QString &dir, InstallLogFn onLog){
 
 QString PluginPage::LoadPlugin_DLL(PluginInfo &info)
 {
+    // 默认按钮：每次载入/重载都重新读 manifest（下面解析成功才填；失败保持 Undefined）
+    info.defaultButtonsKb = QJsonValue(QJsonValue::Undefined);
     // 1. 确保临时目录存在
     QDir tmpDir("p_tmp");
     if (!tmpDir.exists()) {
@@ -6580,6 +6668,8 @@ QString PluginPage::LoadPlugin_DLL(PluginInfo &info)
             if (obj.contains("icon")) info.icon = obj["icon"].toString();
             if (obj.contains("id")) info.id = obj["id"].toString();
             if (obj.contains("version2")) info.version_int = obj["version2"].toInt();
+            // 默认按钮：get_plugin_info 的可选 "buttons" 字段（JSON 文本 / 对象 / 数组）
+            applyPluginButtonsField(info, obj.value(QStringLiteral("buttons")));
             // ⚠ 这里**不再**读 "sdk" 判断新旧 —— 原生库的新旧看导出符号 onMessagev3（见上面 resolve 处）。
 
             auto parseRuleList = [&](const QString &typeKey, MatchType matchType) {
@@ -6862,6 +6952,8 @@ void PluginPage::sendData32NoWait(int type, PluginInfo &info, const QString &app
 }
 QString PluginPage::LoadPlugin_DLL32(PluginInfo &info)
 {
+    // 默认按钮：每次载入/重载都重新读 manifest（下面解析成功才填；失败保持 Undefined）
+    info.defaultButtonsKb = QJsonValue(QJsonValue::Undefined);
     // 1. 确保临时目录存在
     QDir tmpDir("p_tmp");
     if (!tmpDir.exists()) {
@@ -6919,6 +7011,8 @@ QString PluginPage::LoadPlugin_DLL32(PluginInfo &info)
     info.icon        = obj["icon"].toString();
     info.id = obj["id"].toString();
     info.version_int = obj["version2"].toInt();
+    // 默认按钮：get_plugin_info 的可选 "buttons" 字段（易语言 JSON 文本，如 #常量_菜单）
+    applyPluginButtonsField(info, obj.value(QStringLiteral("buttons")));
     info.type=2;
     // 「是不是新版」：32 位（易语言）没有导出符号可查（它压根不是被 LoadLibrary 加载的，
     //   只有固定入口 on_message + 共享内存帧协议），所以只能看**插件信息 JSON 里的 sdk >= 2**。
@@ -7196,6 +7290,8 @@ static py::object wrapRuleFunction(const py::object &fn, const QString &label)
 
 QString PluginPage::LoadPlugin_py(PluginInfo &info)
 {
+    // 默认按钮：每次载入/重载都重新读 manifest（get_plugin_info 里解析成功才填）
+    info.defaultButtonsKb = QJsonValue(QJsonValue::Undefined);
     info.loadNotes.clear();          // 每次载入/重载都重新收：别把上次的告警挂在这次头上
     ensurePluginAiHooks();           // 必须在 import 插件模块之前装，才能收到载入期的 print
 
@@ -7454,6 +7550,24 @@ event = _register_rule("event")
 
                 if (dict.contains("version2") && !dict["version2"].is_none()) {
                     info.version_int = dict["version2"].cast<int>();
+                }
+
+                // 默认按钮：可选的 "buttons" 字段（JSON 字符串 / dict / list）
+                if (dict.contains("buttons") && !dict["buttons"].is_none()) {
+                    py::object bv = dict["buttons"];
+                    QJsonValue jv;
+                    if (py::isinstance<py::str>(bv)) {
+                        jv = QJsonValue(QString::fromStdString(bv.cast<std::string>()));
+                    } else {
+                        try {
+                            const std::string dumped = py::module_::import("json")
+                                .attr("dumps")(bv).cast<std::string>();
+                            jv = QJsonValue(QString::fromStdString(dumped));
+                        } catch (const std::exception &) {
+                            PyErr_Clear();
+                        }
+                    }
+                    applyPluginButtonsField(info, jv);
                 }
 
                 // 新版标志：插件信息字典里带 sdk >= 2（老插件没这个键 → isV2 = false，不可改名）
@@ -8072,6 +8186,8 @@ void PluginPage::loadPlugins() {
 }
 
 QString PluginPage::LoadPlugin_js(PluginInfo& info) {
+    // 默认按钮：每次载入/重载都重新读 manifest（get_plugin_info 里解析成功才填）
+    info.defaultButtonsKb = QJsonValue(QJsonValue::Undefined);
     QString fullPath = QDir(QCoreApplication::applicationDirPath()).absoluteFilePath(info.path);
     if (!QDir(fullPath).exists()) return "目录不存在";
     if (!QFile::exists(fullPath + "/main.js")) return "缺少 main.js";
@@ -8092,6 +8208,8 @@ QString PluginPage::LoadPlugin_js(PluginInfo& info) {
     info.icon = metadata["icon"].toString();
     info.id = metadata["id"].toString();
     info.version_int = metadata["version2"].toInt();
+    // 默认按钮：get_plugin_info 的可选 "buttons" 字段（JSON 文本 / 对象 / 数组）
+    applyPluginButtonsField(info, metadata.value(QStringLiteral("buttons")));
     info.type = 3;
     // 新版标志：插件元数据 JSON 里带 sdk >= 2（老插件没这个字段 → isV2 = false，不可改名）
     info.js.isV2 = (metadata["sdk"].toInt() >= 2);

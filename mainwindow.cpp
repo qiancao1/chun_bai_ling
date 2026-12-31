@@ -96,6 +96,9 @@ QString Homev=R"(
 ## v1.7.6.302  (2026-12-28)
 - 增加 64 转换到 6_ 内容替换
 - 优化 广告收益 增加百分之70
+- 优化 内置ai 不能方便识别艾特人
+- 优化 将内置代码 往插件后面移
+- 增加 插件兜底按钮 已更新在sdk
 
 ## v1.7.6.302  (2026-12-28)
 - 修复 32位注册式 崩溃后重启没同步函数地址问题
@@ -575,6 +578,7 @@ MainWindow::MainWindow(QWidget *parent): QMainWindow(parent), resizing(false), e
     setupUi();
     xr();
     applyStyleSheet();
+    restoreWindowGeometry();   // 上次拖出来的大小/位置/最大化状态（config 里没有就用上面的默认值）
 
     // 无边框窗口的边框缩放：装到 qApp 上，才能拿到被各级子控件吃掉的鼠标移动/按下事件。
     // 过滤器内部第一件事就是判 w->window() == this，别的窗口/对话框一律不管。
@@ -877,7 +881,7 @@ static QString defaultTagHelpMarkdown()
 
 - 只有 Markdown 消息（msg_type=2）能真正挂上按钮；纯文本通道带不了键盘。
 - 一条消息只认第一段 `#b:#...#b:#`。
-- 同时命中「按钮规则」时以规则里配的按钮为准；都没带时用群管「默认按钮」兜底。
+- 按钮优先级（低 → 高）：插件默认按钮（插件 manifest 的 `buttons` 字段，仅该插件发的消息兜底） < 消息自带 `#b:#` < 用户在框架里的设置（「按钮规则」/ 群管「默认按钮」，配了就覆盖前面两者）。
 
 ## 二、建议回复：#sp:#...#sp:#
 
@@ -1283,7 +1287,7 @@ void MainWindow::setupUi()
 
     configNav = new QListWidget;
     configNav->setObjectName("configNav");
-    configNav->setFixedWidth(126);           // 从 112 加宽：要给 14px 图标留位置，否则「关键词撤回」会被省略
+    configNav->setFixedWidth(160);           // 含图标 16 + 间距 + 滚动条 14 + 左右 padding：要能放下「关键词撤回」5 个字不省略
     configNav->setIconSize(QSize(16, 16));   // 与自绘坐标系 1:1，避免缩放发虚
     configNav->setFrameShape(QFrame::NoFrame);
     configNav->setCursor(Qt::PointingHandCursor);
@@ -2117,6 +2121,9 @@ void MainWindow::changeEvent(QEvent *event)
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+    // 必须在 TerminateProcess 之前写盘：Windows 下进程会被直接杀掉，后面没有任何机会再保存
+    if (m_geomSaveTimer) m_geomSaveTimer->stop();
+    saveWindowGeometry();
     event->accept();
     if (m_heartbeatTimer) m_heartbeatTimer->stop();
     if (qApp) qApp->quit();
@@ -2133,6 +2140,49 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         m_kantoumusume->move(width() - m_kantoumusume->width() - 10,
                              height() - m_kantoumusume->height() - 10);
     }
+    scheduleSaveWindowGeometry();
+}
+
+void MainWindow::moveEvent(QMoveEvent *event)
+{
+    QMainWindow::moveEvent(event);
+    scheduleSaveWindowGeometry();
+}
+
+// ───────────────────────── 窗口几何持久化 ─────────────────────────
+// 存 data/config.json 的 "win_geom"：QWidget::saveGeometry() 的 base64。
+// 它自带"正常几何 + 最大化状态 + 所在屏幕"，restoreGeometry() 会按当前屏幕可用区域
+// 做裁剪（副屏拔掉后不会还原到看不见的位置）。
+void MainWindow::restoreWindowGeometry()
+{
+    const QString b64 = g_config.value(QStringLiteral("win_geom")).toString();
+    if (b64.isEmpty()) return;
+    const QByteArray geo = QByteArray::fromBase64(b64.toLatin1());
+    if (geo.size() < 4) return;
+    restoreGeometry(geo);   // 含最大化状态：之后 main 里 w->show() 直接以最大化出现
+}
+
+void MainWindow::scheduleSaveWindowGeometry()
+{
+    if (!isVisible()) return;            // 构造期 resize() / headless 不触发写盘
+    if (!m_geomSaveTimer) {
+        m_geomSaveTimer = new QTimer(this);
+        m_geomSaveTimer->setSingleShot(true);
+        m_geomSaveTimer->setInterval(500);
+        connect(m_geomSaveTimer, &QTimer::timeout, this, [this] { saveWindowGeometry(); });
+    }
+    m_geomSaveTimer->start();            // 拖动中反复触发 → 松手 500ms 后只写一次
+}
+
+void MainWindow::saveWindowGeometry()
+{
+    // 最小化时几何是系统给的图标位置，不能当成用户尺寸存；此时已保存过最小化前的值
+    if (!isVisible() || isMinimized()) return;
+    const QString b64 = QString::fromLatin1(saveGeometry().toBase64());
+    if (b64.isEmpty()) return;
+    if (g_config.value(QStringLiteral("win_geom")).toString() == b64) return;  // 没变化不写盘
+    g_config[QStringLiteral("win_geom")] = b64;
+    saveConfig();
 }
 
 

@@ -201,6 +201,9 @@ struct MessageLogContext {
 using Callback2 = std::function<void()>;
 
 Q_DECLARE_METATYPE(MessageEvent)   // 这行必须加在结构体定义之后
+// 简化按钮写法（#b:# 里那套：[显示文字,数据,类型,...]，一行一排）→ QQ keyboard JSON（{"rows":[...]}）。
+// 实现见 core/api.cpp；插件 manifest 的 buttons 字段也复用它（ui/pluginpage.cpp）。
+QJsonObject parseLabelsToKeyboard(const QString &labelsText);
 class QQBotClient : public QObject
 {
     Q_OBJECT
@@ -536,7 +539,8 @@ private:
     void addmsglog(const QString &response, int index, QString pname, const QString &text, qint64 now_us, int type, const QString &openid,
                    std::shared_ptr<MsgTimeStat> tstat = nullptr, bool recordErr = true, int recallSec = 0,
                    bool isReply = true);
-    void bianl(int type, int log, QString &text, QJsonValue &keyboard, QJsonArray &prompt_keyboard, const QString &openid, QString &mb);
+    // pname：发送方（插件侧传裸 uuid / 框架传 "[标签]"）—— 用来查该插件的默认按钮兜底。
+    void bianl(int type, int log, QString &text, QJsonValue &keyboard, QJsonArray &prompt_keyboard, const QString &openid, QString &mb, const QString &pname = QString());
     // WebSocket 协议
     void sendIdentify();
     void sendHeartbeat();

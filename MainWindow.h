@@ -62,6 +62,7 @@ protected:
     void changeEvent(QEvent *event) override;   // 用于监听窗口状态变化
     void closeEvent(QCloseEvent *event) override;  // 强制清理进程
     void resizeEvent(QResizeEvent *event) override;  // 调整mascotImage位置
+    void moveEvent(QMoveEvent *event) override;      // 记录窗口位置（重启恢复）
     //void showEvent(QShowEvent *event) override;  // 窗口显示时调整mascotImage位置
     bool eventFilter(QObject *obj, QEvent *event) override;
 
@@ -95,6 +96,11 @@ private:
     void syncConfigAppIdFromTitleBot();
     void xr();
     void checkUpdate();
+
+    // 窗口尺寸/位置落盘：data/config.json → "win_geom"（saveGeometry 的 base64）
+    void restoreWindowGeometry();        // 构造末尾恢复上次的大小/位置/最大化
+    void scheduleSaveWindowGeometry();   // 拖完 500ms 再写盘（防抖，避免拖动过程反复写 config）
+    void saveWindowGeometry();           // 立即写盘（关闭窗口时用）
 
     void showUpdateDialog(const QString &version, const QString &releaseNotes);
 
@@ -137,6 +143,7 @@ private:
 
 
     QTimer *m_heartbeatTimer;
+    QTimer *m_geomSaveTimer = nullptr;   // 窗口几何落盘的防抖定时器（首次用到时创建）
 
     QString m_appliedLogBotId;
 

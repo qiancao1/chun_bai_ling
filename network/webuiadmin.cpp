@@ -1645,7 +1645,7 @@ const AcctField kBasicFields[] = {
     // 默认按钮：消息自己没带按钮时兜底（只有 markdown 消息能挂键盘）。
     // 存的是原始 JSON 文本，发送时由 AccountInfo::defaultButtonKeyboard() 解析并缓存。
     { "default_buttons", "默认按钮(JSON)", "string", "text",
-      "消息自己没带按钮时用它兜底：写 {\"keyboard\":{...}} / {\"content\":{...}} / {\"rows\":[...]} 或整段 #b:#{...}#b:# 都行；留空 = 不启用（对应桌面端群管「默认按钮」）", nullptr,
+      "用户在框架里配的按钮（优先级最高）：配了就覆盖消息自带的 #b:# 和插件默认按钮；写 {\"keyboard\":{...}} / {\"content\":{...}} / {\"rows\":[...]} 或整段 #b:#{...}#b:# 都行；留空 = 不启用（对应桌面端群管「默认按钮」）", nullptr,
       [](const AccountInfo &a) { return QJsonValue(a.default_buttons); },
       [](AccountInfo &a, const QJsonValue &v) { a.default_buttons = v.toString(); } },
     { "ldsd", "广告完成", "string", "text", "看完广告后的提示词（可用 [余额] 等变量）", nullptr,

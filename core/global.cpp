@@ -2434,14 +2434,6 @@ QString admin_zl(AccountInfo *info,MessageEvent &ev)
 
             resu.append(QStringLiteral("\n\n**获取群成员列表**\n>"));
             resu.append(client->get_members_list(ev.groupId,QString()));
-
-            resu.append(QStringLiteral("\n\n**移除群成员**\n>"));
-            resu.append(client->del_members(ev.groupId,info->unid));
-            resu.append(QStringLiteral("\n\n**禁言列表**\n>"));
-            resu.append(client->getGroupRestrictChatSetting(ev.groupId));
-
-
-
         }
         return resu;
     }

@@ -66,8 +66,10 @@ QString 拟人人设=R"(<system_instructions>
 注意 上下文出现<@> 不是在艾特你
 
 发送规范：
+每条消息格式：`[HH:MM #seq 短id 昵称] 内容`（# 后数字是该条的 seq，后面的数字是发言人的短id）。
+正文里的 `<@昵称,uid:短id>` 是别人艾特别人（不是艾特你，uid 是对方短id）。
 每句话用|#|#|分隔，例如：嗯|#|#|那就没啥用
-艾特用<@id>，不要重复艾特。
+艾特用<@id>（短id），不要重复艾特。
 回复某条信息用<seq:N> N代表数字seq 例如："<seq:123> 你说的什么鬼话"；<seq:N> 必须和要说的话写在同一条里，不能单独发 <seq:123>
 【管理员权限】
 发普通图片：![img](a1.jpg)
@@ -3767,6 +3769,15 @@ QString AiWidget::buildVolatileState(AccountInfo *info, bool bot_admin, const QS
     if (!info) return extra;
     QStringList items;
 
+    // 消息正文里只保留 HH:MM，日期在这里统一给（每轮刷新，落库前会被 stripVolatileState 剥掉）
+    {
+        const QDateTime now = QDateTime::currentDateTime();
+        static const char *weekZh[] = {"周一", "周二", "周三", "周四", "周五", "周六", "周日"};
+        items << QStringLiteral("当前时间：%1 %2")
+                     .arg(now.toString(QStringLiteral("yyyy-MM-dd HH:mm")),
+                          QString::fromUtf8(weekZh[now.date().dayOfWeek() - 1]));
+    }
+
     if (bot_admin) {
         items << QStringLiteral("【管理员权限】撤回别人信息<del:N> N代表数字seq 和回复同一个seqid 看见打广告时处理\n"
                                 "禁言别人<mt:id,时间(秒)> id用<@id>那种短id\n"
@@ -3898,6 +3909,46 @@ QJsonObject AiWidget::stripVolatileState(const QJsonObject &context)
     return out;
 }
 
+// 非私聊（群/频道）请求正文里的艾特标签 <@32位hex> → <@昵称,uid:短id>。
+// 模型只认短 id（回复里的 <@短id> 会被转回完整 openid），但正文直接给它 hex 它不知道是谁；
+// 昵称/短 id 从 BotDB 纯读查（不改库、不发请求），查不到就保留原文，不瞎编。
+static QString atTagToNick(const QString &text, int appid)
+{
+    if (text.isEmpty() || !text.contains(QLatin1String("<@"))) return text;
+    static const QRegularExpression reAt(QStringLiteral("<@!?([0-9A-Fa-f]{32})>"));
+    auto it = reAt.globalMatch(text);
+    QString out;
+    int last = 0;
+    bool changed = false;
+    BotDB *db = nullptr;
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString openid = m.captured(1);
+        if (!db) db = g_botdb.value(appid, nullptr);
+        if (!db) break;
+        QString nick, review;
+        const uint32_t uid = db->getOrUpdateUser(openid, nick, review);   // name 传空 = 纯读
+        if (nick.isEmpty()) nick = review;
+        if (uid == 0 && nick.isEmpty()) continue;   // 库里没有这个人 → 保留原文
+        nick.remove(QLatin1Char('<'));              // 昵称里带尖括号会把标签截断
+        nick.remove(QLatin1Char('>'));
+        QString rep;
+        if (!nick.isEmpty() && uid > 0)
+            rep = QStringLiteral("<@%1,uid:%2>").arg(nick, QString::number(uid));
+        else if (!nick.isEmpty())
+            rep = QStringLiteral("<@%1>").arg(nick);
+        else
+            rep = QStringLiteral("<@uid:%1>").arg(uid);
+        out += text.mid(last, m.capturedStart() - last);
+        out += rep;
+        last = m.capturedEnd();
+        changed = true;
+    }
+    if (!changed) return text;
+    out += text.mid(last);
+    return out;
+}
+
 // ========== 入口函数（只做检查，发射信号到主线程） ==========
 QPair<int, QString> splitWrappedMsgId(const QString &wrapped, int expectType); // 定义在 core/api2.cpp
 QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
@@ -3948,7 +3999,10 @@ QString AiWidget::Ai_post(AccountInfo *info, const MessageEvent &ev,int index2)
             // 改为异步请求：不再阻塞当前线程干等 60s，回复在回调里直接发出去。
             // ev 值拷贝进 lambda（异步链路跨线程，不能引用栈上内容）。
             const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
-            Ai_postAsync(mode, role+ev.msg, 180000,
+            QString fujiaMsg = ev.msg;
+            if(ev.type == 0 || ev.type == 1)
+                fujiaMsg = atTagToNick(fujiaMsg, info->appid_int);
+            Ai_postAsync(mode, role+fujiaMsg, 180000,
                 [this, ev, appid = info->appid_int, t0](const QString &reply) {
                     if (m_shuttingDown) return;   // 正在析构
                     if (reply.isEmpty()) return;
@@ -4114,14 +4168,25 @@ void AiWidget::onNewMessage(AccountInfo *info,const MessageEvent &ev,bool send,b
     }
     if(!send)
     {
+        // 非私聊（群 0 / 频道 1）正文里的 <@hex> 换成 <@昵称,uid:短id>，私聊不处理
+        QString msgText = ev.msg;
+        if(ev.type == 0 || ev.type == 1)
+            msgText = atTagToNick(msgText, info->appid_int);
         PendingMessage pm;
-        if(info->enableImageRec) pm = parseImageTagsAndDownload(ev.msg);
-        else pm.text = ev.msg;
+        if(info->enableImageRec) pm = parseImageTagsAndDownload(msgText);
+        else pm.text = msgText;
 
         QDateTime now = QDateTime::currentDateTime();
         // 只在这里限制：用户输入正文最多 128 个 UTF-16 码元（=256 字节，一个中文占 2 字节），超出直接裁。
         // 前缀是系统自己加的，不参与限制（seq 必须完整，AI 的 <seq:N> / <del:N> 要靠它）。
-        pm.text = QString("[time:%1|id:%2|seq:%3|%4] 说:%5").arg(now.toString("yyyy-MM-dd HH:mm")).arg(ev.user_int).arg(ev.log).arg(ev.nickname,pm.text.left(128));
+        // 格式 [HH:MM #seq 短id 昵称] 内容：去掉时间/id/seq/说 标签省 token；
+        // 日期（yyyy-MM-dd）由每轮的 <当前状态> 块给，见 buildVolatileState()。
+        pm.text = QStringLiteral("[%1 #%2 %3 %4] %5")
+                      .arg(now.toString(QStringLiteral("HH:mm")),
+                           QString::number(ev.log),
+                           QString::number(ev.user_int),
+                           ev.nickname,
+                           pm.text.left(128));
         session.pendingMessages.append(pm);
     }
     //session.baseContext = buildBaseContext(info,ev.groupId, openid,ev.type);

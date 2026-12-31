@@ -318,10 +318,11 @@ def get_plugin_info(uuid):
         "sdk": 2, # SDK 版本 固定 2 必须存在
         "icon":"⚫", #可链接 本地图片路径 特殊表情 文本
         "author": "me",
+        "buttons": "", #兜底按钮json 当插件发送的 信息没携带按钮 将触发兜底 可传 ButtonGroup.to_json()
         "id":"test_1", #由于上传插件市场的id 建议使用作者+时间戳
         "description": "支持多种匹配",
         "event":[{"key":"GROUP_MEMBER_ADD","fun":""}],
-        #与 @equals 等注册方式 二选一 也可以并存 但是Ai 写代码 我建议你使用 get_plugin_info 因为 工具提供了一个 替换方法 方便ai在不重写整个文件替换方法 但是 没法替换指令 当然你使用 get_plugin_info 添加指令 就可以替换这个函数 进行小范围写个 同时可以让用户 方便查看写了什么指令
+        #与 @equals 等注册方式 二选一 也可以并存 但是Ai 写代码 我建议你使用 get_plugin_info 写指令注册 这样子更 容易找到指令注册的函数
         "equals": [ #相等
             {"key": "/ping", "fun": "on_ping","role": 0} #role 为触发人等级 -1禁用 0全部 1后台管理 2机器人管理 3群主 4群管理员 5群内代管 【输入4 代表 权限小于等于4都可以执行 】
         ],

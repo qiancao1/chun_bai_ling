@@ -2223,9 +2223,9 @@ static void normalizePassThroughImageSizes(QString &text)
 }
 
 // 违禁词过滤：把正文里的 "64" 换成 "6_"。
-// 只动纯文本：跳过结构化标签（[image,...] / [file,...] / [audio,...] / [video,...] / [flie,...] / [ref,...] /
-// [get url...] / [post url...]）、markdown 图片整段 ![alt](url)、markdown 链接的 URL 部分以及裸 URL，
-// 否则会破坏 base64 图（data:...;base64,）、#64px 尺寸、带 64 的图片地址/文件名/本地路径。
+// 只动纯文本：跳过所有成对 [...] 标签（[image,...] / [file,...] / [audio,...] / [video,...] / [flie,...] /
+// [ref,...] / [get url...] / [post url...] 等）、markdown 链接整段 [text](url)、markdown 图片整段
+// ![alt](url) 以及裸 URL，否则会破坏 base64 图（data:...;base64,）、#64px 尺寸、带 64 的地址/文件名。
 static QString filterBannedWord64(const QString &input)
 {
     if (!input.contains(QLatin1String("64"))) return input;
@@ -2304,14 +2304,13 @@ static QString filterBannedWord64(const QString &input)
             const int rb = findCloseBracket(i + 1);
             if (rb != -1) {
                 if (rb + 1 < n && input.at(rb + 1) == QLatin1Char('(')) {
-                    // markdown 链接 [text](url)：正文照常过滤，URL 原样保留
-                    out.append(filterBannedWord64(input.mid(i + 1, rb - i - 1)));
+                    // markdown 链接 [text](url)：整段原样保留（方括号里的文字和 URL 都不过滤）
                     const int rp = findCloseParen(rb + 2);
                     if (rp != -1) {
-                        out.append(input.mid(rb, rp + 1 - rb));
+                        out.append(input.mid(i, rp + 1 - i));
                         i = rp + 1;
                     } else {
-                        out.append(input.mid(rb, 1));
+                        out.append(input.mid(i, rb + 1 - i));
                         i = rb + 1;
                     }
                     continue;
@@ -6672,7 +6671,7 @@ QJsonObject parseLabelsToKeyboard(const QString &labelsText) {
     result[QStringLiteral("rows")] = rowsArray;
     return result;
 }
-void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJsonArray &prompt_keyboard,const QString &openid,QString &mb)
+void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJsonArray &prompt_keyboard,const QString &openid,QString &mb,const QString &pname)
 {
     QString keyboard_data = extractBetween(text,QStringLiteral("#b:#"),QStringLiteral("#b:#"));
     if(!keyboard_data.isEmpty())
@@ -6791,7 +6790,15 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
     if (!spTag.isEmpty())
         prompt_keyboard = spTag;
 
-    if (keyboard.isUndefined() || keyboard.isNull() || (keyboard.isObject() && keyboard.toObject().isEmpty()))
+    auto kbIsEmpty = [](const QJsonValue &v) {
+        return v.isUndefined() || v.isNull()
+            || (v.isObject() && v.toObject().isEmpty())
+            || (v.isArray()  && v.toArray().isEmpty());
+    };
+    // 命中「md 按钮规则」（bt.btnjson）= 用户在框架里配的按钮规则 → 优先级最高
+    const bool mdRuleHit = !kbIsEmpty(keyboard);
+
+    if (!mdRuleHit)
     {
         QJsonParseError error;
         QJsonDocument doc = QJsonDocument::fromJson(keyboard_data.toUtf8(), &error);
@@ -6812,16 +6819,22 @@ void QQBotClient::bianl(int type,int log, QString &text,QJsonValue  &keyboard,QJ
         }
     }
 
-    // 这条消息自己一个按钮都没带（既没有 #b:#{...}#b:#、也没命中「md 按钮规则」）
-    // → 用账号配置的「默认按钮」兜底（群管 → 默认按钮 / WebUI 的 default_buttons）。
-    // 解析结果缓存在 AccountInfo 里：文本没变就一直命中，每条消息零解析。
+    // 按钮优先级（低 → 高）：插件默认(兜底) < 消息自带 #b:# < 用户在框架里的设置
+    //   · md 按钮规则（上面 mdRuleHit）和群管「默认按钮」default_buttons 都是用户在框架里的设置 → 最高；
+    //     用户配了 default_buttons 时直接覆盖消息自带的 #b:#（用户可随时在框架里重写按钮）；
+    //   · 没配框架设置时，消息自带 #b:# 优先；
+    //   · 都没带才用发送方插件 manifest（get_plugin_info）的 buttons 字段兜底。
+    // 解析结果缓存在 AccountInfo / PluginInfo 里：文本没变就一直命中，每条消息零解析。
     // ⚠ 只有 markdown 消息（msg_type=2）才能真正挂键盘；普通文本那条通道本来就不带 keyboard，
     //    这里填了也不会被发出去（send_messages 的签名里根本没有 keyboard）。
-    const bool kbEmpty = keyboard.isUndefined() || keyboard.isNull()
-                      || (keyboard.isObject() && keyboard.toObject().isEmpty())
-                      || (keyboard.isArray()  && keyboard.toArray().isEmpty());
-    if (kbEmpty)
-        keyboard = m_info->defaultButtonKeyboard();
+    if (!mdRuleHit)
+    {
+        const QJsonValue userKb = m_info->defaultButtonKeyboard();
+        if (!kbIsEmpty(userKb))
+            keyboard = userKb;
+        else if (kbIsEmpty(keyboard))
+            keyboard = pluginDefaultButtonKeyboard(senderUuidFromPname(pname));
+    }
     //小尾巴
 
     // 同上：值拷贝。zdywblist 由 TextReplaceConfigWidget::oninitbot 在 UI 线程 clear()+append() 重建。
@@ -7045,7 +7058,7 @@ QString QQBotClient::send_msgAsync(int type, const QString &openid,const QString
         QJsonArray prompt_keyboard;
         QString mb;
         QString textB = normalizeNewlinesToCR(newtext); //处理换行
-        bianl(type,index,textB,keyboard,prompt_keyboard,openid,mb);//挂载按钮解析 小尾巴
+        bianl(type,index,textB,keyboard,prompt_keyboard,openid,mb,pname);//挂载按钮解析 小尾巴
         auto *processor = new AsyncApiProcessor(textB, [this,type,openid,pname,msgid,is_wakeup,mode,sendType,noref,mb,prompt_keyboard,keyboard,cb,recallSec](const QString &result) {
             QString text = result;
             return send_messagesAsync2(type,openid,pname,text,msgid,is_wakeup,mode,sendType,noref,mb,prompt_keyboard,keyboard,cb,recallSec);
@@ -7116,7 +7129,7 @@ QString QQBotClient::send_messages(int type, const QString &openid,const QString
 
     newtext=normalizeNewlinesToCR(newtext); //处理换行
 
-    bianl(type,index,newtext,keyboard,prompt_keyboard,openid,mb);//挂载按钮解析 小尾巴
+    bianl(type,index,newtext,keyboard,prompt_keyboard,openid,mb,pname);//挂载按钮解析 小尾巴
     if(newtext.contains("[get url") || newtext.contains("[post url"))
         newtext = processText(newtext);
     // 处理耗时基准：addmsglog 里 [插件名|%1ms] 的那个 %1 就是它。
@@ -7287,7 +7300,7 @@ QString QQBotClient::sendMessagesAsyncCore(int type, const QString &openid, cons
         textB = newtext;
     } else {
         textB = normalizeNewlinesToCR(newtext); //处理换行
-        bianl(type,index,textB,keyboard,prompt_keyboard,openid,mb);//挂载按钮解析 小尾巴
+        bianl(type,index,textB,keyboard,prompt_keyboard,openid,mb,pname);//挂载按钮解析 小尾巴
     }
 
 

@@ -21,6 +21,7 @@
 #include <QStringList>
 #include <QTextBrowser>
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QLibrary>
 #include <QPlainTextEdit>  // pip/npm 安装日志区（纯文本，别用 QTextEdit —— 本工程被 #define 成 PlaceholderTextEdit 了）
 #include <functional>      // sendData32Async 的回调
@@ -50,6 +51,10 @@ const char* myCallbackA(const char* uuid,int apiId, int appid, const char* _1, c
 //   · addmsglog 用 pluginPnameText() 把裸 uuid 还原成 "[插件名|%1ms]" 再显示，日志看不出区别。
 QString senderUuidFromPname(const QString &pname);  // 带 '[' 的展示标签 → 空；否则就是裸 uuid
 QString pluginPnameText(const QString &uuid);       // 裸 uuid → "[插件名|%1ms]"；不在插件表 → 空
+// 按插件 uuid 取它 manifest（get_plugin_info）里的默认按钮 buttons 字段。
+// 加载时已解析缓存好（QJsonValue 隐式共享，拷贝零成本）；没配 / 写错 / 不是插件 → Undefined。
+// 发送时兜底优先级（低 → 高）：插件默认(这里) < 消息自带 #b:# < 用户在框架里的设置（见 QQBotClient::bianl）。
+QJsonValue pluginDefaultButtonKeyboard(const QString &uuid);
 
 // 插件要发出的正文里，把 [注册原指令](...) 重定向成 [生效指令](...)（= 改名后的新名）。
 //   uuid = 发起这次发送的插件；空 / 不在插件表里（框架、AI、WebUI、关键词匹配）→ 原文一字不动。
@@ -363,6 +368,10 @@ struct PluginInfo {
     QString description; // 插件说明
     QString path;    // 路径
     QString icon;
+    // 插件 manifest 里的默认按钮（get_plugin_info 的 "buttons" 字段，JSON 文本 / 对象 / 数组）。
+    // defaultButtonsKb = 加载时解析好的 keyboard 值（Undefined = 没配或写错）；发送时由
+    // pluginDefaultButtonKeyboard(uuid) 取，消息没带 #b:# 且用户没在框架里覆盖时兜底。
+    QJsonValue defaultButtonsKb;
     QLibrary* dllLib = nullptr;
     QString loadedDllPath;
     PythonPluginobj python;

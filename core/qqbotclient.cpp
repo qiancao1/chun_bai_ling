@@ -2173,11 +2173,15 @@ bool QQBotClient::neizev(const QJsonObject &d,MessageEvent &ev)
             if(g_botdb.contains(ev.appid))
             {
                 BotDB *db = g_botdb[ev.appid];
+                // ⚠ user_int 没解析出来时是 0：写进去就是 friends 表里一条 key=0 的坏记录
+                //（批量推送读它 → 好友总数 1 但永远待发 0）
                 if(ev.subType==6){
-                    db->addFriend(ev.user_int,QDateTime::currentSecsSinceEpoch()/60);
+                    if(ev.user_int != 0)
+                        db->addFriend(ev.user_int,QDateTime::currentSecsSinceEpoch()/60);
                 }
                 else{
-                    db->removeFriend(ev.user_int);
+                    if(ev.user_int != 0)
+                        db->removeFriend(ev.user_int);
                     tabIndex = 3;
                 }
             }
