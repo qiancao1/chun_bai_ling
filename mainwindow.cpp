@@ -88,16 +88,17 @@
 #include <QRandomGenerator>  // 窗口描边色每次启动随机（randomFrameBorderColor）
 
 
-#define APP_VERSION_STR "v1.7.6.302"
-#define APP_BUILD_NUMBER 302
+#define APP_VERSION_STR "v1.7.7.308"
+#define APP_BUILD_NUMBER 308
 QStackedWidget *stackedWidget=nullptr;
 QString Homev=R"(
 # 更新日志🌸
-## v1.7.6.302  (2026-12-28)
+## v1.7.7.308  (2026-12-28)
 - 增加 64 转换到 6_ 内容替换
 - 优化 广告收益 增加百分之70
 - 优化 内置ai 不能方便识别艾特人
 - 优化 将内置代码 往插件后面移
+- 优化 批量推送 只支持有 主动的群 导入使用openid
 - 增加 插件兜底按钮 已更新在sdk
 
 ## v1.7.6.302  (2026-12-28)

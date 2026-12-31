@@ -1297,7 +1297,7 @@ void plts::on_sctswj_2_clicked()
     QMessageBox::information(this, "生成完成", msg);
 }
 
-// ==================== 导入好友（CSV/TXT 的 union_openid 列）====================
+// ==================== 导入好友（CSV/TXT 的 openid 列）====================
 namespace {
 
 // 拆一行 CSV：支持 "..." 包裹（字段内可含逗号）、"" 转义
@@ -1392,33 +1392,33 @@ void plts::on_drhy_clicked()
     if (!lines.isEmpty() && lines.first().startsWith(QChar(0xFEFF)))
         lines[0].remove(0, 1);
 
-    // ---- 找 union_openid 列：先按表头找，没有表头就从右往左猜一个十六进制列 ----
+    // ---- 找 openid 列：先按表头找（优先 openid；旧文件只有 union_openid 列时兜底用它），
+    //      没有表头就从左往右猜第一个十六进制列 ----
     int col = -1;
     int startLine = 0;
     for (int i = 0; i < qMin(lines.size(), 5) && col < 0; ++i) {
         const QStringList fields = splitCsvLine(lines.at(i));
+        int unionCol = -1;
         for (int c = 0; c < fields.size(); ++c) {
-            if (fields.at(c).trimmed().toLower() == "union_openid") {
-                col = c;
-                startLine = i + 1;   // 表头下面才是数据
-                break;
-            }
+            const QString h = fields.at(c).trimmed().toLower();
+            if (h == "openid") { col = c; startLine = i + 1; break; }
+            if (h == "union_openid" && unionCol < 0) unionCol = c;
         }
+        if (col < 0 && unionCol >= 0) { col = unionCol; startLine = i + 1; }
     }
     if (col < 0) {
-        // 没有表头：取第一个非空行里**最靠右**的十六进制列
-        // （openid,union_openid 两列内容一样时优先拿 union_openid 那一列）
+        // 没有表头：取第一个非空行里最靠左的十六进制列（openid 列）
         for (int i = 0; i < lines.size(); ++i) {
             if (lines.at(i).trimmed().isEmpty()) continue;
             const QStringList fields = splitCsvLine(lines.at(i));
-            for (int c = fields.size() - 1; c >= 0; --c) {
+            for (int c = 0; c < fields.size(); ++c) {
                 if (isOpenidHex(fields.at(c).trimmed())) { col = c; break; }
             }
             if (col >= 0) { startLine = i; break; }
         }
     }
     if (col < 0) {
-        QMessageBox::warning(this,"导入失败","没找到 union_openid 列（文件里没有任何 32 位十六进制的 ID）");
+        QMessageBox::warning(this,"导入失败","没找到 openid 列（文件里没有任何 32 位十六进制的 ID）");
         return;
     }
 
@@ -1445,14 +1445,14 @@ void plts::on_drhy_clicked()
 
     if (ids.isEmpty()) {
         QMessageBox::warning(this,"导入失败",
-            QString("没有一条有效 union_openid\n（共 %1 行数据，全部无效或为空）").arg(dataRows));
+            QString("没有一条有效 openid\n（共 %1 行数据，全部无效或为空）").arg(dataRows));
         return;
     }
 
     // ---- 二次确认：账号 + 数量 + 不可撤销提示，默认按钮是「取消」----
     QString info = QString("%1\n%2\n\n"
                            "文件：%3\n"
-                           "有效 union_openid：%4 条（原始 %5 行，重复 %6 行）")
+                           "有效 openid：%4 条（原始 %5 行，重复 %6 行）")
                        .arg(accName, accDetail.isEmpty() ? QString() : accDetail)
                        .arg(QDir::toNativeSeparators(path))
                        .arg(ids.size()).arg(dataRows).arg(dupRows);
